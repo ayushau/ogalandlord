@@ -1,0 +1,97 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgis/postgis:17-3.5
+    container_name: ogalandlord-postgres
+    environment:
+      POSTGRES_DB: ogalandlord
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ../postgres/01-schemas-and-rls.sql:/docker-entrypoint-initdb.d/01-schemas-and-rls.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ogalandlord"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: ogalandlord-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmqdata:/var/lib/rabbitmq
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: ogalandlord-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - ../redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+
+  api:
+    build:
+      context: ../../backend
+      dockerfile: ../infrastructure/docker/Dockerfile.api
+    container_name: ogalandlord-api
+    environment:
+      ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=ogalandlord;Username=postgres;Password=password"
+      ConnectionStrings__Redis: "redis:6379,abortConnect=false"
+      RabbitMq__Host: "rabbitmq"
+      Database__AutoInitialiseOnStartup: "true"
+    ports:
+      - "5088:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started
+      redis:
+        condition: service_started
+
+  workers:
+    build:
+      context: ../../backend
+      dockerfile: ../infrastructure/docker/Dockerfile.workers
+    container_name: ogalandlord-workers
+    environment:
+      ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=ogalandlord;Username=postgres;Password=password"
+      ConnectionStrings__Redis: "redis:6379,abortConnect=false"
+      RabbitMq__Host: "rabbitmq"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started
+
+  web:
+    build:
+      context: ../../frontend
+      dockerfile: ../infrastructure/docker/Dockerfile.web
+    container_name: ogalandlord-web
+    ports:
+      - "5173:80"
+    depends_on:
+      - api
+
+  admin:
+    build:
+      context: ../../frontend
+      dockerfile: ../infrastructure/docker/Dockerfile.admin
+    container_name: ogalandlord-admin
+    ports:
+      - "5174:80"
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
+  rabbitmqdata:

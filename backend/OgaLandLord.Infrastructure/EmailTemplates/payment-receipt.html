@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Official Payment Receipt — OgaLandLord</title>
+</head>
+<body style="margin:0;padding:0;background-color:#F6F7F3;font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#17211D;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F6F7F3;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;width:100%;background-color:#FFFFFF;border-radius:20px;overflow:hidden;border:1px solid #E2E7E4;">
+          <tr>
+            <td style="background-color:#123D32;padding:28px 32px;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+                <tr>
+                  <td>
+                    <div style="font-size:22px;font-weight:800;color:#FFFFFF;">OgaLandLord<sup style="font-size:11px;">®</sup></div>
+                    <div style="font-size:12px;color:#D9F2E4;margin-top:4px;">Official Financial Receipt</div>
+                  </td>
+                  <td align="right" style="color:#FFFFFF;font-size:13px;font-weight:700;">
+                    #{{ReceiptNumber}}<br />
+                    <span style="font-size:11px;font-weight:400;color:#D9F2E4;">{{PaymentDate}}</span>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:32px;">
+              <p style="margin:0 0 16px;font-size:15px;color:#4A5550;">Hello <strong>{{RecipientName}}</strong>, your payment has been processed and recorded on OgaLandLord.</p>
+
+              <div style="background-color:#EAF6EE;border:1px solid #D9F2E4;border-radius:16px;padding:20px;margin-bottom:22px;text-align:center;">
+                <div style="font-size:12px;color:#123D32;text-transform:uppercase;font-weight:700;">Amount Received</div>
+                <div style="font-size:32px;font-weight:800;color:#123D32;margin-top:4px;font-variant-numeric:tabular-nums;">{{FormattedAmount}}</div>
+                <div style="margin-top:6px;"><span style="display:inline-block;background-color:#16845B;color:#FFFFFF;font-size:11px;font-weight:700;padding:4px 10px;border-radius:999px;">{{VerificationStatus}}</span></div>
+              </div>
+
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="font-size:13px;border-collapse:collapse;">
+                <tr>
+                  <td style="padding:10px 0;border-bottom:1px solid #E2E7E4;color:#65716B;">Payment Purpose</td>
+                  <td align="right" style="padding:10px 0;border-bottom:1px solid #E2E7E4;font-weight:600;color:#17211D;">{{PaymentPurpose}}</td>
+                </tr>
+                <tr>
+                  <td style="padding:10px 0;border-bottom:1px solid #E2E7E4;color:#65716B;">Property / Service Description</td>
+                  <td align="right" style="padding:10px 0;border-bottom:1px solid #E2E7E4;font-weight:600;color:#17211D;">{{PropertyAndUnit}}</td>
+                </tr>
+                <tr>
+                  <td style="padding:10px 0;border-bottom:1px solid #E2E7E4;color:#65716B;">Payment Method</td>
+                  <td align="right" style="padding:10px 0;border-bottom:1px solid #E2E7E4;font-weight:600;color:#17211D;">{{PaymentMethod}}</td>
+                </tr>
+                <tr>
+                  <td style="padding:10px 0;border-bottom:1px solid #E2E7E4;color:#65716B;">Payment Reference</td>
+                  <td align="right" style="padding:10px 0;border-bottom:1px solid #E2E7E4;font-family:monospace;font-weight:700;color:#123D32;">{{PaymentReference}}</td>
+                </tr>
+              </table>
+
+              <div style="margin:26px 0 8px;">
+                <a href="{{ActionUrl}}" style="display:inline-block;background-color:#16845B;color:#FFFFFF;text-decoration:none;font-weight:700;font-size:14px;padding:12px 24px;border-radius:12px;">View &amp; Download Receipt in Portal →</a>
+              </div>
+            </td>
+          </tr>
+          <tr>
+            <td style="background-color:#F6F7F3;padding:20px 32px;border-top:1px solid #E2E7E4;font-size:12px;color:#65716B;line-height:1.5;">
+              Auditable OgaLandLord financial record. Keep this receipt for your tenancy or accounting records.
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>

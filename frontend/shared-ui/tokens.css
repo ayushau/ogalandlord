@@ -1,0 +1,92 @@
+:root {
+  /* Official OgaLandLord Brand Palette (Brand.docx §5.2) */
+  --ogl-forest: #123D32;
+  --ogl-deep-green: #075B3D;
+  --ogl-emerald: #16845B;
+  --ogl-emerald-hover: #116B49;
+  --ogl-light-mint: #D9F2E4;
+  --ogl-soft-mint: #E9F6EE;
+  --ogl-warm-ivory: #F6F7F3;
+  --ogl-warm-sand: #F7F3EA;
+  --ogl-white: #FFFFFF;
+  --ogl-muted-gold: #D9A441;
+  --ogl-charcoal: #17211D;
+  --ogl-slate: #65716B;
+  --ogl-border: #E2E7E4;
+
+  /* Functional Feedback Colours (Brand.docx §5.3) */
+  --ogl-success: #16845B;
+  --ogl-warning: #D99A27;
+  --ogl-error: #C94B4B;
+  --ogl-info: #3977B8;
+
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  color: var(--ogl-charcoal);
+  background-color: var(--ogl-warm-ivory);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Landing Page Signature Background Theme (Shared across all public / unauthorised views) */
+.ogl-hero-gradient {
+  background-color: #123D32;
+  background-image:
+    radial-gradient(ellipse 65% 55% at 15% 20%, rgba(22, 132, 91, 0.24) 0%, transparent 60%),
+    linear-gradient(135deg, #0E3329 0%, #123D32 58%, #0B4A35 100%);
+}
+
+.ogl-hero-grid {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 56px 56px;
+}
+
+.ogl-public-canvas {
+  background-color: #F6F7F3;
+  background-image:
+    radial-gradient(circle at 8% 12%, rgba(217, 242, 228, 0.72) 0%, transparent 38%),
+    radial-gradient(circle at 92% 28%, rgba(247, 243, 234, 0.95) 0%, transparent 42%),
+    radial-gradient(circle at 50% 88%, rgba(217, 242, 228, 0.55) 0%, transparent 46%),
+    radial-gradient(rgba(18, 61, 50, 0.055) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 28px 28px;
+}
+
+/* Tactile press & action-in-progress feedback across all buttons */
+button {
+  transition: transform 120ms ease, opacity 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+@keyframes ogl-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+button[data-action-busy="true"],
+button[aria-busy="true"] {
+  position: relative;
+  opacity: 0.82 !important;
+  cursor: progress !important;
+  pointer-events: none;
+  box-shadow: 0 0 0 2px rgba(22, 132, 91, 0.28);
+}
+
+button[data-action-busy="true"]:not([data-has-custom-spinner="true"])::before {
+  content: "";
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  margin-right: 7px;
+  vertical-align: -2px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 9999px;
+  animation: ogl-spin 0.65s linear infinite;
+}

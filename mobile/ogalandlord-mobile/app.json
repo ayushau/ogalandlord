@@ -1,0 +1,22 @@
+{
+  "expo": {
+    "name": "OgaLandLord",
+    "slug": "ogalandlord-mobile",
+    "version": "2.0.0",
+    "orientation": "portrait",
+    "scheme": "ogalandlord",
+    "userInterfaceStyle": "light",
+    "primaryColor": "#123D32",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "ng.ogalandlord.mobile",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Upload property photographs and maintenance defect evidence."
+      }
+    },
+    "android": {
+      "package": "ng.ogalandlord.mobile",
+      "permissions": ["CAMERA", "READ_MEDIA_IMAGES", "POST_NOTIFICATIONS"]
+    }
+  }
+}

@@ -1,0 +1,1278 @@
+using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Distributed;
+using OgaLandLord.Application.Common;
+using OgaLandLord.Application.Modules.HouseHunting;
+using OgaLandLord.Contracts.Common;
+using OgaLandLord.Contracts.Modules;
+using OgaLandLord.Domain.Common;
+using OgaLandLord.Domain.Modules.Lookups;
+
+namespace OgaLandLord.Api.Controllers;
+
+[ApiController]
+[Route("api/v1")]
+public class LookupsAndLocationsController : ControllerBase
+{
+    private readonly IAppDbContext _db;
+    private readonly ICurrentUserContext _currentUser;
+    private readonly IAuditService _audit;
+    private readonly IDistributedCache? _cache;
+
+    private static readonly IReadOnlyList<(string Key, string Title, string Description)> SupportedCategories = new[]
+    {
+        ("PropertyType", "Property & Apartment Types", "Types selectable when registering properties or adding apartments"),
+        ("PropertyCondition", "Building & Apartment Conditions", "Structural and finishing condition grades for properties and apartments"),
+        ("FurnishingType", "Furnishing Levels", "Furnishing classifications for apartments and listings"),
+        ("PropertySubtype", "House-Hunting Subtypes", "Detailed architectural subtypes used in rental search filters"),
+        ("BillCategory", "Recurring Utility Bill Categories", "Categories for recurring apartment utility and estate service bills"),
+        ("ChargeType", "Tenancy & Onboarding Charges", "Standard move-in and administrative fee types"),
+        ("MaintenanceCategory", "Maintenance Issue Categories", "Categories for tenant maintenance and repair requests"),
+        ("Amenity", "Property & Estate Amenities", "Selectable facilities and infrastructure features"),
+        ("HouseHuntingArea", "House-Hunting Neighbourhood Tokens", "DB-driven neighbourhood & estate search tokens (cached 2 hours)"),
+        ("HouseHuntingPropertyToken", "House-Hunting Property Type Tokens", "DB-driven NL property-type keyword mappings (cached 2 hours)"),
+        ("HouseHuntingSubtypeToken", "House-Hunting Subtype Tokens", "DB-driven NL subtype keyword mappings (cached 2 hours)"),
+        ("HouseHuntingFeatureToken", "House-Hunting Amenity & Rule Tokens", "DB-driven NL requirement, budget & unit tokens (cached 2 hours)")
+    };
+
+    public LookupsAndLocationsController(
+        IAppDbContext db,
+        ICurrentUserContext currentUser,
+        IAuditService audit,
+        IDistributedCache? cache = null)
+    {
+        _db = db;
+        _currentUser = currentUser;
+        _audit = audit;
+        _cache = cache;
+    }
+
+    private void RequireAdmin()
+    {
+        if (!_currentUser.IsPlatformAdmin)
+            throw new UnauthorizedAccessException("Platform Administrator permissions required.");
+    }
+
+    // =========================================================================
+    // PUBLIC & ADMIN PLATFORM ENVIRONMENT MODE (DEVELOPMENT vs LIVE)
+    // =========================================================================
+
+    [AllowAnonymous]
+    [HttpGet("system/runtime-mode")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetPublicRuntimeMode(CancellationToken ct)
+    {
+        var settings = await GetOrSeedRuntimeSettingsAsync(ct);
+        bool isLive = settings.IsLiveMode;
+        bool hasLiveKeys = settings.ActivePaymentProvider.Equals("Flutterwave", StringComparison.OrdinalIgnoreCase)
+            ? !string.IsNullOrWhiteSpace(settings.FlutterwaveLiveSecretKey)
+            : !string.IsNullOrWhiteSpace(settings.PaystackLiveSecretKey);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            EnvironmentMode = isLive ? "Live" : "Development",
+            IsLiveMode = isLive,
+            DemoLoginsEnabled = !isLive,
+            DemoFeaturesEnabled = !isLive,
+            PaymentMode = isLive ? "LiveGateway" : "SandboxSimulator",
+            ActivePaymentProvider = settings.ActivePaymentProvider,
+            PaystackPublicKey = isLive ? settings.PaystackLivePublicKey : null,
+            FlutterwavePublicKey = isLive ? settings.FlutterwaveLivePublicKey : null,
+            LivePaymentKeysConfigured = hasLiveKeys,
+            PaymentCallbackUrl = settings.PaymentCallbackUrl
+        }));
+    }
+
+    [Authorize]
+    [HttpGet("admin/runtime-settings")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminGetRuntimeSettings(CancellationToken ct)
+    {
+        RequireAdmin();
+        var s = await GetOrSeedRuntimeSettingsAsync(ct);
+        return Ok(new ApiEnvelope<object>(true, MapAdminRuntimeDto(s)));
+    }
+
+    [Authorize]
+    [HttpPatch("admin/runtime-settings/mode")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminSwitchEnvironmentMode(
+        [FromBody] SwitchEnvironmentModeRequest req,
+        CancellationToken ct)
+    {
+        RequireAdmin();
+        var s = await GetOrSeedRuntimeSettingsAsync(ct, asTracking: true);
+        string targetMode = string.Equals(req.EnvironmentMode?.Trim(), "Live", StringComparison.OrdinalIgnoreCase)
+            ? "Live"
+            : "Development";
+
+        s.EnvironmentMode = targetMode;
+        s.UpdatedByUserId = _currentUser.UserId;
+
+        _audit.EnqueueAudit("Platform.EnvironmentSwitched", nameof(PlatformRuntimeSettings), s.Id.ToString(), null, _currentUser.UserId,
+            new { summary = $"Switched platform environment mode to {targetMode.ToUpperInvariant()}" });
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, MapAdminRuntimeDto(s),
+            targetMode == "Live"
+                ? "Platform switched to LIVE mode. All demo logins and sandbox shortcuts are now disabled, and live payment gateway processing is active."
+                : "Platform switched to DEVELOPMENT mode. Demo logins and sandbox payment simulator are enabled."));
+    }
+
+    [Authorize]
+    [HttpPut("admin/runtime-settings")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminUpdateRuntimeSettings(
+        [FromBody] UpdateRuntimeSettingsRequest req,
+        CancellationToken ct)
+    {
+        RequireAdmin();
+        var s = await GetOrSeedRuntimeSettingsAsync(ct, asTracking: true);
+
+        s.EnvironmentMode = string.Equals(req.EnvironmentMode?.Trim(), "Live", StringComparison.OrdinalIgnoreCase)
+            ? "Live"
+            : "Development";
+        s.ActivePaymentProvider = string.Equals(req.ActivePaymentProvider?.Trim(), "Flutterwave", StringComparison.OrdinalIgnoreCase)
+            ? "Flutterwave"
+            : "Paystack";
+
+        if (req.PaystackLivePublicKey is not null)
+            s.PaystackLivePublicKey = string.IsNullOrWhiteSpace(req.PaystackLivePublicKey) ? null : req.PaystackLivePublicKey.Trim();
+        if (!string.IsNullOrWhiteSpace(req.PaystackLiveSecretKey) && !req.PaystackLiveSecretKey.Contains('•'))
+            s.PaystackLiveSecretKey = req.PaystackLiveSecretKey.Trim();
+
+        if (req.FlutterwaveLivePublicKey is not null)
+            s.FlutterwaveLivePublicKey = string.IsNullOrWhiteSpace(req.FlutterwaveLivePublicKey) ? null : req.FlutterwaveLivePublicKey.Trim();
+        if (!string.IsNullOrWhiteSpace(req.FlutterwaveLiveSecretKey) && !req.FlutterwaveLiveSecretKey.Contains('•'))
+            s.FlutterwaveLiveSecretKey = req.FlutterwaveLiveSecretKey.Trim();
+        if (!string.IsNullOrWhiteSpace(req.FlutterwaveLiveWebhookHash) && !req.FlutterwaveLiveWebhookHash.Contains('•'))
+            s.FlutterwaveLiveWebhookHash = req.FlutterwaveLiveWebhookHash.Trim();
+
+        if (!string.IsNullOrWhiteSpace(req.PaymentCallbackUrl))
+            s.PaymentCallbackUrl = req.PaymentCallbackUrl.Trim();
+
+        s.UpdatedByUserId = _currentUser.UserId;
+
+        _audit.EnqueueAudit("Platform.RuntimeSettingsUpdated", nameof(PlatformRuntimeSettings), s.Id.ToString(), null, _currentUser.UserId,
+            new { summary = $"Updated runtime & live payment settings (Mode: {s.EnvironmentMode}, Provider: {s.ActivePaymentProvider})" });
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, MapAdminRuntimeDto(s),
+            $"Saved environment & payment settings (Active Mode: {s.EnvironmentMode})."));
+    }
+
+    private async Task<PlatformRuntimeSettings> GetOrSeedRuntimeSettingsAsync(CancellationToken ct, bool asTracking = false)
+    {
+        var query = asTracking ? _db.PlatformRuntimeSettings.AsQueryable() : _db.PlatformRuntimeSettings.AsNoTracking();
+        var existing = await query.OrderByDescending(x => x.UpdatedAtUtc).FirstOrDefaultAsync(ct);
+        if (existing is not null) return existing;
+
+        var seeded = new PlatformRuntimeSettings
+        {
+            EnvironmentMode = "Development",
+            ActivePaymentProvider = "Paystack",
+            PaymentCallbackUrl = "http://127.0.0.1:5173/payment-callback"
+        };
+        _db.PlatformRuntimeSettings.Add(seeded);
+        await _db.SaveChangesAsync(ct);
+        return seeded;
+    }
+
+    private static object MapAdminRuntimeDto(PlatformRuntimeSettings s)
+    {
+        static string? MaskSecret(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            var t = raw.Trim();
+            if (t.Length <= 8) return "••••••••";
+            return $"{t[..6]}••••••••{t[^4..]}";
+        }
+
+        return new
+        {
+            s.Id,
+            EnvironmentMode = s.IsLiveMode ? "Live" : "Development",
+            IsLiveMode = s.IsLiveMode,
+            s.ActivePaymentProvider,
+            s.PaystackLivePublicKey,
+            HasPaystackLiveSecretKey = !string.IsNullOrWhiteSpace(s.PaystackLiveSecretKey),
+            MaskedPaystackLiveSecretKey = MaskSecret(s.PaystackLiveSecretKey),
+            s.FlutterwaveLivePublicKey,
+            HasFlutterwaveLiveSecretKey = !string.IsNullOrWhiteSpace(s.FlutterwaveLiveSecretKey),
+            MaskedFlutterwaveLiveSecretKey = MaskSecret(s.FlutterwaveLiveSecretKey),
+            HasFlutterwaveWebhookHash = !string.IsNullOrWhiteSpace(s.FlutterwaveLiveWebhookHash),
+            MaskedFlutterwaveWebhookHash = MaskSecret(s.FlutterwaveLiveWebhookHash),
+            s.PaymentCallbackUrl,
+            s.UpdatedAtUtc
+        };
+    }
+
+    // =========================================================================
+    // PUBLIC / WORKSPACE READ ENDPOINTS (Property Forms, Filters & Onboarding)
+    // =========================================================================
+
+    [AllowAnonymous]
+    [HttpGet("lookups/bootstrap")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetLookupBootstrap(CancellationToken ct)
+    {
+        var states = await _db.NigeriaStates.AsNoTracking()
+            .Where(s => s.IsActive)
+            .OrderBy(s => s.Name)
+            .ToListAsync(ct);
+
+        var activeStateIds = states.Select(s => s.Id).ToHashSet();
+        var lgas = await _db.NigeriaLgas.AsNoTracking()
+            .Where(l => l.IsActive && activeStateIds.Contains(l.StateId))
+            .OrderBy(l => l.Name)
+            .ToListAsync(ct);
+
+        var lgasByState = lgas
+            .GroupBy(l => l.StateId)
+            .ToDictionary(
+                g => g.Key,
+                g => g.Select(l => new { l.Id, l.Name, l.SortOrder }).ToList());
+
+        var neighbourhoods = await _db.NigeriaNeighbourhoods.AsNoTracking()
+            .Where(n => n.IsActive && activeStateIds.Contains(n.StateId))
+            .OrderBy(n => n.SortOrder)
+            .ThenBy(n => n.Name)
+            .ToListAsync(ct);
+
+        var neighbourhoodsByState = neighbourhoods
+            .GroupBy(n => n.StateId)
+            .ToDictionary(
+                g => g.Key,
+                g => g.Select(n => new { n.Id, n.Name, n.CityOrAxis, n.SortOrder }).ToList());
+
+        var lookupItems = await _db.LookupItems.AsNoTracking()
+            .Where(i => i.IsActive)
+            .OrderBy(i => i.Category)
+            .ThenBy(i => i.SortOrder)
+            .ThenBy(i => i.Label)
+            .ToListAsync(ct);
+
+        var lookupsByCategory = lookupItems
+            .GroupBy(i => i.Category)
+            .ToDictionary(
+                g => g.Key,
+                g => g.Select(i => new
+                {
+                    i.Id,
+                    i.Category,
+                    i.Code,
+                    i.Label,
+                    i.Description,
+                    SystemEnumValue = ResolveSystemEnumValue(i.Category, i.Code, i.SystemEnumValue),
+                    i.SortOrder
+                }).ToList());
+
+        var statePayload = states.Select(s =>
+        {
+            var mappedLgas = lgasByState.TryGetValue(s.Id, out var list) ? list : new();
+            var mappedNeighbourhoods = neighbourhoodsByState.TryGetValue(s.Id, out var nList) ? nList : new();
+            return new
+            {
+                s.Id,
+                s.Code,
+                s.Name,
+                s.CapitalCity,
+                s.GeopoliticalZone,
+                LgaCount = mappedLgas.Count,
+                Lgas = mappedLgas,
+                NeighbourhoodCount = mappedNeighbourhoods.Count,
+                Neighbourhoods = mappedNeighbourhoods
+            };
+        });
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            TotalStates = states.Count,
+            TotalLgas = lgas.Count,
+            TotalNeighbourhoods = neighbourhoods.Count,
+            States = statePayload,
+            Lookups = lookupsByCategory
+        }));
+    }
+
+    [AllowAnonymous]
+    [HttpGet("lookups/states")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetActiveStates([FromQuery] bool includeLgas = false, CancellationToken ct = default)
+    {
+        var states = await _db.NigeriaStates.AsNoTracking()
+            .Where(s => s.IsActive)
+            .OrderBy(s => s.Name)
+            .ToListAsync(ct);
+
+        if (!includeLgas)
+        {
+            var counts = await _db.NigeriaLgas.AsNoTracking()
+                .Where(l => l.IsActive)
+                .GroupBy(l => l.StateId)
+                .Select(g => new { StateId = g.Key, Count = g.Count() })
+                .ToDictionaryAsync(x => x.StateId, x => x.Count, ct);
+
+            return Ok(new ApiEnvelope<object>(true, states.Select(s => new
+            {
+                s.Id,
+                s.Code,
+                s.Name,
+                s.CapitalCity,
+                s.GeopoliticalZone,
+                LgaCount = counts.GetValueOrDefault(s.Id, 0)
+            })));
+        }
+
+        var lgas = await _db.NigeriaLgas.AsNoTracking()
+            .Where(l => l.IsActive)
+            .OrderBy(l => l.Name)
+            .ToListAsync(ct);
+        var map = lgas.GroupBy(l => l.StateId).ToDictionary(g => g.Key, g => g.Select(x => x.Name).ToList());
+
+        return Ok(new ApiEnvelope<object>(true, states.Select(s => new
+        {
+            s.Id,
+            s.Code,
+            s.Name,
+            s.CapitalCity,
+            s.GeopoliticalZone,
+            LgaCount = map.TryGetValue(s.Id, out var l) ? l.Count : 0,
+            Lgas = map.TryGetValue(s.Id, out var list) ? list : new List<string>()
+        })));
+    }
+
+    [AllowAnonymous]
+    [HttpGet("lookups/states/{stateKey}/lgas")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetLgasForState(string stateKey, CancellationToken ct)
+    {
+        var trimmed = stateKey.Trim();
+        NigeriaState? state = null;
+
+        if (Guid.TryParse(trimmed, out var stateGuid))
+        {
+            state = await _db.NigeriaStates.AsNoTracking()
+                .FirstOrDefaultAsync(s => s.Id == stateGuid && s.IsActive, ct);
+        }
+
+        state ??= await _db.NigeriaStates.AsNoTracking()
+            .FirstOrDefaultAsync(s =>
+                s.IsActive &&
+                (s.Name.ToLower() == trimmed.ToLower() || s.Code.ToLower() == trimmed.ToLower()), ct);
+
+        if (state is null)
+            throw new KeyNotFoundException($"State '{trimmed}' was not found.");
+
+        var lgas = await _db.NigeriaLgas.AsNoTracking()
+            .Where(l => l.StateId == state.Id && l.IsActive)
+            .OrderBy(l => l.Name)
+            .Select(l => new { l.Id, l.Name, l.StateId, StateName = state.Name, StateCode = state.Code })
+            .ToListAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            State = new { state.Id, state.Code, state.Name, state.CapitalCity, state.GeopoliticalZone },
+            LgaCount = lgas.Count,
+            Lgas = lgas
+        }));
+    }
+
+    // =========================================================================
+    // ADMIN PORTAL: SYSTEM LOOKUP TABLES SETUP
+    // =========================================================================
+
+    [Authorize]
+    [HttpGet("admin/lookups")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminGetLookups(
+        [FromQuery] string? category = null,
+        [FromQuery] string? search = null,
+        CancellationToken ct = default)
+    {
+        RequireAdmin();
+
+        var allItems = await _db.LookupItems.AsNoTracking()
+            .OrderBy(i => i.Category)
+            .ThenBy(i => i.SortOrder)
+            .ThenBy(i => i.Label)
+            .ToListAsync(ct);
+
+        var totalNbCount = await _db.NigeriaNeighbourhoods.AsNoTracking().CountAsync(ct);
+        var activeNbCount = await _db.NigeriaNeighbourhoods.AsNoTracking().CountAsync(n => n.IsActive, ct);
+
+        var categorySummaries = SupportedCategories.Select(c =>
+        {
+            if (c.Key.Equals("HouseHuntingArea", StringComparison.OrdinalIgnoreCase))
+            {
+                return new
+                {
+                    Category = c.Key,
+                    c.Title,
+                    Description = "State-mapped Nigerian neighbourhoods & estates for House-Hunting NL search (cached 2 hours)",
+                    TotalCount = totalNbCount,
+                    ActiveCount = activeNbCount
+                };
+            }
+
+            var catItems = allItems.Where(x => x.Category.Equals(c.Key, StringComparison.OrdinalIgnoreCase)).ToList();
+            return new
+            {
+                Category = c.Key,
+                c.Title,
+                c.Description,
+                TotalCount = catItems.Count,
+                ActiveCount = catItems.Count(x => x.IsActive)
+            };
+        }).ToList();
+
+        // Include any extra custom categories added dynamically
+        var knownKeys = SupportedCategories.Select(c => c.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var extra in allItems.Where(i => !knownKeys.Contains(i.Category)).GroupBy(i => i.Category))
+        {
+            categorySummaries.Add(new
+            {
+                Category = extra.Key,
+                Title = extra.Key,
+                Description = "Custom lookup category",
+                TotalCount = extra.Count(),
+                ActiveCount = extra.Count(x => x.IsActive)
+            });
+        }
+
+        IEnumerable<LookupItem> filtered = allItems;
+        if (!string.IsNullOrWhiteSpace(category))
+            filtered = filtered.Where(i => i.Category.Equals(category.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var term = search.Trim();
+            filtered = filtered.Where(i =>
+                i.Label.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                i.Code.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                (i.Description != null && i.Description.Contains(term, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        var items = filtered.Select(i => new
+        {
+            i.Id,
+            i.Category,
+            i.Code,
+            i.Label,
+            i.Description,
+            SystemEnumValue = ResolveSystemEnumValue(i.Category, i.Code, i.SystemEnumValue),
+            i.SortOrder,
+            i.IsSystemSeeded,
+            i.IsActive,
+            i.UpdatedAtUtc
+        }).ToList();
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            Categories = categorySummaries,
+            Items = items
+        }));
+    }
+
+    [Authorize]
+    [HttpPost("admin/lookups")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminCreateLookup([FromBody] UpsertLookupItemRequest req, CancellationToken ct)
+    {
+        RequireAdmin();
+
+        if (string.IsNullOrWhiteSpace(req.Category) || string.IsNullOrWhiteSpace(req.Label))
+            throw new InvalidOperationException("Category and display label are required.");
+
+        string category = req.Category.Trim();
+        string label = req.Label.Trim();
+        string code = string.IsNullOrWhiteSpace(req.Code)
+            ? GenerateSafeCode(label)
+            : GenerateSafeCode(req.Code);
+
+        bool exists = await _db.LookupItems.AnyAsync(
+            i => i.Category.ToLower() == category.ToLower() && i.Code.ToLower() == code.ToLower(), ct);
+        if (exists)
+            throw new InvalidOperationException($"A lookup option with code '{code}' already exists in '{category}'.");
+
+        var item = new LookupItem
+        {
+            Category = category,
+            Code = code,
+            Label = label,
+            Description = string.IsNullOrWhiteSpace(req.Description) ? null : req.Description.Trim(),
+            SystemEnumValue = ResolveSystemEnumValue(category, code, req.SystemEnumValue),
+            SortOrder = req.SortOrder,
+            IsSystemSeeded = false,
+            IsActive = req.IsActive
+        };
+
+        _db.LookupItems.Add(item);
+        _audit.EnqueueAudit("LookupItem.Created", nameof(LookupItem), item.Id.ToString(), null, _currentUser.UserId,
+            new { summary = $"Added '{item.Label}' to {item.Category} lookup table" });
+        await _db.SaveChangesAsync(ct);
+        await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+
+        return Ok(new ApiEnvelope<object>(true, item, $"Added '{item.Label}' to {item.Category}."));
+    }
+
+    [Authorize]
+    [HttpPut("admin/lookups/{id:guid}")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminUpdateLookup(Guid id, [FromBody] UpsertLookupItemRequest req, CancellationToken ct)
+    {
+        RequireAdmin();
+
+        var item = await _db.LookupItems.FirstOrDefaultAsync(i => i.Id == id, ct)
+                   ?? throw new KeyNotFoundException("Lookup option not found.");
+
+        if (string.IsNullOrWhiteSpace(req.Label))
+            throw new InvalidOperationException("Display label is required.");
+
+        item.Label = req.Label.Trim();
+        item.Description = string.IsNullOrWhiteSpace(req.Description) ? null : req.Description.Trim();
+        item.SortOrder = req.SortOrder;
+        item.IsActive = req.IsActive;
+
+        if (!item.IsSystemSeeded && !string.IsNullOrWhiteSpace(req.Code))
+        {
+            string newCode = GenerateSafeCode(req.Code);
+            bool dup = await _db.LookupItems.AnyAsync(
+                i => i.Id != item.Id && i.Category.ToLower() == item.Category.ToLower() && i.Code.ToLower() == newCode.ToLower(), ct);
+            if (dup)
+                throw new InvalidOperationException($"Another option in '{item.Category}' already uses code '{newCode}'.");
+            item.Code = newCode;
+        }
+
+        if (!item.IsSystemSeeded)
+        {
+            item.SystemEnumValue = ResolveSystemEnumValue(item.Category, item.Code, req.SystemEnumValue);
+        }
+
+        _audit.EnqueueAudit("LookupItem.Updated", nameof(LookupItem), item.Id.ToString(), null, _currentUser.UserId,
+            new { summary = $"Updated lookup option '{item.Label}' ({item.Category})" });
+        await _db.SaveChangesAsync(ct);
+        await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+
+        return Ok(new ApiEnvelope<object>(true, item, $"Updated '{item.Label}'."));
+    }
+
+    [Authorize]
+    [HttpPatch("admin/lookups/{id:guid}/toggle")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminToggleLookup(Guid id, [FromBody] ToggleLookupActiveRequest? req, CancellationToken ct)
+    {
+        RequireAdmin();
+
+        var item = await _db.LookupItems.FirstOrDefaultAsync(i => i.Id == id, ct)
+                   ?? throw new KeyNotFoundException("Lookup option not found.");
+
+        item.IsActive = req?.IsActive ?? !item.IsActive;
+        _audit.EnqueueAudit(item.IsActive ? "LookupItem.Enabled" : "LookupItem.Disabled", nameof(LookupItem), item.Id.ToString(), null, _currentUser.UserId,
+            new { summary = $"{(item.IsActive ? "Enabled" : "Disabled")} lookup option '{item.Label}' ({item.Category})" });
+        await _db.SaveChangesAsync(ct);
+        await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+
+        return Ok(new ApiEnvelope<object>(true, item, $"'{item.Label}' is now {(item.IsActive ? "active" : "disabled")}."));
+    }
+
+    // =========================================================================
+    // ADMIN PORTAL: NIGERIAN STATES & MAPPED LGAs SETUP
+    // =========================================================================
+
+    [Authorize]
+    [HttpGet("admin/locations/states")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminGetStates([FromQuery] string? search = null, CancellationToken ct = default)
+    {
+        RequireAdmin();
+
+        var statesQuery = _db.NigeriaStates.AsNoTracking().AsQueryable();
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var term = search.Trim().ToLower();
+            statesQuery = statesQuery.Where(s =>
+                s.Name.ToLower().Contains(term) ||
+                s.Code.ToLower().Contains(term) ||
+                s.CapitalCity.ToLower().Contains(term) ||
+                s.GeopoliticalZone.ToLower().Contains(term));
+        }
+
+        var states = await statesQuery.OrderBy(s => s.Name).ToListAsync(ct);
+        var lgaStats = await _db.NigeriaLgas.AsNoTracking()
+            .GroupBy(l => l.StateId)
+            .Select(g => new
+            {
+                StateId = g.Key,
+                TotalLgas = g.Count(),
+                ActiveLgas = g.Count(x => x.IsActive)
+            })
+            .ToDictionaryAsync(x => x.StateId, ct);
+
+        var nbStats = await _db.NigeriaNeighbourhoods.AsNoTracking()
+            .GroupBy(n => n.StateId)
+            .Select(g => new
+            {
+                StateId = g.Key,
+                TotalNeighbourhoods = g.Count(),
+                ActiveNeighbourhoods = g.Count(x => x.IsActive)
+            })
+            .ToDictionaryAsync(x => x.StateId, ct);
+
+        var items = states.Select(s =>
+        {
+            var st = lgaStats.GetValueOrDefault(s.Id);
+            var nb = nbStats.GetValueOrDefault(s.Id);
+            return new
+            {
+                s.Id,
+                s.Code,
+                s.Name,
+                s.CapitalCity,
+                s.GeopoliticalZone,
+                s.SortOrder,
+                s.IsActive,
+                TotalLgas = st?.TotalLgas ?? 0,
+                ActiveLgas = st?.ActiveLgas ?? 0,
+                TotalNeighbourhoods = nb?.TotalNeighbourhoods ?? 0,
+                ActiveNeighbourhoods = nb?.ActiveNeighbourhoods ?? 0
+            };
+        });
+
+        return Ok(new ApiEnvelope<object>(true, items));
+    }
+
+    [Authorize]
+    [HttpPost("admin/locations/states")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminCreateState([FromBody] UpsertNigeriaStateRequest req, CancellationToken ct)
+    {
+        RequireAdmin();
+
+        if (string.IsNullOrWhiteSpace(req.Name) || string.IsNullOrWhiteSpace(req.Code))
+            throw new InvalidOperationException("State name and code are required.");
+
+        string name = req.Name.Trim();
+        string code = req.Code.Trim().ToUpperInvariant();
+
+        bool dup = await _db.NigeriaStates.AnyAsync(
+            s => s.Name.ToLower() == name.ToLower() || s.Code.ToLower() == code.ToLower(), ct);
+        if (dup)
+            throw new InvalidOperationException($"State '{name}' ({code}) already exists.");
+
+        var state = new NigeriaState
+        {
+            Name = name,
+            Code = code,
+            CapitalCity = req.CapitalCity.Trim(),
+            GeopoliticalZone = req.GeopoliticalZone.Trim(),
+            SortOrder = req.SortOrder,
+            IsActive = req.IsActive
+        };
+
+        _db.NigeriaStates.Add(state);
+        _audit.EnqueueAudit("NigeriaState.Created", nameof(NigeriaState), state.Id.ToString(), null, _currentUser.UserId,
+            new { summary = $"Added state '{state.Name}' ({state.Code})" });
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, state, $"State '{state.Name}' added."));
+    }
+
+    [Authorize]
+    [HttpPut("admin/locations/states/{id:guid}")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminUpdateState(Guid id, [FromBody] UpsertNigeriaStateRequest req, CancellationToken ct)
+    {
+        RequireAdmin();
+
+        var state = await _db.NigeriaStates.FirstOrDefaultAsync(s => s.Id == id, ct)
+                    ?? throw new KeyNotFoundException("State not found.");
+
+        state.Name = req.Name.Trim();
+        state.Code = req.Code.Trim().ToUpperInvariant();
+        state.CapitalCity = req.CapitalCity.Trim();
+        state.GeopoliticalZone = req.GeopoliticalZone.Trim();
+        state.SortOrder = req.SortOrder;
+        state.IsActive = req.IsActive;
+
+        var mappedLgas = await _db.NigeriaLgas.Where(l => l.StateId == state.Id).ToListAsync(ct);
+        foreach (var l in mappedLgas)
+        {
+            l.StateName = state.Name;
+            l.StateCode = state.Code;
+        }
+
+        var mappedNeighbourhoods = await _db.NigeriaNeighbourhoods.Where(n => n.StateId == state.Id).ToListAsync(ct);
+        foreach (var n in mappedNeighbourhoods)
+        {
+            n.StateName = state.Name;
+            n.StateCode = state.Code;
+        }
+
+        _audit.EnqueueAudit("NigeriaState.Updated", nameof(NigeriaState), state.Id.ToString(), null, _currentUser.UserId,
+            new { summary = $"Updated state '{state.Name}' ({state.Code})" });
+        await _db.SaveChangesAsync(ct);
+        await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+
+        return Ok(new ApiEnvelope<object>(true, state, $"State '{state.Name}' updated."));
+    }
+
+    [Authorize]
+    [HttpPatch("admin/locations/states/{id:guid}/toggle")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminToggleState(Guid id, [FromBody] ToggleLookupActiveRequest? req, CancellationToken ct)
+    {
+        RequireAdmin();
+
+        var state = await _db.NigeriaStates.FirstOrDefaultAsync(s => s.Id == id, ct)
+                    ?? throw new KeyNotFoundException("State not found.");
+
+        state.IsActive = req?.IsActive ?? !state.IsActive;
+        _audit.EnqueueAudit(state.IsActive ? "NigeriaState.Enabled" : "NigeriaState.Disabled", nameof(NigeriaState), state.Id.ToString(), null, _currentUser.UserId,
+            new { summary = $"{(state.IsActive ? "Enabled" : "Disabled")} state '{state.Name}'" });
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, state, $"State '{state.Name}' is now {(state.IsActive ? "active" : "disabled")}."));
+    }
+
+    [Authorize]
+    [HttpGet("admin/locations/lgas")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminGetLgas(
+        [FromQuery] Guid? stateId = null,
+        [FromQuery] string? state = null,
+        [FromQuery] string? search = null,
+        [FromQuery] int page = 1,
+        [FromQuery] int pageSize = 25,
+        CancellationToken ct = default)
+    {
+        RequireAdmin();
+
+        page = Math.Max(1, page);
+        pageSize = Math.Clamp(pageSize, 10, 1000);
+
+        var query = _db.NigeriaLgas.AsNoTracking().AsQueryable();
+
+        if (stateId.HasValue)
+        {
+            query = query.Where(l => l.StateId == stateId.Value);
+        }
+        else if (!string.IsNullOrWhiteSpace(state))
+        {
+            var sTerm = state.Trim().ToLower();
+            query = query.Where(l => l.StateName.ToLower() == sTerm || l.StateCode.ToLower() == sTerm);
+        }
+
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var term = search.Trim().ToLower();
+            query = query.Where(l => l.Name.ToLower().Contains(term) || l.StateName.ToLower().Contains(term));
+        }
+
+        int totalFiltered = await query.CountAsync(ct);
+        int totalStates = await _db.NigeriaStates.CountAsync(ct);
+        int totalLgas = await _db.NigeriaLgas.CountAsync(ct);
+
+        var items = await query
+            .OrderBy(l => l.StateName)
+            .ThenBy(l => l.Name)
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
+            .Select(l => new
+            {
+                l.Id,
+                l.StateId,
+                l.StateCode,
+                l.StateName,
+                l.Name,
+                l.SortOrder,
+                l.IsActive,
+                l.UpdatedAtUtc
+            })
+            .ToListAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            Items = items,
+            Page = page,
+            PageSize = pageSize,
+            TotalCount = totalFiltered,
+            TotalPages = Math.Max(1, (int)Math.Ceiling(totalFiltered / (double)pageSize)),
+            TotalStatesSeeded = totalStates,
+            TotalLgasSeeded = totalLgas
+        }));
+    }
+
+    [Authorize]
+    [HttpPost("admin/locations/lgas")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminCreateLga([FromBody] UpsertNigeriaLgaRequest req, CancellationToken ct)
+    {
+        RequireAdmin();
+
+        var state = await _db.NigeriaStates.AsNoTracking().FirstOrDefaultAsync(s => s.Id == req.StateId, ct)
+                    ?? throw new KeyNotFoundException("Selected state was not found.");
+
+        if (string.IsNullOrWhiteSpace(req.Name))
+            throw new InvalidOperationException("LGA name is required.");
+
+        string lgaName = req.Name.Trim();
+        bool dup = await _db.NigeriaLgas.AnyAsync(
+            l => l.StateId == state.Id && l.Name.ToLower() == lgaName.ToLower(), ct);
+        if (dup)
+            throw new InvalidOperationException($"LGA '{lgaName}' is already mapped under {state.Name}.");
+
+        var lga = new NigeriaLga
+        {
+            StateId = state.Id,
+            StateCode = state.Code,
+            StateName = state.Name,
+            Name = lgaName,
+            SortOrder = req.SortOrder,
+            IsActive = req.IsActive
+        };
+
+        _db.NigeriaLgas.Add(lga);
+        _audit.EnqueueAudit("NigeriaLga.Created", nameof(NigeriaLga), lga.Id.ToString(), null, _currentUser.UserId,
+            new { summary = $"Mapped LGA '{lga.Name}' under {state.Name}" });
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, lga, $"Added LGA '{lga.Name}' under {state.Name}."));
+    }
+
+    [Authorize]
+    [HttpPut("admin/locations/lgas/{id:guid}")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminUpdateLga(Guid id, [FromBody] UpsertNigeriaLgaRequest req, CancellationToken ct)
+    {
+        RequireAdmin();
+
+        var lga = await _db.NigeriaLgas.FirstOrDefaultAsync(l => l.Id == id, ct)
+                  ?? throw new KeyNotFoundException("LGA not found.");
+
+        var state = await _db.NigeriaStates.AsNoTracking().FirstOrDefaultAsync(s => s.Id == req.StateId, ct)
+                    ?? throw new KeyNotFoundException("Selected state was not found.");
+
+        string newName = req.Name.Trim();
+        bool dup = await _db.NigeriaLgas.AnyAsync(
+            l => l.Id != lga.Id && l.StateId == state.Id && l.Name.ToLower() == newName.ToLower(), ct);
+        if (dup)
+            throw new InvalidOperationException($"LGA '{newName}' already exists under {state.Name}.");
+
+        lga.StateId = state.Id;
+        lga.StateCode = state.Code;
+        lga.StateName = state.Name;
+        lga.Name = newName;
+        lga.SortOrder = req.SortOrder;
+        lga.IsActive = req.IsActive;
+
+        _audit.EnqueueAudit("NigeriaLga.Updated", nameof(NigeriaLga), lga.Id.ToString(), null, _currentUser.UserId,
+            new { summary = $"Updated LGA '{lga.Name}' ({state.Name})" });
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, lga, $"Updated LGA '{lga.Name}'."));
+    }
+
+    [Authorize]
+    [HttpPatch("admin/locations/lgas/{id:guid}/toggle")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminToggleLga(Guid id, [FromBody] ToggleLookupActiveRequest? req, CancellationToken ct)
+    {
+        RequireAdmin();
+
+        var lga = await _db.NigeriaLgas.FirstOrDefaultAsync(l => l.Id == id, ct)
+                  ?? throw new KeyNotFoundException("LGA not found.");
+
+        lga.IsActive = req?.IsActive ?? !lga.IsActive;
+        _audit.EnqueueAudit(lga.IsActive ? "NigeriaLga.Enabled" : "NigeriaLga.Disabled", nameof(NigeriaLga), lga.Id.ToString(), null, _currentUser.UserId,
+            new { summary = $"{(lga.IsActive ? "Enabled" : "Disabled")} LGA '{lga.Name}' ({lga.StateName})" });
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, lga, $"LGA '{lga.Name}' is now {(lga.IsActive ? "active" : "disabled")}."));
+    }
+
+    // =========================================================================
+    // PUBLIC & ADMIN: STATE-MAPPED HOUSE-HUNTING NEIGHBOURHOOD TOKENS
+    // =========================================================================
+
+    [AllowAnonymous]
+    [HttpGet("lookups/states/{stateKey}/neighbourhoods")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetNeighbourhoodsForState(string stateKey, CancellationToken ct)
+    {
+        var trimmed = stateKey.Trim();
+        NigeriaState? state = null;
+
+        if (Guid.TryParse(trimmed, out var stateGuid))
+        {
+            state = await _db.NigeriaStates.AsNoTracking()
+                .FirstOrDefaultAsync(s => s.Id == stateGuid && s.IsActive, ct);
+        }
+
+        state ??= await _db.NigeriaStates.AsNoTracking()
+            .FirstOrDefaultAsync(s =>
+                s.IsActive &&
+                (s.Name.ToLower() == trimmed.ToLower() || s.Code.ToLower() == trimmed.ToLower()), ct);
+
+        if (state is null)
+            throw new KeyNotFoundException($"State '{trimmed}' was not found.");
+
+        var items = await _db.NigeriaNeighbourhoods.AsNoTracking()
+            .Where(n => n.StateId == state.Id && n.IsActive)
+            .OrderBy(n => n.SortOrder)
+            .ThenBy(n => n.Name)
+            .Select(n => new
+            {
+                n.Id,
+                n.Name,
+                n.CityOrAxis,
+                n.StateId,
+                StateName = state.Name,
+                StateCode = state.Code
+            })
+            .ToListAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            State = new { state.Id, state.Code, state.Name, state.CapitalCity },
+            NeighbourhoodCount = items.Count,
+            Neighbourhoods = items
+        }));
+    }
+
+    [Authorize]
+    [HttpGet("admin/locations/neighbourhoods")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminGetNeighbourhoods(
+        [FromQuery] Guid? stateId = null,
+        [FromQuery] string? state = null,
+        [FromQuery] string? search = null,
+        [FromQuery] int page = 1,
+        [FromQuery] int pageSize = 2000,
+        CancellationToken ct = default)
+    {
+        RequireAdmin();
+
+        page = Math.Max(1, page);
+        pageSize = Math.Clamp(pageSize, 10, 5000);
+
+        var query = _db.NigeriaNeighbourhoods.AsNoTracking().AsQueryable();
+
+        if (stateId.HasValue)
+        {
+            query = query.Where(n => n.StateId == stateId.Value);
+        }
+        else if (!string.IsNullOrWhiteSpace(state))
+        {
+            var sTerm = state.Trim().ToLower();
+            query = query.Where(n => n.StateName.ToLower() == sTerm || n.StateCode.ToLower() == sTerm);
+        }
+
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var term = search.Trim().ToLower();
+            query = query.Where(n =>
+                n.Name.ToLower().Contains(term) ||
+                n.StateName.ToLower().Contains(term) ||
+                (n.CityOrAxis != null && n.CityOrAxis.ToLower().Contains(term)) ||
+                (n.SearchAliases != null && n.SearchAliases.ToLower().Contains(term)));
+        }
+
+        int totalFiltered = await query.CountAsync(ct);
+        int totalAll = await _db.NigeriaNeighbourhoods.CountAsync(ct);
+
+        var stateBreakdown = await _db.NigeriaNeighbourhoods.AsNoTracking()
+            .GroupBy(n => new { n.StateId, n.StateCode, n.StateName })
+            .Select(g => new
+            {
+                g.Key.StateId,
+                g.Key.StateCode,
+                g.Key.StateName,
+                TotalCount = g.Count(),
+                ActiveCount = g.Count(x => x.IsActive)
+            })
+            .OrderByDescending(x => x.TotalCount)
+            .ThenBy(x => x.StateName)
+            .ToListAsync(ct);
+
+        var items = await query
+            .OrderBy(n => n.StateName)
+            .ThenBy(n => n.SortOrder)
+            .ThenBy(n => n.Name)
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
+            .Select(n => new
+            {
+                n.Id,
+                n.StateId,
+                n.StateCode,
+                n.StateName,
+                n.Name,
+                n.CityOrAxis,
+                n.SearchAliases,
+                n.SortOrder,
+                n.IsSystemSeeded,
+                n.IsActive,
+                n.UpdatedAtUtc
+            })
+            .ToListAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            Items = items,
+            Page = page,
+            PageSize = pageSize,
+            TotalCount = totalFiltered,
+            TotalPages = Math.Max(1, (int)Math.Ceiling(totalFiltered / (double)pageSize)),
+            TotalNeighbourhoodsSeeded = totalAll,
+            StatesCovered = stateBreakdown.Count,
+            StateBreakdown = stateBreakdown
+        }));
+    }
+
+    [Authorize]
+    [HttpPost("admin/locations/neighbourhoods")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminCreateNeighbourhoods(
+        [FromBody] CreateNigeriaNeighbourhoodsRequest req,
+        CancellationToken ct)
+    {
+        RequireAdmin();
+
+        var state = await _db.NigeriaStates.AsNoTracking()
+            .FirstOrDefaultAsync(s => s.Id == req.StateId, ct)
+            ?? throw new KeyNotFoundException("Selected state was not found.");
+
+        if (string.IsNullOrWhiteSpace(req.NamesCsv))
+            throw new InvalidOperationException("Please provide at least one neighbourhood name (comma-separated supported).");
+
+        var parsedNames = req.NamesCsv
+            .Split(new[] { ',', '\n', '\r', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (parsedNames.Count == 0)
+            throw new InvalidOperationException("No valid neighbourhood names were found in the input.");
+
+        var existingInState = (await _db.NigeriaNeighbourhoods.AsNoTracking()
+            .Where(n => n.StateId == state.Id)
+            .Select(n => n.Name)
+            .ToListAsync(ct))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        int baseSort = req.SortOrder > 0 ? req.SortOrder : existingInState.Count + 1;
+        var created = new List<NigeriaNeighbourhood>();
+        var skipped = new List<string>();
+
+        foreach (var rawName in parsedNames)
+        {
+            string cleanName = rawName.Trim();
+            if (!existingInState.Add(cleanName))
+            {
+                skipped.Add(cleanName);
+                continue;
+            }
+
+            string aliases = parsedNames.Count == 1 && !string.IsNullOrWhiteSpace(req.SearchAliases)
+                ? req.SearchAliases.Trim().ToLowerInvariant()
+                : BuildDefaultNeighbourhoodAliases(cleanName);
+
+            var entity = new NigeriaNeighbourhood
+            {
+                StateId = state.Id,
+                StateCode = state.Code,
+                StateName = state.Name,
+                Name = cleanName,
+                CityOrAxis = string.IsNullOrWhiteSpace(req.CityOrAxis) ? null : req.CityOrAxis.Trim(),
+                SearchAliases = aliases,
+                SortOrder = baseSort++,
+                IsSystemSeeded = false,
+                IsActive = req.IsActive
+            };
+            _db.NigeriaNeighbourhoods.Add(entity);
+            created.Add(entity);
+        }
+
+        if (created.Count == 0)
+        {
+            throw new InvalidOperationException(
+                $"Neighbourhood(s) already exist under {state.Name}: {string.Join(", ", skipped)}.");
+        }
+
+        _audit.EnqueueAudit(
+            "NigeriaNeighbourhood.Created",
+            nameof(NigeriaNeighbourhood),
+            created[0].Id.ToString(),
+            null,
+            _currentUser.UserId,
+            new
+            {
+                summary = $"Added {created.Count} neighbourhood(s) to {state.Name}: {string.Join(", ", created.Select(x => x.Name))}"
+            });
+
+        await _db.SaveChangesAsync(ct);
+        await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+
+        string msg = skipped.Count > 0
+            ? $"Added {created.Count} neighbourhood(s) to {state.Name} ({skipped.Count} already existed and were skipped: {string.Join(", ", skipped)})."
+            : $"Added {created.Count} neighbourhood(s) to {state.Name}: {string.Join(", ", created.Select(x => x.Name))}.";
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            StateId = state.Id,
+            StateName = state.Name,
+            CreatedCount = created.Count,
+            SkippedCount = skipped.Count,
+            Created = created.Select(MapNeighbourhoodDto).ToList(),
+            SkippedDuplicates = skipped
+        }, msg));
+    }
+
+    [Authorize]
+    [HttpPut("admin/locations/neighbourhoods/{id:guid}")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminUpdateNeighbourhood(
+        Guid id,
+        [FromBody] UpdateNigeriaNeighbourhoodRequest req,
+        CancellationToken ct)
+    {
+        RequireAdmin();
+
+        var entity = await _db.NigeriaNeighbourhoods.FirstOrDefaultAsync(n => n.Id == id, ct)
+                     ?? throw new KeyNotFoundException("Neighbourhood not found.");
+
+        var state = await _db.NigeriaStates.AsNoTracking()
+            .FirstOrDefaultAsync(s => s.Id == req.StateId, ct)
+            ?? throw new KeyNotFoundException("Selected state was not found.");
+
+        if (string.IsNullOrWhiteSpace(req.Name))
+            throw new InvalidOperationException("Neighbourhood name is required.");
+
+        string cleanName = req.Name.Trim();
+        bool dup = await _db.NigeriaNeighbourhoods.AnyAsync(
+            n => n.Id != entity.Id && n.StateId == state.Id && n.Name.ToLower() == cleanName.ToLower(), ct);
+        if (dup)
+            throw new InvalidOperationException($"Neighbourhood '{cleanName}' already exists under {state.Name}.");
+
+        entity.StateId = state.Id;
+        entity.StateCode = state.Code;
+        entity.StateName = state.Name;
+        entity.Name = cleanName;
+        entity.CityOrAxis = string.IsNullOrWhiteSpace(req.CityOrAxis) ? null : req.CityOrAxis.Trim();
+        entity.SearchAliases = string.IsNullOrWhiteSpace(req.SearchAliases)
+            ? BuildDefaultNeighbourhoodAliases(cleanName)
+            : req.SearchAliases.Trim().ToLowerInvariant();
+        entity.SortOrder = req.SortOrder;
+        entity.IsActive = req.IsActive;
+
+        _audit.EnqueueAudit(
+            "NigeriaNeighbourhood.Updated",
+            nameof(NigeriaNeighbourhood),
+            entity.Id.ToString(),
+            null,
+            _currentUser.UserId,
+            new { summary = $"Updated neighbourhood '{entity.Name}' under {state.Name}" });
+
+        await _db.SaveChangesAsync(ct);
+        await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+
+        return Ok(new ApiEnvelope<object>(true, MapNeighbourhoodDto(entity), $"Updated neighbourhood '{entity.Name}' ({state.Name})."));
+    }
+
+    [Authorize]
+    [HttpDelete("admin/locations/neighbourhoods/{id:guid}")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminDeleteNeighbourhood(Guid id, CancellationToken ct)
+    {
+        RequireAdmin();
+
+        var entity = await _db.NigeriaNeighbourhoods.FirstOrDefaultAsync(n => n.Id == id, ct)
+                     ?? throw new KeyNotFoundException("Neighbourhood not found.");
+
+        string removedName = entity.Name;
+        string stateName = entity.StateName;
+
+        _db.NigeriaNeighbourhoods.Remove(entity);
+        _audit.EnqueueAudit(
+            "NigeriaNeighbourhood.Removed",
+            nameof(NigeriaNeighbourhood),
+            id.ToString(),
+            null,
+            _currentUser.UserId,
+            new { summary = $"Removed neighbourhood '{removedName}' from {stateName}" });
+
+        await _db.SaveChangesAsync(ct);
+        await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+
+        return Ok(new ApiEnvelope<object>(true, new { Id = id, Name = removedName, StateName = stateName },
+            $"Removed neighbourhood '{removedName}' from {stateName}."));
+    }
+
+    [Authorize]
+    [HttpPatch("admin/locations/neighbourhoods/{id:guid}/toggle")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminToggleNeighbourhood(
+        Guid id,
+        [FromBody] ToggleLookupActiveRequest? req,
+        CancellationToken ct)
+    {
+        RequireAdmin();
+
+        var entity = await _db.NigeriaNeighbourhoods.FirstOrDefaultAsync(n => n.Id == id, ct)
+                     ?? throw new KeyNotFoundException("Neighbourhood not found.");
+
+        entity.IsActive = req?.IsActive ?? !entity.IsActive;
+        _audit.EnqueueAudit(
+            entity.IsActive ? "NigeriaNeighbourhood.Enabled" : "NigeriaNeighbourhood.Disabled",
+            nameof(NigeriaNeighbourhood),
+            entity.Id.ToString(),
+            null,
+            _currentUser.UserId,
+            new { summary = $"{(entity.IsActive ? "Enabled" : "Disabled")} neighbourhood '{entity.Name}' ({entity.StateName})" });
+
+        await _db.SaveChangesAsync(ct);
+        await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+
+        return Ok(new ApiEnvelope<object>(true, MapNeighbourhoodDto(entity),
+            $"Neighbourhood '{entity.Name}' ({entity.StateName}) is now {(entity.IsActive ? "active" : "disabled")}."));
+    }
+
+    private static object MapNeighbourhoodDto(NigeriaNeighbourhood n) => new
+    {
+        n.Id,
+        n.StateId,
+        n.StateCode,
+        n.StateName,
+        n.Name,
+        n.CityOrAxis,
+        n.SearchAliases,
+        n.SortOrder,
+        n.IsSystemSeeded,
+        n.IsActive,
+        n.UpdatedAtUtc
+    };
+
+    private static string BuildDefaultNeighbourhoodAliases(string name)
+    {
+        var lower = name.Trim().ToLowerInvariant();
+        var aliases = new List<string> { lower };
+        var withoutParens = Regex.Replace(lower, @"\s*\([^)]*\)", "").Trim();
+        if (!string.IsNullOrWhiteSpace(withoutParens) && !aliases.Contains(withoutParens))
+            aliases.Add(withoutParens);
+        return string.Join(",", aliases);
+    }
+
+    private static string GenerateSafeCode(string raw)
+    {
+        var cleaned = Regex.Replace(raw.Trim(), @"[^A-Za-z0-9]+", " ")
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Select(w => char.ToUpperInvariant(w[0]) + (w.Length > 1 ? w[1..] : string.Empty));
+        var joined = string.Concat(cleaned);
+        return string.IsNullOrWhiteSpace(joined) ? $"Custom{Guid.NewGuid().ToString("N")[..6]}" : joined;
+    }
+
+    private static string? ResolveSystemEnumValue(string category, string code, string? explicitValue)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitValue))
+        {
+            if (category.Equals("PropertyType", StringComparison.OrdinalIgnoreCase) &&
+                Enum.TryParse<PropertyType>(explicitValue, true, out var pt))
+                return pt.ToString();
+            if (category.Equals("PropertyCondition", StringComparison.OrdinalIgnoreCase) &&
+                Enum.TryParse<PropertyCondition>(explicitValue, true, out var pc))
+                return pc.ToString();
+            if (category.Equals("FurnishingType", StringComparison.OrdinalIgnoreCase) &&
+                Enum.TryParse<FurnishingType>(explicitValue, true, out var ft))
+                return ft.ToString();
+        }
+
+        if (category.Equals("PropertyType", StringComparison.OrdinalIgnoreCase))
+            return Enum.TryParse<PropertyType>(code, true, out var pt) ? pt.ToString() : nameof(PropertyType.Other);
+
+        if (category.Equals("PropertyCondition", StringComparison.OrdinalIgnoreCase))
+            return Enum.TryParse<PropertyCondition>(code, true, out var pc) ? pc.ToString() : nameof(PropertyCondition.Good);
+
+        if (category.Equals("FurnishingType", StringComparison.OrdinalIgnoreCase))
+            return Enum.TryParse<FurnishingType>(code, true, out var ft) ? ft.ToString() : nameof(FurnishingType.Unfurnished);
+
+        return explicitValue;
+    }
+}

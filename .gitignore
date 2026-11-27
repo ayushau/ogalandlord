@@ -1,0 +1,59 @@
+# .NET / C#
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+TestResults/
+.vs/
+*.user
+*.rsuser
+*.suo
+*.userosscache
+*.sln.docstates
+project.lock.json
+project.fragment.lock.json
+artifacts/
+
+# Local & Environment-Specific AppSettings / Secrets
+appsettings.Development.json
+appsettings.Local.json
+appsettings.Production.json
+**/Credentials/*.json
+*.pfx
+*.pem
+*.key
+*.p12
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Node / Frontend / Mobile (Vite, TypeScript, Expo)
+node_modules/
+dist/
+dist-ssr/
+build/
+.expo/
+.expo-shared/
+web-build/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Terraform / Infrastructure local state
+**/.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+override.tf
+override.tf.json
+
+# Editors & OS
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db

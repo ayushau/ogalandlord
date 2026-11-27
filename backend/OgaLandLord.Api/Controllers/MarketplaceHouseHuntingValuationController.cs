@@ -1,0 +1,1180 @@
+using System.Text.Json;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using OgaLandLord.Api.Infrastructure;
+using OgaLandLord.Application.Common;
+using OgaLandLord.Application.Modules.AI;
+using OgaLandLord.Application.Modules.HouseHunting;
+using OgaLandLord.Application.Modules.Valuation;
+using OgaLandLord.Contracts.Common;
+using OgaLandLord.Contracts.Modules;
+using OgaLandLord.Domain.Common;
+using OgaLandLord.Domain.Modules.HouseHunting;
+using OgaLandLord.Domain.Modules.Marketplace;
+using OgaLandLord.Domain.Modules.Subscriptions;
+using OgaLandLord.Domain.Modules.Valuation;
+
+namespace OgaLandLord.Api.Controllers;
+
+[ApiController]
+[Route("api/v1")]
+public class MarketplaceHouseHuntingValuationController : ControllerBase
+{
+    private readonly IAppDbContext _db;
+    private readonly ICurrentUserContext _currentUser;
+    private readonly DeterministicValuationEngine _valuationEngine;
+    private readonly HouseHuntingDiscoveryService _houseHunting;
+    private readonly GroundedAIOrchestrator _ai;
+    private readonly IAuditService _audit;
+    private readonly OgaLandLord.Infrastructure.Connectors.ILiveConnectorWebScraperService? _liveScraper;
+
+    public MarketplaceHouseHuntingValuationController(
+        IAppDbContext db,
+        ICurrentUserContext currentUser,
+        DeterministicValuationEngine valuationEngine,
+        HouseHuntingDiscoveryService houseHunting,
+        GroundedAIOrchestrator ai,
+        IAuditService audit,
+        OgaLandLord.Infrastructure.Connectors.ILiveConnectorWebScraperService? liveScraper = null)
+    {
+        _db = db;
+        _currentUser = currentUser;
+        _valuationEngine = valuationEngine;
+        _houseHunting = houseHunting;
+        _ai = ai;
+        _audit = audit;
+        _liveScraper = liveScraper;
+    }
+
+    // --- Registered-Tenant & Landlord Rental Directory (Restricted from Anonymous Public) ---
+    [Authorize]
+    [HttpGet("listings/search")]
+    [HttpGet("listings")]
+    public async Task<ActionResult<ApiEnvelope<object>>> SearchListings([FromQuery] ListingSearchQuery q, CancellationToken ct)
+    {
+        await SubscriptionAccessGuard.RequireTenantFeatureAsync(
+            _db, _currentUser, _currentUser.UserId!.Value, SubscriptionFeatureCatalog.TenantMarketplaceSearch, ct);
+        var query = _db.PropertyListings.AsNoTracking()
+            .Include(l => l.Images)
+            .Where(l => l.Status == ListingStatus.Published);
+
+        if (!string.IsNullOrWhiteSpace(q.PropertyRef))
+        {
+            var refTerm = q.PropertyRef.Trim().ToLowerInvariant();
+            query = query.Where(l => l.PropertyRef.ToLower().Contains(refTerm));
+        }
+
+        if (!string.IsNullOrWhiteSpace(q.Query))
+        {
+            var term = q.Query.Trim().ToLowerInvariant();
+            query = query.Where(l =>
+                l.Title.ToLower().Contains(term) ||
+                l.PropertyRef.ToLower().Contains(term) ||
+                l.PropertySubtype.ToLower().Contains(term) ||
+                l.Description.ToLower().Contains(term) ||
+                (l.EstateName != null && l.EstateName.ToLower().Contains(term)) ||
+                l.StreetAddress.ToLower().Contains(term) ||
+                l.Neighbourhood.ToLower().Contains(term) ||
+                l.CityOrLga.ToLower().Contains(term) ||
+                l.State.ToLower().Contains(term) ||
+                (l.FacilitiesJson != null && l.FacilitiesJson.ToLower().Contains(term)));
+        }
+
+        if (!string.IsNullOrWhiteSpace(q.LettingCategory))
+            query = query.Where(l => l.LettingCategory.ToLower() == q.LettingCategory.Trim().ToLower());
+        if (!string.IsNullOrWhiteSpace(q.State))
+            query = query.Where(l => l.State.ToLower() == q.State.Trim().ToLower());
+        if (!string.IsNullOrWhiteSpace(q.CityOrLga))
+            query = query.Where(l => l.CityOrLga.ToLower().Contains(q.CityOrLga.Trim().ToLower()));
+        if (!string.IsNullOrWhiteSpace(q.Neighbourhood))
+            query = query.Where(l => l.Neighbourhood.ToLower().Contains(q.Neighbourhood.Trim().ToLower()));
+        if (!string.IsNullOrWhiteSpace(q.EstateName))
+            query = query.Where(l => l.EstateName != null && l.EstateName.ToLower().Contains(q.EstateName.Trim().ToLower()));
+        if (q.PropertyType.HasValue)
+            query = query.Where(l => l.PropertyType == q.PropertyType.Value);
+        if (!string.IsNullOrWhiteSpace(q.PropertySubtype))
+            query = query.Where(l => l.PropertySubtype.ToLower().Contains(q.PropertySubtype.Trim().ToLower()));
+        if (q.Bedrooms.HasValue)
+            query = query.Where(l => l.Bedrooms == q.Bedrooms.Value);
+        if (q.MinBedrooms.HasValue)
+            query = query.Where(l => l.Bedrooms >= q.MinBedrooms.Value);
+        if (q.MaxBedrooms.HasValue)
+            query = query.Where(l => l.Bedrooms <= q.MaxBedrooms.Value);
+        if (q.MinBathrooms.HasValue)
+            query = query.Where(l => l.Bathrooms >= q.MinBathrooms.Value);
+        if (q.MinToilets.HasValue)
+            query = query.Where(l => l.Toilets >= q.MinToilets.Value);
+        if (q.MinParkingSpaces.HasValue)
+            query = query.Where(l => l.ParkingSpaces >= q.MinParkingSpaces.Value);
+        if (q.MinFloorAreaSqm.HasValue)
+            query = query.Where(l => l.FloorAreaSqm != null && l.FloorAreaSqm >= q.MinFloorAreaSqm.Value);
+        if (q.MinRent.HasValue)
+            query = query.Where(l => l.AskingRent >= q.MinRent.Value);
+        if (q.MaxRent.HasValue)
+            query = query.Where(l => l.AskingRent <= q.MaxRent.Value);
+        if (q.MaxTotalPackage.HasValue)
+            query = query.Where(l => l.TotalInitialPackage <= q.MaxTotalPackage.Value);
+        if (q.MaxServiceCharge.HasValue)
+            query = query.Where(l => l.ServiceCharge <= q.MaxServiceCharge.Value);
+        if (q.RentFrequency.HasValue)
+            query = query.Where(l => l.RentFrequency == q.RentFrequency.Value);
+        if (q.Furnishing.HasValue)
+            query = query.Where(l => l.Furnishing == q.Furnishing.Value);
+        if (q.Condition.HasValue)
+            query = query.Where(l => l.Condition == q.Condition.Value);
+        if (!string.IsNullOrWhiteSpace(q.FloorLevel))
+            query = query.Where(l => l.FloorLevel != null && l.FloorLevel.ToLower().Contains(q.FloorLevel.Trim().ToLower()));
+        if (q.IsServiced == true)
+            query = query.Where(l => l.IsServiced || l.PropertyType == PropertyType.ServicedApartment || l.Furnishing == FurnishingType.Serviced);
+        if (q.IsFurnished == true)
+            query = query.Where(l => l.Furnishing == FurnishingType.FullyFurnished || l.Furnishing == FurnishingType.SemiFurnished);
+        if (q.IsNewlyBuilt == true)
+            query = query.Where(l => l.IsNewlyBuilt || l.Condition == PropertyCondition.NewlyBuilt);
+        if (q.HasBoysQuarters == true)
+            query = query.Where(l => l.HasBoysQuarters || l.BoysQuartersRooms > 0);
+        if (q.AllRoomsEnSuite == true)
+            query = query.Where(l => l.AllRoomsEnSuite);
+        if (q.IsGatedEstate == true)
+            query = query.Where(l => l.IsGatedEstate);
+        if (q.Has24HrSecurity == true)
+            query = query.Where(l => l.Has24HrSecurity);
+        if (q.HasStandbyGenerator == true)
+            query = query.Where(l => l.HasStandbyGenerator);
+        if (q.HasSolarInverter == true)
+            query = query.Where(l => l.HasSolarInverter);
+        if (q.HasPrepaidMeter == true)
+            query = query.Where(l => l.HasPrepaidMeter);
+        if (q.HasBoreholeWater == true)
+            query = query.Where(l => l.HasBoreholeWater);
+        if (q.HasWaterTreatment == true)
+            query = query.Where(l => l.HasWaterTreatment);
+        if (q.HasFittedKitchen == true)
+            query = query.Where(l => l.HasFittedKitchen);
+        if (q.HasSwimmingPool == true)
+            query = query.Where(l => l.HasSwimmingPool);
+        if (q.HasGym == true)
+            query = query.Where(l => l.HasGym);
+        if (q.HasElevator == true)
+            query = query.Where(l => l.HasElevator);
+        if (q.HasCctv == true)
+            query = query.Where(l => l.HasCctv);
+        if (q.HasBalcony == true)
+            query = query.Where(l => l.HasBalcony);
+        if (q.HasFibreInternet == true)
+            query = query.Where(l => l.HasFibreInternet);
+        if (q.IsTarredRoadAccess == true)
+            query = query.Where(l => l.IsTarredRoadAccess);
+        if (q.IsPetFriendly == true)
+            query = query.Where(l => l.IsPetFriendly);
+        if (q.HasVideoTour == true)
+            query = query.Where(l => l.VideoTourUrl != null && l.VideoTourUrl != "");
+        if (q.AddedWithinDays.HasValue && q.AddedWithinDays.Value > 0)
+        {
+            var cutoff = DateTime.UtcNow.AddDays(-q.AddedWithinDays.Value);
+            query = query.Where(l => l.PublishedAtUtc >= cutoff);
+        }
+        if (!string.IsNullOrWhiteSpace(q.AttributionType))
+            query = query.Where(l => l.AttributionType.ToLower() == q.AttributionType.Trim().ToLower());
+        if (q.VerifiedOnly == true)
+            query = query.Where(l => l.IsVerifiedSource);
+
+        var allMatching = await query.OrderByDescending(l => l.PublishedAtUtc).ToListAsync(ct);
+
+        var valIds = allMatching.Where(l => l.LatestValuationId.HasValue).Select(l => l.LatestValuationId!.Value).Distinct().ToList();
+        var valuationsMap = await _db.PropertyValuations.AsNoTracking()
+            .Where(v => valIds.Contains(v.Id))
+            .ToDictionaryAsync(v => v.Id, ct);
+
+        var enriched = allMatching.Select(l =>
+        {
+            var val = l.LatestValuationId.HasValue ? valuationsMap.GetValueOrDefault(l.LatestValuationId.Value) : null;
+            decimal computedTotal = l.TotalInitialPackage > 0
+                ? l.TotalInitialPackage
+                : l.AskingRent + l.ServiceCharge + l.CautionDeposit + l.LegalFeeAmount + l.AgencyFeeAmount;
+            return new
+            {
+                l.Id,
+                l.Slug,
+                l.PropertyRef,
+                l.LettingCategory,
+                l.PropertySubtype,
+                l.Title,
+                l.Description,
+                PropertyType = l.PropertyType.ToString(),
+                Condition = l.Condition.ToString(),
+                Furnishing = l.Furnishing.ToString(),
+                l.StreetAddress,
+                l.EstateName,
+                l.Neighbourhood,
+                l.CityOrLga,
+                l.State,
+                l.Latitude,
+                l.Longitude,
+                l.Bedrooms,
+                l.Bathrooms,
+                l.Toilets,
+                l.FloorAreaSqm,
+                l.PlotSizeSqm,
+                l.FloorLevel,
+                l.TotalFloorsInBuilding,
+                l.BoysQuartersRooms,
+                l.AskingRent,
+                l.ServiceCharge,
+                l.ServiceChargeBreakdown,
+                l.CautionDeposit,
+                l.LegalFeeAmount,
+                l.AgencyFeeAmount,
+                TotalInitialPackage = computedTotal,
+                l.MinimumTenancyMonths,
+                RentFrequency = l.RentFrequency.ToString(),
+                l.IsServiced,
+                l.IsNewlyBuilt,
+                l.HasBoysQuarters,
+                l.AllRoomsEnSuite,
+                l.IsGatedEstate,
+                l.HasPrepaidMeter,
+                l.HasBoreholeWater,
+                l.HasWaterTreatment,
+                l.Has24HrSecurity,
+                l.HasStandbyGenerator,
+                l.HasSolarInverter,
+                l.HasFittedKitchen,
+                l.HasPopCeiling,
+                l.HasSwimmingPool,
+                l.HasGym,
+                l.HasElevator,
+                l.HasCctv,
+                l.HasBalcony,
+                l.HasFibreInternet,
+                l.IsTarredRoadAccess,
+                l.IsPetFriendly,
+                l.VideoTourUrl,
+                l.ParkingSpaces,
+                l.AttributionType,
+                l.AttributionName,
+                l.IsVerifiedSource,
+                l.AvailabilityConfirmed,
+                l.PublishedAtUtc,
+                l.LastVerifiedFreshAtUtc,
+                CoverImage = l.Images.OrderBy(i => i.SortOrder).FirstOrDefault()?.Url,
+                Images = l.Images.OrderBy(i => i.SortOrder).Select(i => i.Url).ToList(),
+                Facilities = string.IsNullOrWhiteSpace(l.FacilitiesJson) ? new List<string>() : JsonSerializer.Deserialize<List<string>>(l.FacilitiesJson) ?? new List<string>(),
+                VerificationWarnings = BuildVerificationIndicators(l),
+                Valuation = val is null ? null : new
+                {
+                    val.Id,
+                    Classification = val.Classification.ToString(),
+                    Confidence = val.Confidence.ToString(),
+                    val.ConfidenceScore,
+                    val.BenchmarkMedianRent,
+                    val.EstimatedRangeLow,
+                    val.EstimatedRangeHigh,
+                    val.PriceDeviationPercent,
+                    val.ComparableSampleCount,
+                    PriceBasis = val.PriceBasis.ToString(),
+                    val.GroundedExplanation,
+                    val.NegotiationGuidance,
+                    val.AssessedAtUtc
+                }
+            };
+        }).ToList();
+
+        if (q.Classification.HasValue)
+        {
+            string clsName = q.Classification.Value.ToString();
+            enriched = enriched.Where(x => x.Valuation?.Classification == clsName).ToList();
+        }
+
+        enriched = (q.SortBy?.Trim().ToLowerInvariant()) switch
+        {
+            "lowestrent" => enriched.OrderBy(x => x.AskingRent).ToList(),
+            "highestrent" => enriched.OrderByDescending(x => x.AskingRent).ToList(),
+            "lowesttotalpackage" => enriched.OrderBy(x => x.TotalInitialPackage).ToList(),
+            "mostbedrooms" => enriched.OrderByDescending(x => x.Bedrooms).ThenBy(x => x.AskingRent).ToList(),
+            "bestvaluerating" => enriched.OrderBy(x => x.Valuation?.PriceDeviationPercent ?? 999m).ToList(),
+            _ => enriched.OrderByDescending(x => x.PublishedAtUtc).ToList()
+        };
+
+        int page = Math.Max(1, q.Page);
+        int pageSize = Math.Clamp(q.PageSize, 1, 50);
+        int total = enriched.Count;
+        var paged = enriched.Skip((page - 1) * pageSize).Take(pageSize).ToList();
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            Items = paged,
+            Page = page,
+            PageSize = pageSize,
+            TotalCount = total,
+            TotalPages = (int)Math.Ceiling(total / (double)pageSize)
+        }));
+    }
+
+    [Authorize]
+    [HttpGet("listings/{idOrSlug}")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetListingDetail(string idOrSlug, CancellationToken ct)
+    {
+        PropertyListing? listing = Guid.TryParse(idOrSlug, out var gid)
+            ? await _db.PropertyListings.AsNoTracking().Include(l => l.Images).FirstOrDefaultAsync(l => l.Id == gid, ct)
+            : await _db.PropertyListings.AsNoTracking().Include(l => l.Images).FirstOrDefaultAsync(l => l.Slug == idOrSlug, ct);
+
+        if (listing is null)
+            throw new KeyNotFoundException("Listing not found.");
+
+        PropertyValuation? val = null;
+        if (listing.LatestValuationId.HasValue)
+        {
+            val = await _db.PropertyValuations.AsNoTracking()
+                .Include(v => v.Comparables)
+                .FirstOrDefaultAsync(v => v.Id == listing.LatestValuationId.Value, ct);
+        }
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            Listing = listing,
+            VerificationWarnings = BuildVerificationIndicators(listing),
+            Valuation = val
+        }));
+    }
+
+    [Authorize]
+    [HttpPost("listings")]
+    public async Task<ActionResult<ApiEnvelope<object>>> PublishListing([FromBody] PublishListingRequest req, CancellationToken ct)
+    {
+        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var org = await _db.Organisations.AsNoTracking().FirstAsync(o => o.Id == orgId, ct);
+
+        // Potential duplicate detection (SRS FR-MKT-014)
+        string dupSig = $"{req.State.Trim().ToLowerInvariant()}|{req.Neighbourhood.Trim().ToLowerInvariant()}|{req.StreetAddress.Trim().ToLowerInvariant()}|{req.Bedrooms}|{Math.Round(req.AskingRent)}";
+        bool potentialDuplicate = await _db.PropertyListings.AsNoTracking()
+            .AnyAsync(l => l.PotentialDuplicateSignature == dupSig && l.Status == ListingStatus.Published, ct);
+
+        var listing = new PropertyListing
+        {
+            OrganisationId = orgId,
+            PropertyId = req.PropertyId,
+            UnitId = req.UnitId,
+            PublishedByUserId = _currentUser.UserId!.Value,
+            Title = req.Title.Trim(),
+            Slug = $"{req.Title.Trim().ToLowerInvariant().Replace(" ", "-")}-{Guid.NewGuid().ToString("N")[..6]}",
+            Description = req.Description.Trim(),
+            PropertyType = req.PropertyType,
+            Condition = req.Condition,
+            Furnishing = req.Furnishing,
+            Status = potentialDuplicate ? ListingStatus.PendingModeration : ListingStatus.Published,
+            StreetAddress = req.StreetAddress,
+            EstateName = req.EstateName,
+            Neighbourhood = req.Neighbourhood.Trim(),
+            CityOrLga = req.CityOrLga.Trim(),
+            State = req.State.Trim(),
+            Latitude = req.Latitude,
+            Longitude = req.Longitude,
+            Bedrooms = req.Bedrooms,
+            Bathrooms = req.Bathrooms,
+            Toilets = req.Toilets,
+            FloorAreaSqm = req.FloorAreaSqm,
+            AskingRent = decimal.Round(req.AskingRent, 2),
+            ServiceCharge = decimal.Round(req.ServiceCharge, 2),
+            CautionDeposit = decimal.Round(req.CautionDeposit, 2),
+            RentFrequency = req.RentFrequency,
+            FacilitiesJson = req.Facilities is null ? null : JsonSerializer.Serialize(req.Facilities),
+            AttributionType = "DirectLandlord",
+            AttributionName = org.Name,
+            IsVerifiedSource = org.IsVerified,
+            PotentialDuplicateSignature = dupSig,
+            IsFlaggedPotentialDuplicate = potentialDuplicate
+        };
+        _db.PropertyListings.Add(listing);
+
+        if (req.ImageUrls is not null && req.ImageUrls.Count > 0)
+        {
+            int idx = 0;
+            foreach (var img in req.ImageUrls.Where(x => !string.IsNullOrWhiteSpace(x)))
+            {
+                _db.ListingImages.Add(new ListingImage
+                {
+                    PropertyListingId = listing.Id,
+                    Url = img.Trim(),
+                    Caption = listing.Title,
+                    IsCover = idx == 0,
+                    SortOrder = ++idx
+                });
+            }
+        }
+
+        var val = await _valuationEngine.EvaluateAsync(new ValuationSubjectInput(
+            listing.Title, listing.State, listing.CityOrLga, listing.Neighbourhood, listing.EstateName,
+            listing.PropertyType, listing.Condition, listing.Furnishing, listing.Bedrooms, listing.Bathrooms,
+            listing.FloorAreaSqm, listing.AskingRent, listing.RentFrequency, listing.Latitude, listing.Longitude,
+            listing.Has24HrSecurity, listing.HasStandbyGenerator, listing.Id), ct);
+        _db.PropertyValuations.Add(val);
+        listing.LatestValuationId = val.Id;
+
+        _audit.EnqueueOutboxEvent(EventRoutingKeys.PropertyListingPublished, listing.Id, orgId);
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, new { Listing = listing, Valuation = val },
+            potentialDuplicate ? "Listing submitted and queued for duplicate moderation review." : "Listing published with AI rental assessment."));
+    }
+
+    [Authorize]
+    [HttpPost("listings/{id:guid}/enquiries")]
+    public async Task<ActionResult<ApiEnvelope<object>>> SubmitEnquiry(Guid id, [FromBody] CreateListingEnquiryRequest req, CancellationToken ct)
+    {
+        var listing = await _db.PropertyListings.AsNoTracking().FirstOrDefaultAsync(l => l.Id == id, ct)
+                      ?? throw new KeyNotFoundException("Listing not found.");
+
+        var enq = new ListingEnquiry
+        {
+            PropertyListingId = listing.Id,
+            ProspectiveTenantUserId = _currentUser.UserId,
+            EnquirerName = req.Name.Trim(),
+            EnquirerEmail = req.Email.Trim(),
+            EnquirerPhone = req.Phone.Trim(),
+            Message = req.Message.Trim(),
+            PreferredInspectionDateUtc = req.PreferredInspectionDateUtc
+        };
+        _db.ListingEnquiries.Add(enq);
+        await _db.SaveChangesAsync(ct);
+        return Ok(new ApiEnvelope<object>(true, enq, "Enquiry delivered to verified landlord/agent."));
+    }
+
+    [Authorize]
+    [HttpPost("listings/{id:guid}/report")]
+    public async Task<ActionResult<ApiEnvelope<object>>> ReportListing(Guid id, [FromBody] ReportListingRequest req, CancellationToken ct)
+    {
+        var report = new ListingReport
+        {
+            PropertyListingId = id,
+            ReporterUserId = _currentUser.UserId,
+            ReasonCategory = req.ReasonCategory,
+            Details = req.Details.Trim()
+        };
+        _db.ListingReports.Add(report);
+        await _db.SaveChangesAsync(ct);
+        return Ok(new ApiEnvelope<object>(true, report, "Listing flagged for moderation review."));
+    }
+
+    // --- Tenant Pay-As-You-Go AI Credits & AI House Hunting ---
+    [AllowAnonymous]
+    [HttpGet("ai-credits/config")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetTenantAiCreditConfig(CancellationToken ct)
+    {
+        var (pricePerCredit, minCredits) = await _houseHunting.GetTenantAiCreditPricingAsync(ct);
+        int[] presetQuantities = [25, 50, 100, 250, 500];
+        var bundles = presetQuantities.Select(q => new
+        {
+            Credits = q,
+            PricePerCreditNgn = pricePerCredit,
+            TotalAmountNgn = decimal.Round(q * pricePerCredit, 2),
+            EquivalentInputTokens = q * Domain.Modules.AI.AiCreditCalculator.InputTokensPerCredit,
+            EquivalentOutputTokens = q * Domain.Modules.AI.AiCreditCalculator.OutputTokensPerCredit
+        }).ToList();
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            PricePerCreditNgn = pricePerCredit,
+            MinCreditPurchase = minCredits,
+            InputTokensPerCredit = Domain.Modules.AI.AiCreditCalculator.InputTokensPerCredit,
+            OutputTokensPerCredit = Domain.Modules.AI.AiCreditCalculator.OutputTokensPerCredit,
+            OutputToInputWeight = Domain.Modules.AI.AiCreditCalculator.OutputToInputWeight,
+            WeightRatioLabel = "4:1 (1 Output Token = 4 Input Tokens)",
+            CreditEquivalenceLabel = "1 Credit = 1,000 Input Tokens or 250 Output Tokens",
+            Currency = "NGN",
+            SuggestedBundles = bundles
+        }));
+    }
+
+    [Authorize]
+    [HttpGet("ai-credits/my-wallet")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetMyAiCreditWalletAndUsage(CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var (pricePerCredit, minCredits) = await _houseHunting.GetTenantAiCreditPricingAsync(ct);
+
+        var wallet = await _db.TenantAiCreditWallets.AsNoTracking()
+            .FirstOrDefaultAsync(w => w.UserId == uid, ct);
+
+        var purchases = await _db.TenantAiCreditPurchases.AsNoTracking()
+            .Where(p => p.UserId == uid)
+            .OrderByDescending(p => p.CreatedAtUtc)
+            .Take(100)
+            .Select(p => new
+            {
+                p.Id,
+                Reference = p.PaymentReference,
+                p.PaymentReference,
+                p.CreditsPurchased,
+                p.PricePerCreditNgn,
+                p.AmountPaidNgn,
+                p.Currency,
+                Status = p.PaymentStatus.ToString(),
+                CompletedAtUtc = p.VerifiedAtUtc,
+                p.VerifiedAtUtc,
+                p.CreatedAtUtc
+            })
+            .ToListAsync(ct);
+
+        var rawReqs = await _db.AIRequests.AsNoTracking()
+            .Where(r => r.UserId == uid && r.OrganisationId == null)
+            .OrderByDescending(r => r.CreatedAtUtc)
+            .Take(200)
+            .ToListAsync(ct);
+
+        var reqIds = rawReqs.Select(r => r.Id).ToList();
+        var usageByReq = reqIds.Count == 0
+            ? new Dictionary<Guid, Domain.Modules.AI.AIUsageRecord>()
+            : (await _db.AIUsageRecords.AsNoTracking()
+                .Where(u => reqIds.Contains(u.AIRequestId))
+                .ToListAsync(ct))
+                .GroupBy(u => u.AIRequestId)
+                .ToDictionary(g => g.Key, g => g.First());
+
+        var usageLogs = rawReqs.Select(r =>
+        {
+            var u = usageByReq.GetValueOrDefault(r.Id);
+            int pTok = u?.PromptTokens ?? 0;
+            int cTok = u?.CompletionTokens ?? 0;
+            var (weighted, calcCredits) = Domain.Modules.AI.AiCreditCalculator.CalculateCreditsFromTokens(pTok, cTok);
+            decimal creditsDeducted = u?.CreditsUsed > 0m ? u.CreditsUsed : calcCredits;
+            return new
+            {
+                r.Id,
+                r.CreatedAtUtc,
+                r.AssistantDomain,
+                r.ModelUsed,
+                PromptSummary = r.RedactedInputSummary,
+                PromptTokens = pTok,
+                CompletionTokens = cTok,
+                TotalTokens = pTok + cTok,
+                WeightedTokens = u?.WeightedTokens > 0 ? u.WeightedTokens : weighted,
+                CreditsUsed = creditsDeducted,
+                CreditsBalanceAfter = u?.CreditsBalanceAfter,
+                ChargedAmountNgn = u?.ChargedAmountNgn ?? decimal.Round(creditsDeducted * pricePerCredit, 4)
+            };
+        }).ToList();
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            BalanceCredits = wallet?.BalanceCredits ?? 0m,
+            TotalCreditsPurchased = wallet?.TotalCreditsPurchased ?? 0m,
+            TotalCreditsUsed = wallet?.TotalCreditsUsed ?? usageLogs.Sum(x => x.CreditsUsed),
+            TotalAmountSpentNgn = wallet?.TotalAmountSpentNgn ?? 0m,
+            LastTopUpAtUtc = wallet?.LastTopUpAtUtc,
+            LastUsedAtUtc = wallet?.LastUsedAtUtc,
+            TotalRequests = usageLogs.Count,
+            TotalAiCalls = usageLogs.Count,
+            TotalPromptTokens = usageLogs.Sum(x => (long)x.PromptTokens),
+            TotalCompletionTokens = usageLogs.Sum(x => (long)x.CompletionTokens),
+            TotalTokens = usageLogs.Sum(x => (long)x.TotalTokens),
+            TotalWeightedTokens = usageLogs.Sum(x => (long)x.WeightedTokens),
+            PricePerCreditNgn = pricePerCredit,
+            MinCreditPurchase = minCredits,
+            InputTokensPerCredit = Domain.Modules.AI.AiCreditCalculator.InputTokensPerCredit,
+            OutputTokensPerCredit = Domain.Modules.AI.AiCreditCalculator.OutputTokensPerCredit,
+            OutputToInputWeight = Domain.Modules.AI.AiCreditCalculator.OutputToInputWeight,
+            Purchases = purchases,
+            UsageLogs = usageLogs
+        }));
+    }
+
+    [AllowAnonymous]
+    [HttpGet("house-hunting/fee-config")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetUniformFeeConfig(CancellationToken ct)
+    {
+        var (pricePerCredit, minCredits) = await _houseHunting.GetTenantAiCreditPricingAsync(ct);
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            BillingModel = "AiCredits",
+            PricePerCreditNgn = pricePerCredit,
+            MinCreditPurchase = minCredits,
+            InputTokensPerCredit = Domain.Modules.AI.AiCreditCalculator.InputTokensPerCredit,
+            OutputTokensPerCredit = Domain.Modules.AI.AiCreditCalculator.OutputTokensPerCredit,
+            OutputToInputWeight = Domain.Modules.AI.AiCreditCalculator.OutputToInputWeight
+        }));
+    }
+
+    [Authorize]
+    [HttpGet("house-hunting/purchases")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetMyHouseHuntingEntitlements(CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var wallet = await _db.TenantAiCreditWallets.AsNoTracking().FirstOrDefaultAsync(w => w.UserId == uid, ct);
+        var creditPurchases = await _db.TenantAiCreditPurchases.AsNoTracking()
+            .Where(p => p.UserId == uid)
+            .OrderByDescending(p => p.CreatedAtUtc)
+            .ToListAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            Wallet = wallet,
+            BalanceCredits = wallet?.BalanceCredits ?? 0m,
+            CreditPurchases = creditPurchases
+        }));
+    }
+
+    [Authorize]
+    [HttpPost("house-hunting/parse-nl")]
+    public async Task<ActionResult<ApiEnvelope<object>>> ParseNaturalLanguageRequirements([FromBody] AIChatRequest req, CancellationToken ct)
+    {
+        if (_currentUser.UserId.HasValue && !_currentUser.IsPlatformAdmin)
+        {
+            await _ai.EnsureTenantHasPositiveCreditsAsync(_currentUser.UserId.Value, ct);
+        }
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var (structured, questions) = await _houseHunting.ParseNaturalLanguageSearchAsync(req.Message, ct);
+        sw.Stop();
+        decimal? creditsUsed = null;
+        decimal? balanceAfter = null;
+        if (_currentUser.UserId.HasValue)
+        {
+            var tel = await _ai.RecordAiInteractionAsync(
+                _currentUser.UserId.Value,
+                null,
+                "NLSearchParser",
+                "parse_house_hunting_requirements",
+                req.Message,
+                JsonSerializer.Serialize(structured),
+                false,
+                (int)sw.ElapsedMilliseconds,
+                "ogl-nl-parser-v2",
+                ct: ct);
+            creditsUsed = tel.CreditsUsed;
+            balanceAfter = tel.CreditsBalanceAfter;
+        }
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            Criteria = structured,
+            ClarificationQuestions = questions,
+            CreditsUsed = creditsUsed,
+            RemainingCreditBalance = balanceAfter
+        }));
+    }
+
+    [Authorize]
+    [HttpGet("house-hunting/requests")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetMyHouseHuntingRequests(CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var list = await _db.HouseHuntingRequests.AsNoTracking()
+            .Include(r => r.Criteria)
+            .Include(r => r.PreferredLocations)
+            .Include(r => r.Matches)
+            .Where(r => r.UserId == uid)
+            .OrderByDescending(r => r.CreatedAtUtc)
+            .ToListAsync(ct);
+        return Ok(new ApiEnvelope<object>(true, list));
+    }
+
+    [Authorize]
+    [HttpPost("house-hunting/requests")]
+    public async Task<ActionResult<ApiEnvelope<object>>> CreateHouseHuntingRequest([FromBody] CreateHouseHuntingRequestDto dto, CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var wallet = await _db.TenantAiCreditWallets.AsNoTracking().FirstOrDefaultAsync(w => w.UserId == uid, ct);
+        bool hasCredits = (wallet?.BalanceCredits ?? 0m) > 0m;
+
+        var req = new HouseHuntingRequest
+        {
+            UserId = uid,
+            EntitlementId = null,
+            Title = string.IsNullOrWhiteSpace(dto.Title) ? "My Nigeria Property Search" : dto.Title.Trim(),
+            NaturalLanguagePrompt = dto.NaturalLanguagePrompt,
+            Status = hasCredits ? HouseHuntingRequestStatus.Active : HouseHuntingRequestStatus.PendingPayment,
+            NextScheduledDiscoveryAtUtc = hasCredits ? DateTime.UtcNow : null
+        };
+        _db.HouseHuntingRequests.Add(req);
+
+        _db.HouseHuntingCriteria.Add(new HouseHuntingCriteria
+        {
+            HouseHuntingRequestId = req.Id,
+            LettingCategory = dto.LettingCategory,
+            PropertyType = dto.PropertyType,
+            PropertySubtype = dto.PropertySubtype,
+            Keywords = dto.Keywords,
+            MinBedrooms = dto.MinBedrooms,
+            MaxBedrooms = dto.MaxBedrooms,
+            MinBathrooms = dto.MinBathrooms,
+            MinToilets = dto.MinToilets,
+            MinParkingSpaces = dto.MinParkingSpaces,
+            MinFloorAreaSqm = dto.MinFloorAreaSqm,
+            MinBudget = dto.MinBudget,
+            MaxBudget = dto.MaxBudget,
+            MaxTotalPackage = dto.MaxTotalPackage,
+            MaxServiceCharge = dto.MaxServiceCharge,
+            PreferredFrequency = dto.PreferredFrequency,
+            FurnishingPreference = dto.FurnishingPreference,
+            MinimumCondition = dto.MinimumCondition,
+            FloorLevelPreference = dto.FloorLevelPreference,
+            AddedWithinDays = dto.AddedWithinDays,
+            MarketedByPreference = dto.MarketedByPreference,
+            RequireServiced = dto.RequireServiced,
+            RequireFurnished = dto.RequireFurnished,
+            RequireNewlyBuilt = dto.RequireNewlyBuilt,
+            RequireBoysQuarters = dto.RequireBoysQuarters,
+            RequireAllRoomsEnSuite = dto.RequireAllRoomsEnSuite,
+            RequireGatedEstate = dto.RequireGatedEstate,
+            RequirePrepaidMeter = dto.RequirePrepaidMeter,
+            Require24HrSecurity = dto.Require24HrSecurity,
+            RequireParking = dto.RequireParking,
+            RequireConstantWater = dto.RequireConstantWater,
+            RequireWaterTreatment = dto.RequireWaterTreatment,
+            RequireBackupPower = dto.RequireBackupPower,
+            RequireSolarInverter = dto.RequireSolarInverter,
+            RequireFittedKitchen = dto.RequireFittedKitchen,
+            RequireSwimmingPool = dto.RequireSwimmingPool,
+            RequireGym = dto.RequireGym,
+            RequireElevator = dto.RequireElevator,
+            RequireCctv = dto.RequireCctv,
+            RequireVideoTour = dto.RequireVideoTour,
+            RequirePetFriendly = dto.RequirePetFriendly,
+            RequireVerifiedDirectLandlord = dto.RequireVerifiedDirectLandlord
+        });
+
+        if (dto.Locations is not null)
+        {
+            int rank = 1;
+            foreach (var loc in dto.Locations)
+            {
+                _db.HouseHuntingLocations.Add(new HouseHuntingLocation
+                {
+                    HouseHuntingRequestId = req.Id,
+                    State = loc.State,
+                    CityOrLga = loc.CityOrLga,
+                    Neighbourhood = loc.Neighbourhood,
+                    PriorityRank = rank++
+                });
+            }
+        }
+
+        await _db.SaveChangesAsync(ct);
+
+        if (hasCredits)
+        {
+            await _houseHunting.ExecuteDiscoveryForRequestAsync(req.Id, "InitialActivationRun", ct);
+        }
+
+        return Ok(new ApiEnvelope<object>(true, req,
+            hasCredits
+                ? "Search profile activated and initial discovery completed."
+                : "Search profile saved. Purchase AI credits to activate automated property discovery."));
+    }
+
+    [Authorize]
+    [HttpGet("house-hunting/requests/{id:guid}/matches")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetRequestMatches(Guid id, CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var req = await _db.HouseHuntingRequests.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id && r.UserId == uid, ct)
+                  ?? throw new KeyNotFoundException("Search request not found.");
+
+        var rawMatches = await (
+            from m in _db.HouseHuntingMatches.AsNoTracking()
+            join l in _db.PropertyListings.AsNoTracking().Include(x => x.Images) on m.InternalListingId equals l.Id into ljoin
+            from listing in ljoin.DefaultIfEmpty()
+            join e in _db.ExternalListings.AsNoTracking() on m.ExternalListingId equals e.Id into ejoin
+            from extListing in ejoin.DefaultIfEmpty()
+            join v in _db.PropertyValuations.AsNoTracking() on m.ValuationId equals v.Id into vjoin
+            from val in vjoin.DefaultIfEmpty()
+            where m.HouseHuntingRequestId == req.Id
+            orderby m.MatchScore descending, m.CreatedAtUtc descending
+            select new
+            {
+                m.Id,
+                m.MatchScore,
+                PriceClassification = m.PriceClassification.ToString(),
+                ValuationConfidence = m.ValuationConfidence.ToString(),
+                m.SourceAttribution,
+                IsBackgroundConnectorMatch = m.InternalListingId == null && m.ExternalListingId != null,
+                CurrentUserAction = m.CurrentUserAction != null ? m.CurrentUserAction.ToString() : null,
+                Listing = listing,
+                ExtListing = extListing,
+                Valuation = val
+            }).ToListAsync(ct);
+
+        var matches = rawMatches.Select(m =>
+        {
+            object? mappedListing = null;
+            if (m.Listing is not null)
+            {
+                var imgs = m.Listing.Images.OrderBy(i => i.SortOrder).Select(i => i.Url).Where(u => !string.IsNullOrWhiteSpace(u)).ToList();
+                mappedListing = new
+                {
+                    m.Listing.Id,
+                    m.Listing.Slug,
+                    m.Listing.Title,
+                    m.Listing.Description,
+                    PropertyType = m.Listing.PropertyType.ToString(),
+                    m.Listing.PropertySubtype,
+                    Condition = m.Listing.Condition.ToString(),
+                    Furnishing = m.Listing.Furnishing.ToString(),
+                    m.Listing.EstateName,
+                    m.Listing.Neighbourhood,
+                    m.Listing.CityOrLga,
+                    m.Listing.State,
+                    m.Listing.Bedrooms,
+                    m.Listing.Bathrooms,
+                    m.Listing.Toilets,
+                    m.Listing.FloorAreaSqm,
+                    m.Listing.AskingRent,
+                    RentFrequency = m.Listing.RentFrequency.ToString(),
+                    CoverImage = imgs.FirstOrDefault(),
+                    Images = imgs,
+                    AttributionName = m.Listing.AttributionName,
+                    IsExternalConnectorAd = false
+                };
+            }
+            else if (m.ExtListing is not null)
+            {
+                var extImgs = new List<string>();
+                if (!string.IsNullOrWhiteSpace(m.ExtListing.MediaUrlsJson))
+                {
+                    try
+                    {
+                        var parsed = JsonSerializer.Deserialize<List<string>>(m.ExtListing.MediaUrlsJson);
+                        if (parsed is not null) extImgs.AddRange(parsed.Where(u => !string.IsNullOrWhiteSpace(u)));
+                    }
+                    catch { }
+                }
+                if (extImgs.Count == 0 && !string.IsNullOrWhiteSpace(m.ExtListing.CoverImageUrl))
+                    extImgs.Add(m.ExtListing.CoverImageUrl);
+
+                mappedListing = new
+                {
+                    Id = m.ExtListing.Id,
+                    Title = m.ExtListing.Title,
+                    Description = m.ExtListing.RawDescriptionUntrusted,
+                    PropertyType = m.ExtListing.PropertyType.ToString(),
+                    Condition = m.ExtListing.Condition.ToString(),
+                    Furnishing = m.ExtListing.Furnishing.ToString(),
+                    EstateName = m.ExtListing.EstateName,
+                    Neighbourhood = m.ExtListing.Neighbourhood,
+                    CityOrLga = m.ExtListing.CityOrLga,
+                    State = m.ExtListing.State,
+                    Bedrooms = m.ExtListing.Bedrooms,
+                    Bathrooms = m.ExtListing.Bathrooms,
+                    FloorAreaSqm = m.ExtListing.FloorAreaSqm,
+                    AskingRent = m.ExtListing.AskingRent,
+                    RentFrequency = m.ExtListing.RentFrequency.ToString(),
+                    SourceUrl = m.ExtListing.SourceUrl,
+                    CoverImage = extImgs.FirstOrDefault() ?? m.ExtListing.CoverImageUrl,
+                    Images = extImgs,
+                    MediaUrlsJson = m.ExtListing.MediaUrlsJson,
+                    AttributionName = m.ExtListing.AttributionText,
+                    IsExternalConnectorAd = true
+                };
+            }
+
+            return new
+            {
+                m.Id,
+                m.MatchScore,
+                m.PriceClassification,
+                m.ValuationConfidence,
+                m.SourceAttribution,
+                m.IsBackgroundConnectorMatch,
+                m.CurrentUserAction,
+                Listing = mappedListing,
+                m.Valuation
+            };
+        }).ToList();
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            Request = req,
+            LastDiscoveryRunAtUtc = req.LastDiscoveryRunAtUtc,
+            Matches = matches
+        }));
+    }
+
+    [Authorize]
+    [HttpPost("house-hunting/requests/{id:guid}/run-discovery")]
+    public async Task<ActionResult<ApiEnvelope<object>>> TriggerManualDiscovery(Guid id, CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var req = await _db.HouseHuntingRequests.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id && r.UserId == uid, ct)
+                  ?? throw new KeyNotFoundException("Search request not found.");
+
+        var run = await _houseHunting.ExecuteDiscoveryForRequestAsync(req.Id, "ManualEntitlementRun", ct);
+        return Ok(new ApiEnvelope<object>(true, run, $"Discovery completed ({run.NewMatchesSaved} new match(es) saved)."));
+    }
+
+    [Authorize]
+    [HttpPost("house-hunting/requests/{id:guid}/pause")]
+    public async Task<ActionResult<ApiEnvelope<object>>> PauseRequest(Guid id, CancellationToken ct)
+    {
+        var req = await _db.HouseHuntingRequests.FirstOrDefaultAsync(r => r.Id == id && r.UserId == _currentUser.UserId!.Value, ct)
+                  ?? throw new KeyNotFoundException("Request not found.");
+        req.Status = HouseHuntingRequestStatus.Paused;
+        await _db.SaveChangesAsync(ct);
+        return Ok(new ApiEnvelope<object>(true, req, "Discovery paused."));
+    }
+
+    [Authorize]
+    [HttpPost("house-hunting/requests/{id:guid}/resume")]
+    public async Task<ActionResult<ApiEnvelope<object>>> ResumeRequest(Guid id, CancellationToken ct)
+    {
+        var req = await _db.HouseHuntingRequests.FirstOrDefaultAsync(r => r.Id == id && r.UserId == _currentUser.UserId!.Value, ct)
+                  ?? throw new KeyNotFoundException("Request not found.");
+        req.Status = HouseHuntingRequestStatus.Active;
+        await _db.SaveChangesAsync(ct);
+        return Ok(new ApiEnvelope<object>(true, req, "Discovery resumed."));
+    }
+
+    [Authorize]
+    [HttpGet("house-hunting/shortlist")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetShortlist(CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var items = await (
+            from s in _db.HouseHuntingShortlists.AsNoTracking()
+            join l in _db.PropertyListings.AsNoTracking() on s.PropertyListingId equals l.Id
+            where s.UserId == uid
+            orderby s.CreatedAtUtc descending
+            select new { s.Id, s.PersonalNotes, s.CreatedAtUtc, Listing = l }
+        ).ToListAsync(ct);
+        return Ok(new ApiEnvelope<object>(true, items));
+    }
+
+    [Authorize]
+    [HttpPost("house-hunting/shortlist/{listingId:guid}")]
+    public async Task<ActionResult<ApiEnvelope<object>>> ToggleShortlist(Guid listingId, CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var existing = await _db.HouseHuntingShortlists.FirstOrDefaultAsync(s => s.UserId == uid && s.PropertyListingId == listingId, ct);
+        if (existing is not null)
+        {
+            _db.HouseHuntingShortlists.Remove(existing);
+            await _db.SaveChangesAsync(ct);
+            return Ok(new ApiEnvelope<object>(true, new { Shortlisted = false }, "Removed from shortlist."));
+        }
+
+        var item = new HouseHuntingShortlist { UserId = uid, PropertyListingId = listingId };
+        _db.HouseHuntingShortlists.Add(item);
+        await _db.SaveChangesAsync(ct);
+        return Ok(new ApiEnvelope<object>(true, new { Shortlisted = true, Item = item }, "Added to shortlist."));
+    }
+
+    // --- Valuation & AI Endpoints ---
+    [AllowAnonymous]
+    [HttpPost("valuations/evaluate")]
+    [HttpPost("ai/property-assessment")]
+    public async Task<ActionResult<ApiEnvelope<object>>> EvaluateCustomRent([FromBody] EvaluateCustomRentRequest req, CancellationToken ct)
+    {
+        var valuation = await _valuationEngine.EvaluateAsync(new ValuationSubjectInput(
+            SubjectTitle: $"{req.Bedrooms}-Bedroom {req.PropertyType} in {req.Neighbourhood}",
+            State: req.State,
+            CityOrLga: req.CityOrLga,
+            Neighbourhood: req.Neighbourhood,
+            EstateName: null,
+            PropertyType: req.PropertyType,
+            Condition: req.Condition,
+            Furnishing: req.Furnishing,
+            Bedrooms: req.Bedrooms,
+            Bathrooms: req.Bathrooms,
+            FloorAreaSqm: null,
+            AskingRent: req.AskingRent,
+            RentFrequency: req.RentFrequency,
+            Latitude: req.Latitude,
+            Longitude: req.Longitude), ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            valuation.Id,
+            Classification = valuation.Classification.ToString(),
+            Confidence = valuation.Confidence.ToString(),
+            valuation.ConfidenceScore,
+            valuation.AskingRentAnnualised,
+            valuation.BenchmarkMedianRent,
+            valuation.EstimatedRangeLow,
+            valuation.EstimatedRangeHigh,
+            valuation.PriceDeviationPercent,
+            valuation.ComparableSampleCount,
+            valuation.OutliersExcludedCount,
+            valuation.BenchmarkLocationScope,
+            PriceBasis = valuation.PriceBasis.ToString(),
+            valuation.AlgorithmVersion,
+            valuation.GroundedExplanation,
+            valuation.NegotiationGuidance,
+            Comparables = valuation.Comparables.Select(c => new
+            {
+                c.Title,
+                c.Neighbourhood,
+                c.CityOrLga,
+                c.Bedrooms,
+                c.AnnualisedRent,
+                c.SimilarityWeight,
+                c.SelectionRationale,
+                c.DataSourceName,
+                PriceBasis = c.PriceBasis.ToString(),
+                c.WasExcludedAsOutlier
+            })
+        }));
+    }
+
+    [Authorize]
+    [HttpGet("valuations/{id:guid}")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetValuationById(Guid id, CancellationToken ct)
+    {
+        var val = await _db.PropertyValuations.AsNoTracking()
+            .Include(v => v.Comparables)
+            .FirstOrDefaultAsync(v => v.Id == id, ct)
+            ?? throw new KeyNotFoundException("Valuation not found.");
+        return Ok(new ApiEnvelope<object>(true, val));
+    }
+
+    [Authorize]
+    [HttpPost("valuations/compare")]
+    [HttpPost("ai/property-comparison")]
+    public async Task<ActionResult<ApiEnvelope<PropertyComparisonResultDto>>> CompareProperties([FromBody] ComparePropertiesRequest req, CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        bool isLandlordMember = await _db.UserOrganisationMemberships.AsNoTracking()
+            .AnyAsync(m => m.UserId == uid && m.IsActive, ct);
+        if (!_currentUser.IsPlatformAdmin && !isLandlordMember)
+        {
+            await _ai.EnsureTenantHasPositiveCreditsAsync(uid, ct);
+        }
+
+        var result = await _ai.ComparePropertiesAsync(uid, req.ListingIds, ct);
+        return Ok(new ApiEnvelope<PropertyComparisonResultDto>(true, result));
+    }
+
+    [Authorize]
+    [HttpPost("house-hunting/ai-assistant/chat")]
+    [HttpPost("ai/chat")]
+    public async Task<ActionResult<ApiEnvelope<AIChatResponseDto>>> ChatWithAi([FromBody] AIChatRequest req, CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        bool isLandlordDomain = string.Equals(req.AssistantDomain, "Landlord", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(req.AssistantDomain, "Finance", StringComparison.OrdinalIgnoreCase) ||
+                                req.OrganisationId.HasValue;
+
+        if (isLandlordDomain)
+        {
+            var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, req.OrganisationId, ct);
+            var ent = await SubscriptionAccessGuard.RequireLandlordFeatureAsync(
+                _db, _currentUser, orgId, SubscriptionFeatureCatalog.LandlordAiAssistant, ct);
+            if (!_currentUser.IsPlatformAdmin && ent.Usage.UsedAiRequestsThisMonth >= ent.Limits.MonthlyAiRequestsAllowance)
+            {
+                throw new InvalidOperationException(
+                    $"Monthly AI assistant quota reached ({ent.Usage.UsedAiRequestsThisMonth}/{ent.Limits.MonthlyAiRequestsAllowance}) on your '{ent.PlanName}' package.");
+            }
+            var landlordReply = await _ai.ChatAsync(uid, req with { OrganisationId = orgId }, ct);
+            return Ok(new ApiEnvelope<AIChatResponseDto>(true, landlordReply));
+        }
+
+        // Tenant AI Request (HouseHunting, Tenant, Agreement, etc.): strictly enforce positive AI credit balance!
+        if (!_currentUser.IsPlatformAdmin)
+        {
+            await _ai.EnsureTenantHasPositiveCreditsAsync(uid, ct);
+        }
+
+        bool isHouseHuntingDomain = string.Equals(req.AssistantDomain, "HouseHunting", StringComparison.OrdinalIgnoreCase) ||
+                                    HttpContext?.Request.Path.Value?.Contains("house-hunting/ai-assistant", StringComparison.OrdinalIgnoreCase) == true;
+
+        if (isHouseHuntingDomain)
+        {
+            // When live connectors are active, run parallel live portal scrape and fold all scraper LLM tokens into this Tenant call's credit deduction & profit!
+            List<AssistantRecommendedAdDto>? liveAds = null;
+            int scraperPromptTokens = 0;
+            int scraperCompletionTokens = 0;
+
+            if (_liveScraper is not null)
+            {
+                var activeConns = await _db.SourceConnectors.AsNoTracking()
+                    .Include(c => c.Source)
+                    .Where(c => !c.IsDisabled &&
+                                c.ExtractionEnabled &&
+                                c.ConnectorImplementationKey != "InternalMarketplace" &&
+                                c.Source != null &&
+                                c.Source.IsEnabled &&
+                                c.Source.Code != "NG-PARTNER-FEED")
+                    .OrderBy(c => c.Source!.Code)
+                    .Take(3)
+                    .ToListAsync(ct);
+
+                if (activeConns.Count > 0)
+                {
+                    try
+                    {
+                        var parallelRes = await _liveScraper.ScrapeConnectorsInParallelAsync(
+                            activeConns,
+                            req.Message,
+                            req.State,
+                            maxAdsPerConnector: 3,
+                            aiEngine: "default",
+                            ollamaModel: null,
+                            persistToBackgroundPool: false,
+                            ct: ct,
+                            logAiUsage: false);
+
+                        scraperPromptTokens = parallelRes.Sum(r => r.PromptTokensUsed);
+                        scraperCompletionTokens = parallelRes.Sum(r => r.CompletionTokensUsed);
+
+                        liveAds = parallelRes
+                            .SelectMany(r => r.Ads)
+                            .Select(a => new AssistantRecommendedAdDto(
+                                Id: $"{a.SourceCode}-{a.ExternalRecordId}",
+                                Title: a.Title,
+                                SourceName: a.SourceName,
+                                SourceCode: a.SourceCode,
+                                EvidenceUrl: a.EvidenceUrl,
+                                InternalSlug: null,
+                                CoverImageUrl: a.CoverImageUrl,
+                                MediaUrls: a.MediaUrls,
+                                Summary: a.AiSummary,
+                                Location: $"{(string.IsNullOrWhiteSpace(a.EstateName) ? "" : $"{a.EstateName}, ")}{a.Neighbourhood}, {a.CityOrLga}, {a.State}",
+                                Bedrooms: a.Bedrooms,
+                                Bathrooms: a.Bathrooms,
+                                FloorAreaSqm: a.FloorAreaSqm,
+                                AskingRent: a.AskingRent,
+                                BenchmarkMedianRent: a.BenchmarkMedianRent > 0 ? a.BenchmarkMedianRent : null,
+                                PriceClassification: a.AiPriceClassification,
+                                MatchScorePercent: a.MatchScorePercent,
+                                Facilities: a.Facilities))
+                            .ToList();
+                    }
+                    catch
+                    {
+                        // Continue gracefully with verified internal & indexed pool listings if live network portals time out
+                    }
+                }
+            }
+
+            var hhReply = await _ai.ChatAsync(
+                uid,
+                req with { AssistantDomain = "HouseHunting" },
+                ct,
+                liveAds,
+                bypassPaidHouseHuntingCheck: true,
+                extraPromptTokens: scraperPromptTokens,
+                extraCompletionTokens: scraperCompletionTokens);
+            return Ok(new ApiEnvelope<AIChatResponseDto>(true, hhReply));
+        }
+
+        var reply = await _ai.ChatAsync(uid, req, ct, bypassPaidHouseHuntingCheck: true);
+        return Ok(new ApiEnvelope<AIChatResponseDto>(true, reply));
+    }
+
+    private static List<string> BuildVerificationIndicators(PropertyListing l)
+    {
+        var warnings = new List<string>();
+        if (!string.IsNullOrWhiteSpace(l.VerificationWarningsJson))
+        {
+            var custom = JsonSerializer.Deserialize<List<string>>(l.VerificationWarningsJson);
+            if (custom is not null) warnings.AddRange(custom);
+        }
+        if (string.IsNullOrWhiteSpace(l.StreetAddress))
+            warnings.Add("Exact street address not disclosed — confirm on physical inspection");
+        if (!l.IsVerifiedSource)
+            warnings.Add("Unverified agent/submitter — verify management authority before paying");
+        if ((DateTime.UtcNow - l.LastVerifiedFreshAtUtc).TotalDays > 45)
+            warnings.Add("Listing freshness >45 days — confirm current availability");
+        if (l.IsFlaggedPotentialDuplicate)
+            warnings.Add("Potential duplicate listing under moderation review");
+        return warnings;
+    }
+}

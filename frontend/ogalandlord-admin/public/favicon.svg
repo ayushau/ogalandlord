@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="oglBg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#154B3D" />
+      <stop offset="100%" stop-color="#0D2F26" />
+    </linearGradient>
+    <linearGradient id="oglRoof" x1="12" y1="14" x2="52" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7" />
+      <stop offset="100%" stop-color="#34D399" />
+    </linearGradient>
+  </defs>
+  <!-- Rounded Brand Tile -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#oglBg)" />
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" stroke="#D9A441" stroke-opacity="0.45" stroke-width="1.5" />
+
+  <!-- Geometric House Body with Central Doorway Arch -->
+  <path
+    d="M19 31.5L32 20.2L45 31.5V49H36.2V38.8C36.2 37.2536 34.9464 36 33.4 36H30.6C29.0536 36 27.8 37.2536 27.8 38.8V49H19V31.5Z"
+    fill="#FFFFFF"
+  />
+
+  <!-- Upward Growth Roof Peak & Gold Admin Accent Arrow -->
+  <path
+    d="M12.5 32.5L32 15.5L51.5 32.5"
+    stroke="url(#oglRoof)"
+    stroke-width="5.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M41.5 18H49.5V26"
+    stroke="#D9A441"
+    stroke-width="4.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

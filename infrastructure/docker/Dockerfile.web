@@ -1,0 +1,10 @@
+FROM node:22-alpine AS build
+WORKDIR /workspace
+COPY shared-ui ./shared-ui
+COPY ogalandlord-web ./ogalandlord-web
+WORKDIR /workspace/ogalandlord-web
+RUN npm install && npm run build
+
+FROM nginx:alpine
+COPY --from=build /workspace/ogalandlord-web/dist /usr/share/nginx/html
+EXPOSE 80

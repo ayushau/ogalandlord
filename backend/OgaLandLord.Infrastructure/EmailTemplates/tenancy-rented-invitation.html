@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Your Tenancy Invitation &amp; Agreement — OgaLandLord</title>
+</head>
+<body style="margin:0;padding:0;background-color:#F6F7F3;font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#17211D;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F6F7F3;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;width:100%;background-color:#FFFFFF;border-radius:20px;overflow:hidden;border:1px solid #E2E7E4;">
+          <tr>
+            <td style="background-color:#123D32;padding:28px 32px;">
+              <div style="font-size:22px;font-weight:800;color:#FFFFFF;">OgaLandLord<sup style="font-size:11px;">®</sup></div>
+              <div style="font-size:12px;color:#D9F2E4;margin-top:4px;">Tenancy Created · Invitation Code &amp; Tenancy Agreement</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:32px;">
+              <h1 style="margin:0 0 12px;font-size:22px;font-weight:700;color:#17211D;">Welcome to Your New Tenancy</h1>
+              <p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#4A5550;">
+                Hello <strong>{{RecipientName}}</strong>, <strong>{{OrganisationName}}</strong> has created your tenancy on OgaLandLord for <strong>{{PropertyAndUnit}}</strong>.
+              </p>
+
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F6F7F3;border:1px solid #E2E7E4;border-radius:14px;padding:16px 20px;margin:0 0 20px;font-size:13px;color:#17211D;">
+                <tr>
+                  <td style="padding:5px 0;color:#65716B;">Property &amp; Apartment:</td>
+                  <td style="padding:5px 0;font-weight:700;text-align:right;">{{PropertyAndUnit}}</td>
+                </tr>
+                <tr>
+                  <td style="padding:5px 0;color:#65716B;">Address:</td>
+                  <td style="padding:5px 0;font-weight:600;text-align:right;">{{PropertyAddress}}</td>
+                </tr>
+                <tr>
+                  <td style="padding:5px 0;color:#65716B;">Tenancy Term:</td>
+                  <td style="padding:5px 0;font-weight:600;text-align:right;">{{LeasePeriod}}</td>
+                </tr>
+                <tr>
+                  <td style="padding:5px 0;color:#65716B;">Agreed Rent (Settled Off-Platform):</td>
+                  <td style="padding:5px 0;font-weight:700;color:#16845B;text-align:right;">{{FormattedRent}}</td>
+                </tr>
+              </table>
+
+              <div style="background-color:#EAF6EE;border:1.5px dashed #123D32;border-radius:14px;padding:18px;margin:20px 0;text-align:center;">
+                <div style="font-size:11px;color:#123D32;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;">Your Tenancy Invitation Code (Valid Until {{ExpiresAt}})</div>
+                <div style="font-size:20px;font-family:monospace;font-weight:800;color:#123D32;margin-top:8px;letter-spacing:0.05em;">{{InvitationToken}}</div>
+                <div style="font-size:12px;color:#4A5550;margin-top:6px;">Use this invitation code to link and activate your free Tenant Portal.</div>
+              </div>
+
+              <div style="background-color:#F6F7F3;border:1px solid #D8DFDC;border-radius:14px;padding:16px 20px;margin:20px 0;">
+                <div style="font-size:12px;font-weight:700;color:#123D32;text-transform:uppercase;">Tenancy Agreement Document</div>
+                <div style="font-size:14px;font-weight:600;color:#17211D;margin:4px 0 12px;">{{AgreementFileName}}</div>
+                <a href="{{AgreementUrl}}" style="display:inline-block;background-color:#123D32;color:#FFFFFF;text-decoration:none;font-weight:700;font-size:13px;padding:11px 20px;border-radius:10px;">View / Download Tenancy Agreement →</a>
+              </div>
+
+              <div style="margin:24px 0;">
+                <a href="{{AcceptInvitationUrl}}" style="display:inline-block;background-color:#16845B;color:#FFFFFF;text-decoration:none;font-weight:700;font-size:14px;padding:14px 28px;border-radius:12px;">Accept Tenancy Invitation &amp; Open Portal →</a>
+              </div>
+
+              <p style="margin:0;font-size:12px;color:#65716B;line-height:1.6;">
+                <strong>Payment Policy Notice:</strong> OgaLandLord does not collect rent, service charges, caution deposits, or utility payments. All tenancy charges are settled directly with your landlord off-platform. Your Tenant Portal for viewing agreements, logging maintenance repairs, and messaging your landlord is free.
+              </p>
+            </td>
+          </tr>
+          <tr>
+            <td style="background-color:#F6F7F3;padding:20px 32px;border-top:1px solid #E2E7E4;font-size:12px;color:#65716B;">
+              © {{Year}} OgaLandLord® Nigeria.
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>

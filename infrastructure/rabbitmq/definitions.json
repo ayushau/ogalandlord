@@ -1,0 +1,8 @@
+{
+  "exchanges": [
+    { "name": "ogalandlord.events", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false },
+    { "name": "ogalandlord.commands", "vhost": "/", "type": "direct", "durable": true, "auto_delete": false },
+    { "name": "ogalandlord.notifications", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false },
+    { "name": "ogalandlord.deadletter", "vhost": "/", "type": "direct", "durable": true, "auto_delete": false }
+  ]
+}

@@ -1,0 +1,863 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using OgaLandLord.Application.Common;
+using OgaLandLord.Contracts.Common;
+using OgaLandLord.Contracts.Modules;
+using OgaLandLord.Domain.Common;
+using OgaLandLord.Domain.Modules.Agreements;
+using OgaLandLord.Domain.Modules.Finance;
+using OgaLandLord.Domain.Modules.Identity;
+using OgaLandLord.Domain.Modules.Tenancies;
+
+namespace OgaLandLord.Application.Modules.Tenancies;
+
+public sealed record RentOutApartmentResult(
+    Tenant Tenant,
+    Tenancy Tenancy,
+    TenantInvitation Invitation,
+    string InvitationCode,
+    Agreement Agreement,
+    string AgreementShareUrl,
+    bool EmailDispatched);
+
+public class TenancyDomainService
+{
+    private readonly IAppDbContext _db;
+    private readonly ITokenService _tokens;
+    private readonly IAuditService _audit;
+    private readonly INotificationService _notifications;
+    private readonly IEmailService? _email;
+    private readonly IPasswordHasher? _hasher;
+    private readonly IConfiguration? _config;
+
+    public TenancyDomainService(
+        IAppDbContext db,
+        ITokenService tokens,
+        IAuditService audit,
+        INotificationService notifications,
+        IEmailService? email = null,
+        IPasswordHasher? hasher = null,
+        IConfiguration? config = null)
+    {
+        _db = db;
+        _tokens = tokens;
+        _audit = audit;
+        _notifications = notifications;
+        _email = email;
+        _hasher = hasher;
+        _config = config;
+    }
+
+    public static string ComputeAgreementShareSignature(Guid agreementId, Guid tenancyId)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes($"ogl-agr-share-v2:{agreementId:N}:{tenancyId:N}");
+        return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant()[..32];
+    }
+
+    /// <summary>
+    /// Enforces SRS FR-UNIT-008 & FR-LEASE-009: prevents overlapping active/pending tenancy periods on a unit
+    /// unless AllowSharedOccupancy is explicitly enabled on the unit.
+    /// </summary>
+    public async Task EnsureNoOverlappingTenancyAsync(
+        Guid unitId,
+        DateTime startUtc,
+        DateTime endUtc,
+        Guid? excludeTenancyId = null,
+        CancellationToken ct = default)
+    {
+        if (endUtc <= startUtc)
+            throw new InvalidOperationException("Tenancy expiry date must be strictly after commencement date.");
+
+        var unit = await _db.Units.AsNoTracking().FirstOrDefaultAsync(u => u.Id == unitId && !u.IsDeleted, ct)
+                   ?? throw new InvalidOperationException("Target unit does not exist.");
+
+        if (unit.AllowSharedOccupancy)
+            return;
+
+        var activeStatuses = new[] { TenancyStatus.PendingInvitation, TenancyStatus.Active, TenancyStatus.ExpiringSoon };
+        bool overlaps = await _db.Tenancies.AsNoTracking().AnyAsync(t =>
+            t.UnitId == unitId &&
+            (excludeTenancyId == null || t.Id != excludeTenancyId.Value) &&
+            activeStatuses.Contains(t.Status) &&
+            t.StartDateUtc < endUtc &&
+            startUtc < t.EndDateUtc, ct);
+
+        if (overlaps)
+            throw new InvalidOperationException("Conflicting tenancy period detected on this unit. Overlapping tenancies are prohibited unless shared occupancy is enabled.");
+    }
+
+    /// <summary>
+    /// Derives unit occupancy strictly from active tenancy records rather than relying on a manual flag (PRD §6.4).
+    /// </summary>
+    public async Task<bool> IsUnitCurrentlyOccupiedAsync(Guid unitId, DateTime? asOfUtc = null, CancellationToken ct = default)
+    {
+        var now = asOfUtc ?? DateTime.UtcNow;
+        var activeStatuses = new[] { TenancyStatus.Active, TenancyStatus.ExpiringSoon };
+        return await _db.Tenancies.AsNoTracking().AnyAsync(t =>
+            t.UnitId == unitId &&
+            activeStatuses.Contains(t.Status) &&
+            t.StartDateUtc <= now &&
+            t.EndDateUtc >= now, ct);
+    }
+
+    public async Task<(Tenant Tenant, Tenancy Tenancy, TenantInvitation Invitation, string RawOneTimeToken)> InviteTenantAndCreatePendingTenancyAsync(
+        Guid orgId,
+        Guid actorUserId,
+        CreateTenantInvitationRequest req,
+        CancellationToken ct = default)
+    {
+        await EnsureNoOverlappingTenancyAsync(req.UnitId, req.StartDateUtc, req.EndDateUtc, null, ct);
+
+        var tenant = await _db.Tenants.FirstOrDefaultAsync(
+            t => t.OrganisationId == orgId && t.Email.ToLower() == req.Email.Trim().ToLower(), ct);
+
+        if (tenant is null)
+        {
+            tenant = new Tenant
+            {
+                OrganisationId = orgId,
+                FullName = req.FullName.Trim(),
+                Email = req.Email.Trim().ToLowerInvariant(),
+                PhoneNumber = req.PhoneNumber.Trim(),
+                PortalConsentAccepted = false
+            };
+            _db.Tenants.Add(tenant);
+        }
+
+        var tenancy = new Tenancy
+        {
+            OrganisationId = orgId,
+            PropertyId = req.PropertyId,
+            UnitId = req.UnitId,
+            TenantId = tenant.Id,
+            StartDateUtc = DateTime.SpecifyKind(req.StartDateUtc, DateTimeKind.Utc),
+            EndDateUtc = DateTime.SpecifyKind(req.EndDateUtc, DateTimeKind.Utc),
+            RentAmount = decimal.Round(req.RentAmount, 2),
+            RentFrequency = req.RentFrequency,
+            SecurityDepositAmount = decimal.Round(req.SecurityDepositAmount, 2),
+            ServiceChargeAmount = decimal.Round(req.ServiceChargeAmount, 2),
+            SpecialConditions = req.SpecialConditions,
+            Status = TenancyStatus.PendingInvitation,
+            CurrentTermVersion = 1
+        };
+        _db.Tenancies.Add(tenancy);
+
+        _db.TenancyTerms.Add(new TenancyTerm
+        {
+            OrganisationId = orgId,
+            TenancyId = tenancy.Id,
+            VersionNumber = 1,
+            StartDateUtc = tenancy.StartDateUtc,
+            EndDateUtc = tenancy.EndDateUtc,
+            RentAmount = tenancy.RentAmount,
+            RentFrequency = tenancy.RentFrequency,
+            SecurityDepositAmount = tenancy.SecurityDepositAmount,
+            ServiceChargeAmount = tenancy.ServiceChargeAmount,
+            SpecialConditions = req.SpecialConditions,
+            RecordedByUserId = actorUserId
+        });
+
+        // Create secure one-time-use expiring token (PRD §6.5: entering phone/email does NOT constitute consent!)
+        string rawToken = $"OGL-INV-{_tokens.GenerateSecureRandomToken(18)}";
+        string tokenHash = _tokens.ComputeSha256(rawToken);
+
+        var invitation = new TenantInvitation
+        {
+            OrganisationId = orgId,
+            TenantId = tenant.Id,
+            PropertyId = req.PropertyId,
+            UnitId = req.UnitId,
+            DraftTenancyId = tenancy.Id,
+            Email = tenant.Email,
+            PhoneNumber = tenant.PhoneNumber,
+            TokenHash = tokenHash,
+            InvitationCodePreview = rawToken,
+            ExpiresAtUtc = DateTime.UtcNow.AddDays(7),
+            InvitedByUserId = actorUserId
+        };
+        _db.TenantInvitations.Add(invitation);
+
+        _audit.EnqueueAudit("TenantInvitation.Created", nameof(TenantInvitation), invitation.Id.ToString(), orgId, actorUserId);
+        _audit.EnqueueOutboxEvent(EventRoutingKeys.TenantInvitationCreated, invitation.Id, orgId, actorUserId);
+
+        await _db.SaveChangesAsync(ct);
+
+        if (_email is not null)
+        {
+            var org = await _db.Organisations.AsNoTracking().FirstOrDefaultAsync(o => o.Id == orgId, ct);
+            var prop = await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == req.PropertyId, ct);
+            var unit = await _db.Units.AsNoTracking().FirstOrDefaultAsync(u => u.Id == req.UnitId, ct);
+
+            await _email.SendTemplatedEmailAsync(
+                tenant.Email,
+                $"OgaLandLord Tenancy Invitation — {prop?.Name} ({unit?.UnitNumber})",
+                "tenant-invitation.html",
+                new Dictionary<string, string>
+                {
+                    ["RecipientName"] = tenant.FullName,
+                    ["OrganisationName"] = org?.Name ?? "Your Landlord",
+                    ["PropertyAndUnit"] = $"{prop?.Name} — {unit?.UnitNumber}",
+                    ["FormattedRent"] = $"₦{tenancy.RentAmount:N2} ({tenancy.RentFrequency})",
+                    ["InvitationToken"] = rawToken,
+                    ["ExpiresAt"] = invitation.ExpiresAtUtc.ToString("dd MMM yyyy"),
+                    ["ActionUrl"] = "http://127.0.0.1:5173/accept-invitation"
+                }, ct);
+        }
+
+        return (tenant, tenancy, invitation, rawToken);
+    }
+
+    public async Task<Tenancy> AcceptInvitationExplicitConsentAsync(
+        Guid acceptingUserId,
+        string rawInvitationToken,
+        CancellationToken ct = default)
+    {
+        var tokenHash = _tokens.ComputeSha256(rawInvitationToken.Trim());
+        var invitation = await _db.TenantInvitations.FirstOrDefaultAsync(i => i.TokenHash == tokenHash, ct)
+                         ?? throw new InvalidOperationException("Invalid tenant invitation token.");
+
+        if (invitation.IsUsed)
+            throw new InvalidOperationException("This one-time tenant invitation has already been used.");
+
+        if (invitation.ExpiresAtUtc < DateTime.UtcNow)
+            throw new InvalidOperationException("This tenant invitation has expired. Ask your landlord to send a fresh invitation.");
+
+        var tenant = await _db.Tenants.FirstAsync(t => t.Id == invitation.TenantId, ct);
+        tenant.UserId = acceptingUserId;
+        tenant.PortalConsentAccepted = true;
+        tenant.PortalConsentAcceptedAtUtc = DateTime.UtcNow;
+        tenant.ContactVerified = true;
+
+        var tenancy = await _db.Tenancies.FirstAsync(t => t.Id == invitation.DraftTenancyId, ct);
+        tenancy.Status = TenancyStatus.Active;
+        tenancy.UpdatedAtUtc = DateTime.UtcNow;
+
+        invitation.IsUsed = true;
+        invitation.AcceptedAtUtc = DateTime.UtcNow;
+        invitation.AcceptedByUserId = acceptingUserId;
+        invitation.InvitationCodePreview = "[ACCEPTED-REDACTED]";
+
+        // Ensure user has Tenant role assignment
+        bool hasTenantRole = await _db.UserRoleAssignments.AnyAsync(
+            r => r.UserId == acceptingUserId && r.Role == SystemRole.Tenant, ct);
+        if (!hasTenantRole)
+        {
+            _db.UserRoleAssignments.Add(new UserRoleAssignment
+            {
+                UserId = acceptingUserId,
+                Role = SystemRole.Tenant,
+                OrganisationId = invitation.OrganisationId
+            });
+        }
+
+        // Create initial Rent Schedule & Rent Obligation only if none exists yet (e.g. PendingInvitation flow)
+        bool alreadyHasSchedule = await _db.RentSchedules.AnyAsync(s => s.TenancyId == tenancy.Id, ct);
+        if (!alreadyHasSchedule)
+        {
+            var schedule = new RentSchedule
+            {
+                OrganisationId = tenancy.OrganisationId,
+                TenancyId = tenancy.Id,
+                PropertyId = tenancy.PropertyId,
+                UnitId = tenancy.UnitId,
+                TenantId = tenant.Id,
+                Frequency = tenancy.RentFrequency,
+                BaseAmount = tenancy.RentAmount,
+                StartDateUtc = tenancy.StartDateUtc,
+                NextDueDateUtc = tenancy.StartDateUtc
+            };
+            _db.RentSchedules.Add(schedule);
+
+            var rentObligation = new RentObligation
+            {
+                OrganisationId = tenancy.OrganisationId,
+                TenancyId = tenancy.Id,
+                RentScheduleId = schedule.Id,
+                PropertyId = tenancy.PropertyId,
+                UnitId = tenancy.UnitId,
+                TenantId = tenant.Id,
+                ObligationType = ObligationType.Rent,
+                Title = $"Initial {tenancy.RentFrequency} Rent ({tenancy.StartDateUtc:MMM yyyy} – {tenancy.EndDateUtc:MMM yyyy})",
+                PeriodStartUtc = tenancy.StartDateUtc,
+                PeriodEndUtc = tenancy.EndDateUtc,
+                DueDateUtc = tenancy.StartDateUtc.AddDays(7),
+                TotalAmount = tenancy.RentAmount,
+                AmountPaid = 0m,
+                BalanceAmount = tenancy.RentAmount,
+                Status = ObligationStatus.Pending
+            };
+            _db.RentObligations.Add(rentObligation);
+
+            _db.FinancialTransactions.Add(new FinancialTransaction
+            {
+                OrganisationId = tenancy.OrganisationId,
+                PropertyId = tenancy.PropertyId,
+                TenancyId = tenancy.Id,
+                LedgerType = TransactionLedgerType.ObligationCreated,
+                Purpose = PaymentPurpose.RentalPayment,
+                Amount = tenancy.RentAmount,
+                IsCredit = false,
+                Description = rentObligation.Title,
+                ActorUserId = acceptingUserId
+            });
+        }
+
+        _audit.EnqueueAudit("Tenancy.ActivatedByConsent", nameof(Tenancy), tenancy.Id.ToString(), tenancy.OrganisationId, acceptingUserId);
+        _audit.EnqueueOutboxEvent(EventRoutingKeys.TenancyActivated, tenancy.Id, tenancy.OrganisationId, acceptingUserId);
+
+        await _db.SaveChangesAsync(ct);
+
+        await _notifications.NotifyUserAsync(
+            acceptingUserId, tenancy.OrganisationId,
+            "TenancyActivated",
+            "Tenancy Portal Activated",
+            $"Your tenancy portal is now active. Essential tenancy records, agreements, receipts, and maintenance services remain free.",
+            "Your OgaLandLord tenancy portal is now active.",
+            "/tenant", $"tenancy-active-{tenancy.Id}", ct);
+
+        return tenancy;
+    }
+
+    /// <summary>
+    /// Rents out an apartment after landlord confirms rent &amp; all applicable charges were paid off-platform:
+    /// - Creates/updates Tenant &amp; active Tenancy, marks apartment occupied, attaches uploaded Tenancy Agreement,
+    /// - Generates a Tenancy Invitation Code, and emails the Tenant both the Invitation Code and Agreement Link.
+    /// </summary>
+    public async Task<RentOutApartmentResult> RentOutApartmentAsync(
+        Guid orgId,
+        Guid actorUserId,
+        RentOutApartmentRequest req,
+        CancellationToken ct = default)
+    {
+        if (!req.ConfirmRentAndChargesPaidOffPlatform)
+        {
+            throw new InvalidOperationException(
+                "Please ensure and confirm that rent, service charge, and all other applicable charges have been paid off-platform before creating this tenancy.");
+        }
+
+        var startUtc = DateTime.SpecifyKind(req.StartDateUtc, DateTimeKind.Utc);
+        var endUtc = DateTime.SpecifyKind(req.EndDateUtc, DateTimeKind.Utc);
+
+        var org = await _db.Organisations.AsNoTracking().FirstOrDefaultAsync(o => o.Id == orgId, ct);
+        var prop = await _db.Properties.FirstOrDefaultAsync(p => p.Id == req.PropertyId && p.OrganisationId == orgId && !p.IsDeleted, ct)
+                   ?? throw new InvalidOperationException("Property not found.");
+        var unit = await _db.Units.FirstOrDefaultAsync(u => u.Id == req.UnitId && u.PropertyId == prop.Id && u.OrganisationId == orgId && !u.IsDeleted, ct)
+                   ?? throw new InvalidOperationException("Apartment not found.");
+
+        if (endUtc > DateTime.UtcNow)
+        {
+            await EnsureNoOverlappingTenancyAsync(unit.Id, startUtc, endUtc, null, ct);
+        }
+        else if (endUtc <= startUtc)
+        {
+            throw new InvalidOperationException("Tenancy end date must be after the start date.");
+        }
+
+        string cleanEmail = req.TenantEmail.Trim().ToLowerInvariant();
+        string cleanPhone = req.TenantPhone.Trim();
+        string cleanName = req.TenantFullName.Trim();
+
+        // Check if tenant already has a User identity on OgaLandLord
+        var existingUser = await _db.Users.FirstOrDefaultAsync(
+            u => u.Email == cleanEmail || u.PhoneNumber == cleanPhone, ct);
+
+        if (existingUser is not null)
+        {
+            bool hasTenantRole = await _db.UserRoleAssignments.AnyAsync(
+                r => r.UserId == existingUser.Id && r.Role == SystemRole.Tenant, ct);
+            if (!hasTenantRole)
+            {
+                _db.UserRoleAssignments.Add(new UserRoleAssignment
+                {
+                    UserId = existingUser.Id,
+                    Role = SystemRole.Tenant,
+                    OrganisationId = orgId
+                });
+            }
+        }
+
+        var tenant = await _db.Tenants.FirstOrDefaultAsync(
+            t => t.OrganisationId == orgId &&
+                 ((existingUser != null && t.UserId == existingUser.Id) || t.Email.ToLower() == cleanEmail), ct);
+
+        if (tenant is null)
+        {
+            tenant = new Tenant
+            {
+                OrganisationId = orgId,
+                UserId = existingUser?.Id,
+                FullName = cleanName,
+                Email = cleanEmail,
+                PhoneNumber = cleanPhone,
+                PortalConsentAccepted = false,
+                ContactVerified = false
+            };
+            _db.Tenants.Add(tenant);
+        }
+        else
+        {
+            tenant.FullName = cleanName;
+            tenant.Email = cleanEmail;
+            tenant.PhoneNumber = cleanPhone;
+            tenant.UserId ??= existingUser?.Id;
+        }
+
+        var now = DateTime.UtcNow;
+        var computedStatus = endUtc < now
+            ? TenancyStatus.Expired
+            : (endUtc <= now.AddDays(60) ? TenancyStatus.ExpiringSoon : TenancyStatus.Active);
+
+        var tenancy = new Tenancy
+        {
+            OrganisationId = orgId,
+            PropertyId = prop.Id,
+            UnitId = unit.Id,
+            TenantId = tenant.Id,
+            StartDateUtc = startUtc,
+            EndDateUtc = endUtc,
+            RentAmount = decimal.Round(req.RentAmount, 2),
+            RentFrequency = req.RentFrequency,
+            SecurityDepositAmount = decimal.Round(req.SecurityDepositAmount, 2),
+            ServiceChargeAmount = decimal.Round(req.ServiceChargeAmount, 2),
+            PaymentTerms = "Settled directly off-platform prior to tenancy creation",
+            SpecialConditions = req.SpecialConditions,
+            Status = computedStatus,
+            CurrentTermVersion = 1
+        };
+        _db.Tenancies.Add(tenancy);
+
+        _db.TenancyTerms.Add(new TenancyTerm
+        {
+            OrganisationId = orgId,
+            TenancyId = tenancy.Id,
+            VersionNumber = 1,
+            StartDateUtc = startUtc,
+            EndDateUtc = endUtc,
+            RentAmount = tenancy.RentAmount,
+            RentFrequency = tenancy.RentFrequency,
+            SecurityDepositAmount = tenancy.SecurityDepositAmount,
+            ServiceChargeAmount = tenancy.ServiceChargeAmount,
+            SpecialConditions = req.SpecialConditions,
+            RecordedByUserId = actorUserId
+        });
+
+        // Update apartment availability if tenancy is ongoing
+        if (endUtc >= now)
+        {
+            unit.IsMarkedVacant = false;
+            unit.VacantDateUtc = null;
+            unit.IsAvailableForListing = false;
+
+            var activeListings = await _db.PropertyListings
+                .Where(l => l.UnitId == unit.Id && l.Status == ListingStatus.Published)
+                .ToListAsync(ct);
+            foreach (var l in activeListings)
+                l.Status = ListingStatus.Paused;
+        }
+
+        // Record off-platform settled RentSchedule (zero portal payment balance)
+        var schedule = new RentSchedule
+        {
+            OrganisationId = orgId,
+            TenancyId = tenancy.Id,
+            PropertyId = prop.Id,
+            UnitId = unit.Id,
+            TenantId = tenant.Id,
+            Frequency = tenancy.RentFrequency,
+            BaseAmount = tenancy.RentAmount,
+            StartDateUtc = startUtc,
+            NextDueDateUtc = endUtc
+        };
+        _db.RentSchedules.Add(schedule);
+
+        if (tenancy.SecurityDepositAmount > 0m)
+        {
+            _db.Deposits.Add(new Deposit
+            {
+                OrganisationId = orgId,
+                TenancyId = tenancy.Id,
+                TenantId = tenant.Id,
+                AmountHeld = tenancy.SecurityDepositAmount,
+                AmountRefunded = 0m,
+                Status = "Held (Off-Platform)"
+            });
+        }
+
+        // Attach Uploaded Tenancy Agreement (or generate fallback reviewed agreement record)
+        Domain.Modules.Storage.StoredFile? uploadedFile = null;
+        if (req.UploadedAgreementFileId.HasValue)
+        {
+            uploadedFile = await _db.StoredFiles.AsNoTracking()
+                .FirstOrDefaultAsync(f => f.Id == req.UploadedAgreementFileId.Value, ct);
+        }
+
+        string resolvedAgreementTitle = !string.IsNullOrWhiteSpace(req.AgreementTitle)
+            ? req.AgreementTitle.Trim()
+            : $"Tenancy Agreement — {prop.Name} ({unit.UnitNumber})";
+
+        var agreement = new Agreement
+        {
+            OrganisationId = orgId,
+            TenancyId = tenancy.Id,
+            PropertyId = prop.Id,
+            UnitId = unit.Id,
+            TenantId = tenant.Id,
+            Title = resolvedAgreementTitle,
+            GoverningState = prop.State,
+            Status = AgreementStatus.UnderReview,
+            CurrentVersion = 1,
+            EffectiveFromUtc = startUtc,
+            ExpiresAtUtc = endUtc
+        };
+        _db.Agreements.Add(agreement);
+
+        string agreementBody = uploadedFile is not null
+            ? $"Uploaded tenancy agreement document: {uploadedFile.OriginalFileName}"
+            : BuildReviewedAgreementText(org?.Name ?? "Landlord", tenant.FullName, prop, unit, tenancy, prop.State, req.SpecialConditions, null);
+
+        _db.AgreementVersions.Add(new AgreementVersion
+        {
+            OrganisationId = orgId,
+            AgreementId = agreement.Id,
+            VersionNumber = 1,
+            ContentBody = agreementBody,
+            UploadedFileId = uploadedFile?.Id,
+            DocumentUrl = uploadedFile?.ObjectKey,
+            ChangeSummary = uploadedFile is not null
+                ? $"Uploaded {uploadedFile.OriginalFileName} at tenancy creation"
+                : "Generated standard tenancy agreement at tenancy creation",
+            CreatedByUserId = actorUserId
+        });
+
+        // Generate Tenancy Invitation Code for Tenant
+        string rawSuffix = _tokens.GenerateSecureRandomToken(10)
+            .Replace("-", "")
+            .Replace("_", "")
+            .ToUpperInvariant();
+        if (rawSuffix.Length > 10) rawSuffix = rawSuffix[..10];
+        string invitationCode = $"OGL-INV-{rawSuffix}";
+        string tokenHash = _tokens.ComputeSha256(invitationCode);
+
+        var invitation = new TenantInvitation
+        {
+            OrganisationId = orgId,
+            TenantId = tenant.Id,
+            PropertyId = prop.Id,
+            UnitId = unit.Id,
+            DraftTenancyId = tenancy.Id,
+            Email = tenant.Email,
+            PhoneNumber = tenant.PhoneNumber,
+            TokenHash = tokenHash,
+            InvitationCodePreview = invitationCode,
+            ExpiresAtUtc = now.AddDays(30),
+            InvitedByUserId = actorUserId
+        };
+        _db.TenantInvitations.Add(invitation);
+
+        _audit.EnqueueAudit(
+            "Tenancy.RentedOut",
+            nameof(Tenancy),
+            tenancy.Id.ToString(),
+            orgId,
+            actorUserId,
+            new { summary = $"{tenant.FullName} — {prop.Name} ({unit.UnitNumber})", invitationCode });
+
+        await _db.SaveChangesAsync(ct);
+
+        string webBase = (_config?["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173").TrimEnd('/');
+        string apiBase = (_config?["Backend:ApiBaseUrl"] ?? "http://localhost:5088/api/v1").TrimEnd('/');
+        string sig = ComputeAgreementShareSignature(agreement.Id, tenancy.Id);
+        string agreementShareUrl = $"{apiBase}/agreements/{agreement.Id}/shared?sig={sig}";
+        string acceptInvitationUrl = $"{webBase}/accept-invitation?code={Uri.EscapeDataString(invitationCode)}";
+
+        bool emailSent = false;
+        if (_email is not null)
+        {
+            var (ok, _) = await _email.SendTemplatedEmailAsync(
+                tenant.Email,
+                $"Your Tenancy Invitation & Agreement — {prop.Name} ({unit.UnitNumber})",
+                "tenancy-rented-invitation.html",
+                new Dictionary<string, string>
+                {
+                    ["RecipientName"] = tenant.FullName,
+                    ["OrganisationName"] = org?.Name ?? "Your Landlord",
+                    ["PropertyAndUnit"] = $"{prop.Name} — {unit.UnitNumber}",
+                    ["PropertyAddress"] = $"{prop.StreetAddress}, {prop.Neighbourhood}, {prop.CityOrLga}, {prop.State}",
+                    ["LeasePeriod"] = $"{startUtc:dd MMM yyyy} – {endUtc:dd MMM yyyy}",
+                    ["FormattedRent"] = $"₦{tenancy.RentAmount:N2} ({tenancy.RentFrequency})",
+                    ["InvitationToken"] = invitationCode,
+                    ["ExpiresAt"] = invitation.ExpiresAtUtc.ToString("dd MMM yyyy"),
+                    ["AgreementFileName"] = uploadedFile?.OriginalFileName ?? $"{resolvedAgreementTitle}.html",
+                    ["AgreementUrl"] = agreementShareUrl,
+                    ["AcceptInvitationUrl"] = acceptInvitationUrl,
+                    ["ActionUrl"] = acceptInvitationUrl
+                },
+                ct);
+            emailSent = ok;
+        }
+
+        if (existingUser is not null)
+        {
+            await _notifications.NotifyUserAsync(
+                existingUser.Id, orgId,
+                "TenancyInvitationSent",
+                $"Tenancy Invitation — {prop.Name} ({unit.UnitNumber})",
+                $"Your landlord created a tenancy for {prop.Name} ({unit.UnitNumber}). Invitation Code: {invitationCode}. Check your email or enter your code to link your tenancy and view the agreement.",
+                "New tenancy invitation & agreement available.",
+                $"/accept-invitation?code={Uri.EscapeDataString(invitationCode)}",
+                $"tenancy-rentout-{tenancy.Id}", ct);
+        }
+
+        return new RentOutApartmentResult(
+            tenant,
+            tenancy,
+            invitation,
+            invitationCode,
+            agreement,
+            agreementShareUrl,
+            emailSent);
+    }
+
+    public async Task<Tenancy> EndTenancyAsync(
+        Guid orgId,
+        Guid tenancyId,
+        Guid actorUserId,
+        EndTenancyRequest req,
+        CancellationToken ct = default)
+    {
+        var tenancy = await _db.Tenancies.FirstOrDefaultAsync(t => t.Id == tenancyId && t.OrganisationId == orgId, ct)
+                      ?? throw new InvalidOperationException("Tenancy not found.");
+        var unit = await _db.Units.FirstOrDefaultAsync(u => u.Id == tenancy.UnitId, ct);
+        var prop = await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == tenancy.PropertyId, ct);
+
+        var endedAt = req.EndedAtUtc.HasValue
+            ? DateTime.SpecifyKind(req.EndedAtUtc.Value, DateTimeKind.Utc)
+            : DateTime.UtcNow;
+
+        tenancy.Status = endedAt < tenancy.EndDateUtc ? TenancyStatus.Terminated : TenancyStatus.Expired;
+        tenancy.TerminatedAtUtc = endedAt;
+        tenancy.TerminationReason = string.IsNullOrWhiteSpace(req.Reason) ? "Tenancy ended" : req.Reason.Trim();
+        if (tenancy.EndDateUtc > endedAt)
+            tenancy.EndDateUtc = endedAt;
+
+        if (unit is not null)
+        {
+            unit.IsMarkedVacant = true;
+            unit.VacantDateUtc = endedAt.Date;
+            unit.IsAvailableForListing = true;
+        }
+
+        _audit.EnqueueAudit(
+            "Tenancy.Ended",
+            nameof(Tenancy),
+            tenancy.Id.ToString(),
+            orgId,
+            actorUserId,
+            new { summary = $"{prop?.Name} ({unit?.UnitNumber})" });
+
+        await _db.SaveChangesAsync(ct);
+        return tenancy;
+    }
+
+    /// <summary>
+    /// Renews a tenancy by creating a new versioned TenancyTerm + TenancyRenewal record without overwriting historical terms (SRS FR-LEASE-005 & FR-LEASE-006).
+    /// </summary>
+    public async Task<Tenancy> RenewTenancyAsync(
+        Guid orgId,
+        Guid tenancyId,
+        Guid actorUserId,
+        RenewTenancyRequest req,
+        CancellationToken ct = default)
+    {
+        var tenancy = await _db.Tenancies.FirstOrDefaultAsync(t => t.Id == tenancyId && t.OrganisationId == orgId, ct)
+                      ?? throw new InvalidOperationException("Tenancy not found.");
+
+        await EnsureNoOverlappingTenancyAsync(tenancy.UnitId, req.NewStartDateUtc, req.NewEndDateUtc, tenancy.Id, ct);
+
+        int prevVersion = tenancy.CurrentTermVersion;
+        int nextVersion = prevVersion + 1;
+        DateTime prevEnd = tenancy.EndDateUtc;
+        decimal prevRent = tenancy.RentAmount;
+
+        _db.TenancyRenewals.Add(new TenancyRenewal
+        {
+            OrganisationId = orgId,
+            TenancyId = tenancy.Id,
+            PreviousVersion = prevVersion,
+            NewVersion = nextVersion,
+            PreviousEndDateUtc = prevEnd,
+            NewStartDateUtc = DateTime.SpecifyKind(req.NewStartDateUtc, DateTimeKind.Utc),
+            NewEndDateUtc = DateTime.SpecifyKind(req.NewEndDateUtc, DateTimeKind.Utc),
+            PreviousRentAmount = prevRent,
+            NewRentAmount = decimal.Round(req.NewRentAmount, 2),
+            Notes = req.Notes,
+            RenewedByUserId = actorUserId
+        });
+
+        _db.TenancyTerms.Add(new TenancyTerm
+        {
+            OrganisationId = orgId,
+            TenancyId = tenancy.Id,
+            VersionNumber = nextVersion,
+            StartDateUtc = DateTime.SpecifyKind(req.NewStartDateUtc, DateTimeKind.Utc),
+            EndDateUtc = DateTime.SpecifyKind(req.NewEndDateUtc, DateTimeKind.Utc),
+            RentAmount = decimal.Round(req.NewRentAmount, 2),
+            RentFrequency = tenancy.RentFrequency,
+            SecurityDepositAmount = tenancy.SecurityDepositAmount,
+            ServiceChargeAmount = decimal.Round(req.NewServiceChargeAmount, 2),
+            SpecialConditions = req.Notes,
+            RecordedByUserId = actorUserId
+        });
+
+        tenancy.CurrentTermVersion = nextVersion;
+        tenancy.StartDateUtc = DateTime.SpecifyKind(req.NewStartDateUtc, DateTimeKind.Utc);
+        tenancy.EndDateUtc = DateTime.SpecifyKind(req.NewEndDateUtc, DateTimeKind.Utc);
+        tenancy.RentAmount = decimal.Round(req.NewRentAmount, 2);
+        tenancy.ServiceChargeAmount = decimal.Round(req.NewServiceChargeAmount, 2);
+        tenancy.Status = TenancyStatus.Active;
+        tenancy.UpdatedAtUtc = DateTime.UtcNow;
+
+        _db.RentObligations.Add(new RentObligation
+        {
+            OrganisationId = orgId,
+            TenancyId = tenancy.Id,
+            PropertyId = tenancy.PropertyId,
+            UnitId = tenancy.UnitId,
+            TenantId = tenancy.TenantId,
+            ObligationType = ObligationType.Rent,
+            Title = $"Term v{nextVersion} Renewal Rent ({tenancy.StartDateUtc:MMM yyyy} – {tenancy.EndDateUtc:MMM yyyy})",
+            PeriodStartUtc = tenancy.StartDateUtc,
+            PeriodEndUtc = tenancy.EndDateUtc,
+            DueDateUtc = tenancy.StartDateUtc,
+            TotalAmount = tenancy.RentAmount,
+            AmountPaid = 0m,
+            BalanceAmount = tenancy.RentAmount,
+            Status = ObligationStatus.Pending
+        });
+
+        _audit.EnqueueAudit("Tenancy.Renewed", nameof(Tenancy), tenancy.Id.ToString(), orgId, actorUserId, new { prevVersion, nextVersion, req.NewRentAmount });
+        await _db.SaveChangesAsync(ct);
+        return tenancy;
+    }
+
+    public async Task<Agreement> GenerateOrVersionAgreementAsync(
+        Guid orgId,
+        Guid actorUserId,
+        GenerateAgreementRequest req,
+        CancellationToken ct = default)
+    {
+        var tenancy = await _db.Tenancies.FirstOrDefaultAsync(t => t.Id == req.TenancyId && t.OrganisationId == orgId, ct)
+                      ?? throw new InvalidOperationException("Tenancy not found.");
+        var tenant = await _db.Tenants.FirstAsync(t => t.Id == tenancy.TenantId, ct);
+        var property = await _db.Properties.FirstAsync(p => p.Id == tenancy.PropertyId, ct);
+        var unit = await _db.Units.FirstAsync(u => u.Id == tenancy.UnitId, ct);
+        var org = await _db.Organisations.FirstAsync(o => o.Id == orgId, ct);
+
+        var template = req.TemplateId.HasValue
+            ? await _db.AgreementTemplates.FirstOrDefaultAsync(t => t.Id == req.TemplateId.Value, ct)
+            : await _db.AgreementTemplates.FirstOrDefaultAsync(t => t.ApplicableState.ToLower() == req.GoverningState.ToLower() && t.IsActive, ct);
+
+        string content = BuildReviewedAgreementText(org.Name, tenant.FullName, property, unit, tenancy, req.GoverningState, req.CustomClauses, template?.ContentMarkdown);
+
+        var existing = await _db.Agreements
+            .Include(a => a.Versions)
+            .FirstOrDefaultAsync(a => a.TenancyId == tenancy.Id && a.OrganisationId == orgId, ct);
+
+        if (existing is null)
+        {
+            var agreement = new Agreement
+            {
+                OrganisationId = orgId,
+                TenancyId = tenancy.Id,
+                PropertyId = property.Id,
+                UnitId = unit.Id,
+                TenantId = tenant.Id,
+                TemplateId = template?.Id,
+                Title = $"Residential Tenancy Agreement — {property.Name} ({unit.UnitNumber})",
+                GoverningState = req.GoverningState,
+                Status = AgreementStatus.UnderReview,
+                CurrentVersion = 1,
+                EffectiveFromUtc = tenancy.StartDateUtc,
+                ExpiresAtUtc = tenancy.EndDateUtc
+            };
+            _db.Agreements.Add(agreement);
+            _db.AgreementVersions.Add(new AgreementVersion
+            {
+                OrganisationId = orgId,
+                AgreementId = agreement.Id,
+                VersionNumber = 1,
+                ContentBody = content,
+                ChangeSummary = "Initial generated agreement from reviewed state-aligned template.",
+                CreatedByUserId = actorUserId
+            });
+            await _db.SaveChangesAsync(ct);
+            return agreement;
+        }
+        else
+        {
+            existing.CurrentVersion += 1;
+            existing.Status = AgreementStatus.UnderReview;
+            existing.UpdatedAtUtc = DateTime.UtcNow;
+            _db.AgreementVersions.Add(new AgreementVersion
+            {
+                OrganisationId = orgId,
+                AgreementId = existing.Id,
+                VersionNumber = existing.CurrentVersion,
+                ContentBody = content,
+                ChangeSummary = $"Updated version v{existing.CurrentVersion}",
+                CreatedByUserId = actorUserId
+            });
+            await _db.SaveChangesAsync(ct);
+            return existing;
+        }
+    }
+
+    private static string BuildReviewedAgreementText(
+        string landlordName,
+        string tenantName,
+        Domain.Modules.Properties.Property property,
+        Domain.Modules.Properties.Unit unit,
+        Tenancy tenancy,
+        string governingState,
+        string? customClauses,
+        string? baseTemplate)
+    {
+        return $@"# TENANCY AGREEMENT ({governingState.ToUpperInvariant()} STATE JURISDICTION)
+
+**IMPORTANT NOTICE**: Generated from an OgaLandLord reviewed template aligned with {governingState} State tenancy principles. This document is provided for operational administration and does not substitute independent legal advice.
+
+1. **PARTIES**
+   - **Landlord / Managing Organisation**: {landlordName}
+   - **Tenant**: {tenantName}
+
+2. **DEMISED PREMISES**
+   - **Property**: {property.Name}, {property.StreetAddress}, {property.Neighbourhood}, {property.CityOrLga}, {property.State} State, Nigeria
+   - **Unit**: {unit.UnitNumber} ({unit.Bedrooms} Bedroom(s), {unit.Bathrooms} Bathroom(s), {unit.UnitType})
+
+3. **TERM & RENT**
+   - **Commencement Date**: {tenancy.StartDateUtc:dd MMMM yyyy}
+   - **Expiry Date**: {tenancy.EndDateUtc:dd MMMM yyyy}
+   - **Rent Payable**: ₦{tenancy.RentAmount:N2} ({tenancy.RentFrequency})
+   - **Annual Service Charge**: ₦{tenancy.ServiceChargeAmount:N2}
+   - **Refundable Caution / Security Deposit**: ₦{tenancy.SecurityDepositAmount:N2}
+
+4. **TENANT COVENANTS**
+   - Pay rent and agreed service charges promptly through verified channels and retain official OgaLandLord receipts.
+   - Use the premises strictly for lawful residential/agreed purposes and report structural, electrical, or plumbing defects promptly through the OgaLandLord Maintenance Portal.
+   - Not sublet or assign the demised unit without prior written consent of the Landlord.
+
+5. **LANDLORD COVENANTS**
+   - Ensure quiet enjoyment of the premises throughout the lawful tenancy period.
+   - Maintain structural integrity, roof, external walls, and common estate infrastructure covered by the service charge.
+   - Account transparently for the refundable caution deposit at tenancy determination subject only to documented physical damage beyond fair wear and tear.
+
+6. **STATUTORY NOTICES & RENEWAL**
+   - Notice of renewal intention shall be communicated at least 60 days prior to expiry. Statutory quit/recovery notices remain governed by applicable {governingState} State Tenancy Laws.
+
+{(string.IsNullOrWhiteSpace(customClauses) ? "" : $"7. **SPECIAL CONDITIONS**\n   {customClauses}\n")}
+{(string.IsNullOrWhiteSpace(baseTemplate) ? "" : $"\n---\n{baseTemplate}")}";
+    }
+}
