@@ -219,37 +219,103 @@ public class OgaLandLordDbContext : DbContext, IAppDbContext
         modelBuilder.Entity<PropertyDocument>(b => b.ToTable("PropertyDocuments", "property"));
 
         // 4. tenancy
-        modelBuilder.Entity<Tenant>(b => { b.ToTable("Tenants", "tenancy"); b.HasIndex(x => new { x.OrganisationId, x.Email }); });
-        modelBuilder.Entity<TenantInvitation>(b => { b.ToTable("TenantInvitations", "tenancy"); b.HasIndex(x => x.TokenHash).IsUnique(); });
-        modelBuilder.Entity<Tenancy>(b => { b.ToTable("Tenancies", "tenancy"); b.HasIndex(x => new { x.UnitId, x.Status }); });
-        modelBuilder.Entity<TenancyTerm>(b => b.ToTable("TenancyTerms", "tenancy"));
-        modelBuilder.Entity<TenancyRenewal>(b => b.ToTable("TenancyRenewals", "tenancy"));
+        modelBuilder.Entity<Tenant>(b => { b.ToTable("Tenants", "tenancy"); b.HasIndex(x => new { x.OrganisationId, x.Email }); b.HasIndex(x => x.UserId); });
+        modelBuilder.Entity<TenantInvitation>(b =>
+        {
+            b.ToTable("TenantInvitations", "tenancy");
+            b.HasIndex(x => x.TokenHash).IsUnique();
+            b.HasIndex(x => new { x.OrganisationId, x.DraftTenancyId });
+            b.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.NoAction);
+            b.HasOne<Tenancy>().WithMany().HasForeignKey(x => x.DraftTenancyId).IsRequired(false).OnDelete(DeleteBehavior.NoAction);
+        });
+        modelBuilder.Entity<Tenancy>(b =>
+        {
+            b.ToTable("Tenancies", "tenancy");
+            b.HasIndex(x => new { x.UnitId, x.Status });
+            b.HasIndex(x => new { x.OrganisationId, x.Status, x.EndDateUtc });
+            b.HasOne(x => x.Tenant).WithMany(t => t.Tenancies).HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.NoAction);
+            b.HasOne<Property>().WithMany().HasForeignKey(x => x.PropertyId).OnDelete(DeleteBehavior.NoAction);
+            b.HasOne<Unit>().WithMany().HasForeignKey(x => x.UnitId).OnDelete(DeleteBehavior.NoAction);
+            b.HasOne<Organisation>().WithMany().HasForeignKey(x => x.OrganisationId).OnDelete(DeleteBehavior.NoAction);
+        });
+        modelBuilder.Entity<TenancyTerm>(b =>
+        {
+            b.ToTable("TenancyTerms", "tenancy");
+            b.HasOne<Tenancy>().WithMany(t => t.Terms).HasForeignKey(x => x.TenancyId).OnDelete(DeleteBehavior.Cascade);
+        });
+        modelBuilder.Entity<TenancyRenewal>(b =>
+        {
+            b.ToTable("TenancyRenewals", "tenancy");
+            b.HasOne<Tenancy>().WithMany(t => t.Renewals).HasForeignKey(x => x.TenancyId).OnDelete(DeleteBehavior.Cascade);
+        });
         modelBuilder.Entity<TenancyDocument>(b =>
         {
             b.ToTable("TenancyDocuments", "tenancy");
             b.HasIndex(x => new { x.OrganisationId, x.TenancyId });
+            b.HasOne<Tenancy>().WithMany(t => t.Documents).HasForeignKey(x => x.TenancyId).OnDelete(DeleteBehavior.Cascade);
         });
 
         // 5. agreement
         modelBuilder.Entity<AgreementTemplate>(b => b.ToTable("AgreementTemplates", "agreement"));
-        modelBuilder.Entity<Agreement>(b => b.ToTable("Agreements", "agreement"));
-        modelBuilder.Entity<AgreementVersion>(b => b.ToTable("AgreementVersions", "agreement"));
-        modelBuilder.Entity<AgreementAcknowledgement>(b => b.ToTable("AgreementAcknowledgements", "agreement"));
+        modelBuilder.Entity<Agreement>(b =>
+        {
+            b.ToTable("Agreements", "agreement");
+            b.HasIndex(x => new { x.OrganisationId, x.TenancyId });
+            b.HasOne<Tenancy>().WithMany().HasForeignKey(x => x.TenancyId).OnDelete(DeleteBehavior.NoAction);
+        });
+        modelBuilder.Entity<AgreementVersion>(b =>
+        {
+            b.ToTable("AgreementVersions", "agreement");
+            b.HasOne<Agreement>().WithMany(a => a.Versions).HasForeignKey(x => x.AgreementId).OnDelete(DeleteBehavior.Cascade);
+        });
+        modelBuilder.Entity<AgreementAcknowledgement>(b =>
+        {
+            b.ToTable("AgreementAcknowledgements", "agreement");
+            b.HasOne<Agreement>().WithMany(a => a.Acknowledgements).HasForeignKey(x => x.AgreementId).OnDelete(DeleteBehavior.Cascade);
+        });
 
         // 6. finance
-        modelBuilder.Entity<RentSchedule>(b => b.ToTable("RentSchedules", "finance"));
-        modelBuilder.Entity<RentObligation>(b => { b.ToTable("RentObligations", "finance"); b.HasIndex(x => new { x.OrganisationId, x.Status, x.DueDateUtc }); });
-        modelBuilder.Entity<Payment>(b => { b.ToTable("Payments", "finance"); b.HasIndex(x => x.PaymentReference).IsUnique(); });
+        modelBuilder.Entity<RentSchedule>(b =>
+        {
+            b.ToTable("RentSchedules", "finance");
+            b.HasOne<Tenancy>().WithMany().HasForeignKey(x => x.TenancyId).OnDelete(DeleteBehavior.NoAction);
+        });
+        modelBuilder.Entity<RentObligation>(b =>
+        {
+            b.ToTable("RentObligations", "finance");
+            b.HasIndex(x => new { x.OrganisationId, x.Status, x.DueDateUtc });
+            b.HasIndex(x => x.TenancyId);
+            b.HasOne<Tenancy>().WithMany().HasForeignKey(x => x.TenancyId).OnDelete(DeleteBehavior.NoAction);
+        });
+        modelBuilder.Entity<Payment>(b =>
+        {
+            b.ToTable("Payments", "finance");
+            b.HasIndex(x => x.PaymentReference).IsUnique();
+            b.HasIndex(x => new { x.OrganisationId, x.Status, x.PaidAtUtc });
+            b.HasIndex(x => x.PayerUserId);
+        });
         modelBuilder.Entity<PaymentAllocation>(b => b.ToTable("PaymentAllocations", "finance"));
         modelBuilder.Entity<FinancialTransaction>(b => { b.ToTable("FinancialTransactions", "finance"); b.HasIndex(x => new { x.OrganisationId, x.CreatedAtUtc }); });
-        modelBuilder.Entity<Receipt>(b => { b.ToTable("Receipts", "finance"); b.HasIndex(x => x.ReceiptNumber).IsUnique(); });
-        modelBuilder.Entity<Deposit>(b => b.ToTable("Deposits", "finance"));
+        modelBuilder.Entity<Receipt>(b => { b.ToTable("Receipts", "finance"); b.HasIndex(x => x.ReceiptNumber).IsUnique(); b.HasIndex(x => x.OrganisationId); });
+        modelBuilder.Entity<Deposit>(b =>
+        {
+            b.ToTable("Deposits", "finance");
+            b.HasIndex(x => x.OrganisationId);
+            b.HasOne<Tenancy>().WithMany().HasForeignKey(x => x.TenancyId).OnDelete(DeleteBehavior.NoAction);
+        });
         modelBuilder.Entity<Refund>(b => b.ToTable("Refunds", "finance"));
-        modelBuilder.Entity<Expense>(b => b.ToTable("Expenses", "finance"));
+        modelBuilder.Entity<Expense>(b => { b.ToTable("Expenses", "finance"); b.HasIndex(x => new { x.OrganisationId, x.IncurredDateUtc }); });
         modelBuilder.Entity<PaymentReconciliation>(b => { b.ToTable("PaymentReconciliations", "finance"); b.HasIndex(x => x.EventId).IsUnique(); });
 
         // 7. maintenance
-        modelBuilder.Entity<MaintenanceRequest>(b => { b.ToTable("MaintenanceRequests", "maintenance"); b.HasIndex(x => x.TicketNumber).IsUnique(); });
+        modelBuilder.Entity<MaintenanceRequest>(b =>
+        {
+            b.ToTable("MaintenanceRequests", "maintenance");
+            b.HasIndex(x => x.TicketNumber).IsUnique();
+            b.HasIndex(x => new { x.OrganisationId, x.Status, x.CreatedAtUtc });
+            b.HasIndex(x => x.TenancyId);
+            b.HasOne<Tenancy>().WithMany().HasForeignKey(x => x.TenancyId).OnDelete(DeleteBehavior.NoAction);
+        });
         modelBuilder.Entity<MaintenanceAttachment>(b => b.ToTable("MaintenanceAttachments", "maintenance"));
         modelBuilder.Entity<MaintenanceAssignment>(b => b.ToTable("MaintenanceAssignments", "maintenance"));
         modelBuilder.Entity<MaintenanceUpdate>(b => b.ToTable("MaintenanceUpdates", "maintenance"));
@@ -310,9 +376,15 @@ public class OgaLandLordDbContext : DbContext, IAppDbContext
         modelBuilder.Entity<MarketDataSnapshot>(b => b.ToTable("MarketDataSnapshots", "valuation"));
 
         // 13. subscription
-        modelBuilder.Entity<SubscriptionPlan>(b => { b.ToTable("SubscriptionPlans", "subscription"); b.HasIndex(x => x.Code).IsUnique(); });
-        modelBuilder.Entity<OrganisationSubscription>(b => b.ToTable("OrganisationSubscriptions", "organisation"));
-        modelBuilder.Entity<SubscriptionPurchase>(b => b.ToTable("SubscriptionPurchases", "subscription"));
+        modelBuilder.Entity<SubscriptionPlan>(b => { b.ToTable("SubscriptionPlans", "subscription"); b.HasIndex(x => x.Code).IsUnique(); b.HasIndex(x => new { x.IsActive, x.Audience, x.SortOrder }); });
+        modelBuilder.Entity<OrganisationSubscription>(b =>
+        {
+            b.ToTable("OrganisationSubscriptions", "organisation");
+            b.HasIndex(x => new { x.OrganisationId, x.Status, x.ExpiresAtUtc });
+            b.HasOne<Organisation>().WithMany().HasForeignKey(x => x.OrganisationId).OnDelete(DeleteBehavior.NoAction);
+            b.HasOne(x => x.Plan).WithMany().HasForeignKey(x => x.SubscriptionPlanId).OnDelete(DeleteBehavior.NoAction);
+        });
+        modelBuilder.Entity<SubscriptionPurchase>(b => { b.ToTable("SubscriptionPurchases", "subscription"); b.HasIndex(x => x.PaymentReference).IsUnique(); });
         modelBuilder.Entity<SubscriptionEntitlement>(b => b.ToTable("SubscriptionEntitlements", "subscription"));
         modelBuilder.Entity<BillingRecord>(b => b.ToTable("BillingRecords", "subscription"));
 
@@ -335,9 +407,11 @@ public class OgaLandLordDbContext : DbContext, IAppDbContext
             b.ToTable("AIUsageRecords", "ai");
             b.HasIndex(x => x.AIRequestId);
             b.HasIndex(x => new { x.UserId, x.CreatedAtUtc });
+            b.HasOne<AIRequest>().WithMany().HasForeignKey(x => x.AIRequestId).OnDelete(DeleteBehavior.NoAction);
             b.Property(x => x.CreditsUsed).HasPrecision(18, 4);
             b.Property(x => x.CreditsBalanceAfter).HasPrecision(18, 4);
             b.Property(x => x.PricePerCreditNgn).HasPrecision(18, 2);
+            b.Property(x => x.ProfitMarginPercent).HasPrecision(18, 2);
             b.Property(x => x.ChargedAmountNgn).HasPrecision(18, 4);
             b.Property(x => x.ChargedAmountUsd).HasPrecision(18, 6);
             b.Property(x => x.InputCostPer1kTokensUsd).HasPrecision(18, 6);
@@ -375,6 +449,7 @@ public class OgaLandLordDbContext : DbContext, IAppDbContext
             b.Property(x => x.BalanceBefore).HasPrecision(18, 4);
             b.Property(x => x.BalanceAfter).HasPrecision(18, 4);
             b.Property(x => x.PricePerCreditNgn).HasPrecision(18, 2);
+            b.Property(x => x.ProfitMarginPercent).HasPrecision(18, 2);
             b.Property(x => x.ChargedAmountNgn).HasPrecision(18, 4);
             b.Property(x => x.ProviderCostNgn).HasPrecision(18, 4);
             b.Property(x => x.ProfitNgn).HasPrecision(18, 4);
@@ -428,6 +503,7 @@ public class OgaLandLordDbContext : DbContext, IAppDbContext
             b.Property(x => x.OandaDailyAsk).HasPrecision(18, 4);
             b.Property(x => x.TenantPricePerCreditNgn).HasPrecision(18, 2);
             b.Property(x => x.TenantMinCreditPurchase).HasPrecision(18, 2);
+            b.Property(x => x.TenantAiProfitMarginPercent).HasPrecision(18, 2);
         });
     }
 

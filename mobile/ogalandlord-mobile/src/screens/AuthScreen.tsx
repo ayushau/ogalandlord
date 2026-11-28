@@ -1,0 +1,1119 @@
+import React, { useEffect, useState } from 'react';
+import {
+  KeyboardAvoidingView,
+  Platform,
+  SafeAreaView,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import { COLORS } from '../theme/colors';
+import {
+  ACCESS_TOKEN_KEY,
+  ACTIVE_ORG_ID_KEY,
+  MobileUserSummary,
+  PKCE_VERIFIER_KEY,
+  REFRESH_TOKEN_KEY,
+  generatePkceChallenge,
+  getApiBase,
+  mobileApiFetch,
+  setRuntimeApiBase,
+  setSessionContext,
+} from '../lib/api';
+import { setSecureItem } from '../lib/storage';
+import { LANGUAGE_OPTIONS, usePreferences } from '../i18n/translations';
+import {
+  FormField,
+  LanguageAndAccessibilityModal,
+  OgaHouseLogo,
+  PrimaryButton,
+  ReadAloudButton,
+  SecondaryButton,
+  StepProgressHeader,
+} from '../design-system/DesignSystem';
+
+type AuthMode = 'login' | 'register' | 'forgot' | 'reset';
+type RegisterStep = 'details' | 'otp' | 'password';
+type RegisterRole = 'OrganisationOwner' | 'Tenant' | 'ProspectiveTenant';
+
+export const AuthScreen: React.FC<{
+  onAuthenticated: (
+    accessToken: string,
+    user: MobileUserSummary,
+    activeOrgId: string | null
+  ) => void;
+}> = ({ onAuthenticated }) => {
+  const { language, textScale, fs, t } = usePreferences();
+  const [mode, setMode] = useState<AuthMode>('login');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
+  const [langModalOpen, setLangModalOpen] = useState(false);
+
+  // Runtime environment check (Demo quick-logins MUST NOT appear in Live Mode — Section 6)
+  const [demoEnabled, setDemoEnabled] = useState(false);
+  const [devServerOpen, setDevServerOpen] = useState(false);
+  const [customApiUrl, setCustomApiUrl] = useState(getApiBase());
+
+  // Login State
+  const [emailOrPhone, setEmailOrPhone] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [mfaRequired, setMfaRequired] = useState(false);
+  const [mfaCode, setMfaCode] = useState('');
+
+  // Forgot / Reset Password State
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetCode, setResetCode] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+
+  // 3-Step Registration State (BR-SHD-002)
+  const [regStep, setRegStep] = useState<RegisterStep>('details');
+  const [regRole, setRegRole] = useState<RegisterRole>('OrganisationOwner');
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regPhone, setRegPhone] = useState('+234');
+  const [orgName, setOrgName] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [registrationToken, setRegistrationToken] = useState('');
+  const [regPassword, setRegPassword] = useState('');
+  const [regConfirmPassword, setRegConfirmPassword] = useState('');
+  const [showRegPassword, setShowRegPassword] = useState(false);
+
+  useEffect(() => {
+    mobileApiFetch<any>('/system/runtime-mode', { skipAuth: true })
+      .then((rm) => {
+        setDemoEnabled(Boolean(rm && !rm.isLiveMode && rm.demoLoginsEnabled !== false));
+      })
+      .catch(() => {
+        setDemoEnabled(false);
+      });
+  }, []);
+
+  const completeSessionLogin = async (authData: any) => {
+    const accessToken: string = authData.accessToken;
+    const refreshToken: string = authData.refreshToken || '';
+    const user: MobileUserSummary = authData.user;
+    const firstOrgId: string | null = user?.organisations?.[0]?.organisationId || null;
+
+    setSessionContext(accessToken, firstOrgId);
+    await setSecureItem(ACCESS_TOKEN_KEY, accessToken);
+    if (refreshToken) await setSecureItem(REFRESH_TOKEN_KEY, refreshToken);
+    if (firstOrgId) await setSecureItem(ACTIVE_ORG_ID_KEY, firstOrgId);
+
+    const platformName =
+      Platform.OS === 'ios' ? 'ios' : Platform.OS === 'android' ? 'android' : 'web';
+    mobileApiFetch('/devices', {
+      method: 'POST',
+      body: {
+        deviceIdentifier: `ogl-${platformName}-${user.id.slice(0, 8)}`,
+        deviceName: Platform.OS === 'ios' ? 'OgaLandLord iOS' : 'OgaLandLord Android',
+        platform: platformName,
+        appVersion: '2.0.0',
+        pushToken: `ExponentPushToken[ogl-${platformName}]`,
+      },
+    }).catch(() => {});
+
+    onAuthenticated(accessToken, user, firstOrgId);
+  };
+
+  const handleSignIn = async (overrideEmail?: string, overridePass?: string) => {
+    const targetEmail = (overrideEmail ?? emailOrPhone).trim();
+    const targetPass = overridePass ?? password;
+    if (!targetEmail || !targetPass) {
+      setError('Please enter your email or phone number and your password.');
+      return;
+    }
+
+    setError(null);
+    setInfo(null);
+    setLoading(true);
+    try {
+      const { verifier, challenge } = await generatePkceChallenge();
+      await setSecureItem(PKCE_VERIFIER_KEY, verifier);
+      const platformName =
+        Platform.OS === 'ios' ? 'ios' : Platform.OS === 'android' ? 'android' : 'web';
+
+      const authData = await mobileApiFetch<any>('/auth/login', {
+        method: 'POST',
+        skipAuth: true,
+        body: {
+          emailOrPhone: targetEmail,
+          password: targetPass,
+          mfaCode: mfaCode.trim() || undefined,
+          pkceCodeChallenge: challenge,
+          deviceIdentifier: `ogl-${platformName}-client`,
+          deviceName: Platform.OS === 'ios' ? 'OgaLandLord iOS' : 'OgaLandLord Android',
+          platform: platformName,
+        },
+      });
+
+      await completeSessionLogin(authData);
+    } catch (err: any) {
+      if (
+        err?.code === 'MFA_REQUIRED' ||
+        String(err?.message || '').toLowerCase().includes('multi-factor')
+      ) {
+        setMfaRequired(true);
+        setInfo('Enter the 6-digit security verification code sent to you.');
+      } else {
+        setError(err.message || 'Could not sign in. Please check your details and try again.');
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSendRegOtp = async () => {
+    if (!firstName.trim() || !lastName.trim() || !regEmail.trim() || !regPhone.trim()) {
+      setError('Please enter your first name, last name, email address, and phone number.');
+      return;
+    }
+    setError(null);
+    setInfo(null);
+    setLoading(true);
+    try {
+      await mobileApiFetch('/auth/register/send-otp', {
+        method: 'POST',
+        skipAuth: true,
+        body: {
+          firstName: firstName.trim(),
+          lastName: lastName.trim(),
+          email: regEmail.trim().toLowerCase(),
+          phoneNumber: regPhone.trim(),
+          initialRole: regRole,
+          organisationName:
+            regRole === 'OrganisationOwner' && orgName.trim() ? orgName.trim() : undefined,
+        },
+      });
+      setRegStep('otp');
+      setInfo(`We sent a 6-digit verification code to ${regEmail.trim().toLowerCase()}.`);
+    } catch (err: any) {
+      setError(err.message || 'Could not send verification code.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyRegOtp = async () => {
+    if (otpCode.trim().length !== 6) {
+      setError('Please enter the 6-digit code sent to your email.');
+      return;
+    }
+    setError(null);
+    setInfo(null);
+    setLoading(true);
+    try {
+      const verified = await mobileApiFetch<any>('/auth/register/verify-otp', {
+        method: 'POST',
+        skipAuth: true,
+        body: {
+          email: regEmail.trim().toLowerCase(),
+          otpCode: otpCode.trim(),
+        },
+      });
+      setRegistrationToken(verified.registrationToken);
+      setRegStep('password');
+      setInfo('Email verified! Now create your password to finish.');
+    } catch (err: any) {
+      setError(err.message || 'Incorrect or expired verification code.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCompleteRegistration = async () => {
+    if (regPassword.length < 8) {
+      setError('Your password must be at least 8 characters long.');
+      return;
+    }
+    if (regPassword !== regConfirmPassword) {
+      setError('Your passwords do not match. Please check and try again.');
+      return;
+    }
+    setError(null);
+    setInfo(null);
+    setLoading(true);
+    try {
+      const authData = await mobileApiFetch<any>('/auth/register', {
+        method: 'POST',
+        skipAuth: true,
+        body: {
+          email: regEmail.trim().toLowerCase(),
+          phoneNumber: regPhone.trim(),
+          password: regPassword,
+          confirmPassword: regConfirmPassword,
+          firstName: firstName.trim(),
+          lastName: lastName.trim(),
+          initialRole: regRole,
+          organisationName:
+            regRole === 'OrganisationOwner' && orgName.trim() ? orgName.trim() : undefined,
+          registrationToken,
+        },
+      });
+      await completeSessionLogin(authData);
+    } catch (err: any) {
+      setError(err.message || 'Could not complete registration.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleForgotPassword = async () => {
+    const mail = (resetEmail || emailOrPhone).trim().toLowerCase();
+    if (!mail || !mail.includes('@')) {
+      setError('Please enter your registered email address.');
+      return;
+    }
+    setError(null);
+    setLoading(true);
+    try {
+      await mobileApiFetch('/auth/forgot-password', {
+        method: 'POST',
+        skipAuth: true,
+        body: { email: mail },
+      });
+      setResetEmail(mail);
+      setMode('reset');
+      setInfo(`If an account exists for ${mail}, a 6-digit recovery code has been sent.`);
+    } catch (err: any) {
+      setError(err.message || 'Unable to request password recovery.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResetPassword = async () => {
+    if (resetCode.trim().length < 6 || newPassword.length < 8) {
+      setError('Enter the 6-digit code and a new password of at least 8 characters.');
+      return;
+    }
+    setError(null);
+    setLoading(true);
+    try {
+      await mobileApiFetch('/auth/reset-password', {
+        method: 'POST',
+        skipAuth: true,
+        body: {
+          email: resetEmail.trim().toLowerCase(),
+          resetToken: resetCode.trim(),
+          newPassword,
+        },
+      });
+      setMode('login');
+      setEmailOrPhone(resetEmail.trim().toLowerCase());
+      setPassword('');
+      setInfo('Password changed! You can now sign in with your new password.');
+    } catch (err: any) {
+      setError(err.message || 'Invalid or expired reset code.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const activeLangObj = LANGUAGE_OPTIONS.find((l) => l.code === language) || LANGUAGE_OPTIONS[0];
+
+  return (
+    <SafeAreaView style={styles.safeRoot}>
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
+        <ScrollView
+          contentContainerStyle={{ paddingBottom: 32 }}
+          keyboardShouldPersistTaps="handled"
+        >
+          {/* Forest Green Brand Header */}
+          <View style={styles.heroHeader}>
+            <View style={styles.heroTopRow}>
+              <View style={styles.brandGroup}>
+                <OgaHouseLogo size={42} />
+                <View>
+                  <Text style={[styles.brandName, { fontSize: fs(18) }]}>OgaLandLord®</Text>
+                  <Text style={[styles.brandTagline, { fontSize: fs(11.5) }]}>
+                    Trusted Property &amp; Tenancy App
+                  </Text>
+                </View>
+              </View>
+
+              <TouchableOpacity
+                accessible
+                accessibilityRole="button"
+                accessibilityLabel="Change language or text size"
+                onPress={() => setLangModalOpen(true)}
+                style={styles.langPillBtn}
+              >
+                <Text style={[styles.langPillText, { fontSize: fs(12) }]}>
+                  🌐 {activeLangObj.shortCode} {textScale === 'large' ? '· Aa+' : ''} ▾
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            {/* Primary Mode Segmented Control */}
+            <View style={styles.modeSegment}>
+              <TouchableOpacity
+                onPress={() => {
+                  setMode('login');
+                  setError(null);
+                }}
+                style={[
+                  styles.modeTab,
+                  (mode === 'login' || mode === 'forgot' || mode === 'reset') &&
+                    styles.modeTabActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.modeTabText,
+                    { fontSize: fs(13.5) },
+                    (mode === 'login' || mode === 'forgot' || mode === 'reset') &&
+                      styles.modeTabTextActive,
+                  ]}
+                >
+                  {t('signInTab')}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={() => {
+                  setMode('register');
+                  setError(null);
+                }}
+                style={[styles.modeTab, mode === 'register' && styles.modeTabActive]}
+              >
+                <Text
+                  style={[
+                    styles.modeTabText,
+                    { fontSize: fs(13.5) },
+                    mode === 'register' && styles.modeTabTextActive,
+                  ]}
+                >
+                  {t('createAccount')}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          <View style={styles.bodyPad}>
+            {error ? (
+              <View style={styles.errorAlert}>
+                <Text style={[styles.errorAlertText, { fontSize: fs(13) }]}>⚠ {error}</Text>
+              </View>
+            ) : null}
+
+            {info ? (
+              <View style={styles.infoAlert}>
+                <Text style={[styles.infoAlertText, { fontSize: fs(13) }]}>✓ {info}</Text>
+              </View>
+            ) : null}
+
+            {/* LOGIN VIEW */}
+            {mode === 'login' ? (
+              <View style={{ gap: 14 }}>
+                <View style={styles.titleRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.pageTitle, { fontSize: fs(21) }]}>
+                      {t('welcomeBack')}
+                    </Text>
+                    <Text style={[styles.pageSubtitle, { fontSize: fs(13) }]}>
+                      {t('signInSubtitle')}
+                    </Text>
+                  </View>
+                  <ReadAloudButton
+                    speechText={`${t('welcomeBack')}. ${t('signInSubtitle')}.`}
+                  />
+                </View>
+
+                <FormField
+                  label="Email Address or Phone Number"
+                  value={emailOrPhone}
+                  onChangeText={setEmailOrPhone}
+                  placeholder="e.g. name@email.com or +234803..."
+                  keyboardType="email-address"
+                  autoCapitalize="none"
+                />
+
+                <View style={{ gap: 5 }}>
+                  <View style={styles.labelBetween}>
+                    <Text style={[styles.inlineLabel, { fontSize: fs(13) }]}>Password</Text>
+                    <TouchableOpacity
+                      onPress={() => {
+                        setResetEmail(emailOrPhone.includes('@') ? emailOrPhone : '');
+                        setMode('forgot');
+                        setError(null);
+                      }}
+                    >
+                      <Text style={[styles.forgotLink, { fontSize: fs(12.5) }]}>
+                        Forgot password?
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                  <FormField
+                    label=""
+                    value={password}
+                    onChangeText={setPassword}
+                    placeholder="Enter your password"
+                    secureTextEntry={!showPassword}
+                    autoCapitalize="none"
+                    rightElement={
+                      <TouchableOpacity
+                        onPress={() => setShowPassword((p) => !p)}
+                        style={styles.showHideBtn}
+                      >
+                        <Text style={{ fontSize: fs(11.5), fontWeight: '800', color: COLORS.deepGreen }}>
+                          {showPassword ? 'HIDE' : 'SHOW'}
+                        </Text>
+                      </TouchableOpacity>
+                    }
+                  />
+                </View>
+
+                {mfaRequired ? (
+                  <View style={styles.mfaBox}>
+                    <Text style={[styles.mfaTitle, { fontSize: fs(13.5) }]}>
+                      🛡️ 6-Digit Security Code Required
+                    </Text>
+                    <FormField
+                      label="Enter 6-Digit MFA Code"
+                      value={mfaCode}
+                      onChangeText={setMfaCode}
+                      placeholder="123456"
+                      keyboardType="numeric"
+                    />
+                  </View>
+                ) : null}
+
+                <PrimaryButton
+                  label={`${t('signInBtn')} →`}
+                  loading={loading}
+                  onPress={() => handleSignIn()}
+                />
+
+                {/* Tenant Invite Helper Card */}
+                <TouchableOpacity
+                  onPress={() => {
+                    setMode('register');
+                    setRegRole('Tenant');
+                    setRegStep('details');
+                  }}
+                  activeOpacity={0.85}
+                  style={styles.inviteHelperCard}
+                >
+                  <View style={styles.inviteIconBox}>
+                    <Text style={{ fontSize: 22 }}>🔑</Text>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.inviteHelperTitle, { fontSize: fs(13.5) }]}>
+                      Got an Invitation Code from Your Landlord?
+                    </Text>
+                    <Text style={[styles.inviteHelperSub, { fontSize: fs(12) }]}>
+                      Tap here to open your 100% free Tenant account, then enter your code.
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+
+                {/* Sandbox Demo Quick-Fill ONLY when NOT in Live Mode */}
+                {demoEnabled ? (
+                  <View style={styles.sandboxBox}>
+                    <Text style={[styles.sandboxTitle, { fontSize: fs(11.5) }]}>
+                      SANDBOX DEVELOPMENT QUICK-LOGIN (HIDDEN IN LIVE MODE)
+                    </Text>
+                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                      <SecondaryButton
+                        label="🏢 Landlord Demo"
+                        onPress={() => handleSignIn('abiola.sheikh+2@gmail.com', 'password')}
+                        style={{ flex: 1 }}
+                      />
+                      <SecondaryButton
+                        label="👔 Manager Demo"
+                        onPress={() => handleSignIn('abiola.sheikh+3@gmail.com', 'password')}
+                        style={{ flex: 1 }}
+                      />
+                    </View>
+                  </View>
+                ) : null}
+
+                {__DEV__ ? (
+                  <View style={{ marginTop: 4 }}>
+                    <TouchableOpacity onPress={() => setDevServerOpen((v) => !v)}>
+                      <Text style={{ fontSize: 11.5, color: COLORS.slate, textAlign: 'center' }}>
+                        ⚙️ API Endpoint: {getApiBase()}
+                      </Text>
+                    </TouchableOpacity>
+                    {devServerOpen ? (
+                      <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                        <TextInput
+                          value={customApiUrl}
+                          onChangeText={setCustomApiUrl}
+                          style={[styles.devInput, { flex: 1 }]}
+                          autoCapitalize="none"
+                        />
+                        <SecondaryButton
+                          label="Save"
+                          onPress={() => {
+                            setRuntimeApiBase(customApiUrl);
+                            setDevServerOpen(false);
+                          }}
+                        />
+                      </View>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
+            {/* 3-STEP REGISTRATION VIEW (BR-SHD-002) */}
+            {mode === 'register' ? (
+              <View style={{ gap: 14 }}>
+                {regStep === 'details' ? (
+                  <>
+                    <StepProgressHeader
+                      currentStep={1}
+                      totalSteps={3}
+                      stepTitle={t('whoAreYou')}
+                    />
+                    <Text style={[styles.pageSubtitle, { fontSize: fs(12.5), marginTop: -6 }]}>
+                      {t('tapOneCard')}
+                    </Text>
+
+                    {/* 3 Visual Illustrated Role Cards */}
+                    <View style={{ gap: 10 }}>
+                      {[
+                        {
+                          role: 'OrganisationOwner' as RegisterRole,
+                          icon: '🏢',
+                          title: t('roleLandlordTitle'),
+                          sub: t('roleLandlordSub'),
+                        },
+                        {
+                          role: 'Tenant' as RegisterRole,
+                          icon: '🏠',
+                          title: t('roleTenantTitle'),
+                          sub: t('roleTenantSub'),
+                        },
+                        {
+                          role: 'ProspectiveTenant' as RegisterRole,
+                          icon: '🔎',
+                          title: t('roleSeekerTitle'),
+                          sub: t('roleSeekerSub'),
+                        },
+                      ].map((card) => {
+                        const selected = regRole === card.role;
+                        return (
+                          <TouchableOpacity
+                            key={card.role}
+                            accessible
+                            accessibilityRole="radio"
+                            accessibilityState={{ checked: selected }}
+                            onPress={() => setRegRole(card.role)}
+                            activeOpacity={0.85}
+                            style={[styles.roleCard, selected && styles.roleCardActive]}
+                          >
+                            <View
+                              style={[
+                                styles.roleIconWrap,
+                                { backgroundColor: selected ? COLORS.lightMint : COLORS.warmIvory },
+                              ]}
+                            >
+                              <Text style={{ fontSize: 24 }}>{card.icon}</Text>
+                            </View>
+                            <View style={{ flex: 1 }}>
+                              <Text style={[styles.roleCardTitle, { fontSize: fs(14) }]}>
+                                {card.title}
+                              </Text>
+                              <Text style={[styles.roleCardSub, { fontSize: fs(12) }]}>
+                                {card.sub}
+                              </Text>
+                            </View>
+                            <View
+                              style={[
+                                styles.radioCircle,
+                                selected && { backgroundColor: COLORS.emerald },
+                              ]}
+                            >
+                              {selected ? (
+                                <Text style={{ color: COLORS.white, fontWeight: '800', fontSize: 12 }}>
+                                  ✓
+                                </Text>
+                              ) : null}
+                            </View>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+
+                    <View style={{ flexDirection: 'row', gap: 10 }}>
+                      <View style={{ flex: 1 }}>
+                        <FormField
+                          label="First Name"
+                          value={firstName}
+                          onChangeText={setFirstName}
+                          placeholder="e.g. Chinedu"
+                          autoCapitalize="words"
+                        />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <FormField
+                          label="Last Name"
+                          value={lastName}
+                          onChangeText={setLastName}
+                          placeholder="e.g. Okafor"
+                          autoCapitalize="words"
+                        />
+                      </View>
+                    </View>
+
+                    {regRole === 'OrganisationOwner' ? (
+                      <FormField
+                        label="Portfolio or Company Name (Optional)"
+                        value={orgName}
+                        onChangeText={setOrgName}
+                        placeholder="e.g. Okafor Family Properties"
+                        autoCapitalize="words"
+                      />
+                    ) : null}
+
+                    <FormField
+                      label="Email Address"
+                      value={regEmail}
+                      onChangeText={setRegEmail}
+                      placeholder="you@example.com"
+                      keyboardType="email-address"
+                      autoCapitalize="none"
+                    />
+
+                    <FormField
+                      label="Nigerian Phone Number"
+                      value={regPhone}
+                      onChangeText={setRegPhone}
+                      placeholder="+2348030000000"
+                      keyboardType="phone-pad"
+                    />
+
+                    <PrimaryButton
+                      label="Send 6-Digit Email Code →"
+                      loading={loading}
+                      onPress={handleSendRegOtp}
+                    />
+                  </>
+                ) : null}
+
+                {regStep === 'otp' ? (
+                  <>
+                    <StepProgressHeader
+                      currentStep={2}
+                      totalSteps={3}
+                      stepTitle="Verify Your Email Address"
+                    />
+                    <View style={styles.otpCard}>
+                      <Text style={{ fontSize: 32 }}>📩</Text>
+                      <Text style={[styles.roleCardTitle, { fontSize: fs(16), textAlign: 'center' }]}>
+                        Enter Your 6-Digit Code
+                      </Text>
+                      <Text style={[styles.roleCardSub, { fontSize: fs(12.5), textAlign: 'center' }]}>
+                        Check {regEmail.trim().toLowerCase()} and enter the 6-digit verification code below (valid for 15 minutes).
+                      </Text>
+                      <TextInput
+                        value={otpCode}
+                        onChangeText={(v) => setOtpCode(v.replace(/[^0-9]/g, '').slice(0, 6))}
+                        placeholder="000000"
+                        placeholderTextColor={COLORS.mutedText}
+                        keyboardType="numeric"
+                        maxLength={6}
+                        style={[styles.otpInput, { fontSize: fs(24) }]}
+                      />
+                      <TouchableOpacity onPress={handleSendRegOtp} disabled={loading}>
+                        <Text style={[styles.forgotLink, { fontSize: fs(12.5) }]}>
+                          Didn't get the email? Resend Code
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+
+                    <View style={{ flexDirection: 'row', gap: 10 }}>
+                      <SecondaryButton
+                        label="← Back"
+                        onPress={() => setRegStep('details')}
+                        style={{ flex: 1 }}
+                      />
+                      <PrimaryButton
+                        label="Verify Code →"
+                        loading={loading}
+                        onPress={handleVerifyRegOtp}
+                        style={{ flex: 1.4 }}
+                      />
+                    </View>
+                  </>
+                ) : null}
+
+                {regStep === 'password' ? (
+                  <>
+                    <StepProgressHeader
+                      currentStep={3}
+                      totalSteps={3}
+                      stepTitle="Create Your Password"
+                    />
+                    <FormField
+                      label="Password (8 or more characters)"
+                      value={regPassword}
+                      onChangeText={setRegPassword}
+                      placeholder="Create a strong password"
+                      secureTextEntry={!showRegPassword}
+                      autoCapitalize="none"
+                      rightElement={
+                        <TouchableOpacity
+                          onPress={() => setShowRegPassword((p) => !p)}
+                          style={styles.showHideBtn}
+                        >
+                          <Text style={{ fontSize: fs(11.5), fontWeight: '800', color: COLORS.deepGreen }}>
+                            {showRegPassword ? 'HIDE' : 'SHOW'}
+                          </Text>
+                        </TouchableOpacity>
+                      }
+                    />
+                    <FormField
+                      label="Repeat Password"
+                      value={regConfirmPassword}
+                      onChangeText={setRegConfirmPassword}
+                      placeholder="Type the same password again"
+                      secureTextEntry={!showRegPassword}
+                      autoCapitalize="none"
+                    />
+
+                    <PrimaryButton
+                      label="Complete Registration & Enter →"
+                      loading={loading}
+                      onPress={handleCompleteRegistration}
+                    />
+                  </>
+                ) : null}
+              </View>
+            ) : null}
+
+            {/* FORGOT PASSWORD */}
+            {mode === 'forgot' ? (
+              <View style={{ gap: 14 }}>
+                <Text style={[styles.pageTitle, { fontSize: fs(20) }]}>Reset Your Password</Text>
+                <Text style={[styles.pageSubtitle, { fontSize: fs(13) }]}>
+                  Enter your registered email address to receive a 6-digit recovery code valid for 30 minutes.
+                </Text>
+                <FormField
+                  label="Registered Email Address"
+                  value={resetEmail}
+                  onChangeText={setResetEmail}
+                  placeholder="you@example.com"
+                  keyboardType="email-address"
+                  autoCapitalize="none"
+                />
+                <PrimaryButton
+                  label="Send 6-Digit Recovery Code"
+                  loading={loading}
+                  onPress={handleForgotPassword}
+                />
+                <SecondaryButton label="← Back to Sign In" onPress={() => setMode('login')} />
+              </View>
+            ) : null}
+
+            {/* RESET PASSWORD WITH 6-DIGIT CODE */}
+            {mode === 'reset' ? (
+              <View style={{ gap: 14 }}>
+                <Text style={[styles.pageTitle, { fontSize: fs(20) }]}>Enter Recovery Code</Text>
+                <FormField
+                  label="Email Address"
+                  value={resetEmail}
+                  onChangeText={setResetEmail}
+                  keyboardType="email-address"
+                  autoCapitalize="none"
+                />
+                <FormField
+                  label="6-Digit Email Recovery Code"
+                  value={resetCode}
+                  onChangeText={setResetCode}
+                  placeholder="123456"
+                  keyboardType="numeric"
+                />
+                <FormField
+                  label="New Password (8+ characters)"
+                  value={newPassword}
+                  onChangeText={setNewPassword}
+                  placeholder="Enter new password"
+                  secureTextEntry
+                  autoCapitalize="none"
+                />
+                <PrimaryButton
+                  label="Save New Password"
+                  loading={loading}
+                  onPress={handleResetPassword}
+                />
+                <SecondaryButton label="← Back to Sign In" onPress={() => setMode('login')} />
+              </View>
+            ) : null}
+          </View>
+        </ScrollView>
+      </KeyboardAvoidingView>
+
+      <LanguageAndAccessibilityModal
+        visible={langModalOpen}
+        onClose={() => setLangModalOpen(false)}
+      />
+    </SafeAreaView>
+  );
+};
+
+const styles = StyleSheet.create({
+  safeRoot: {
+    flex: 1,
+    backgroundColor: COLORS.warmIvory,
+  },
+  heroHeader: {
+    backgroundColor: COLORS.forest,
+    paddingHorizontal: 18,
+    paddingTop: Platform.OS === 'android' ? 16 : 12,
+    paddingBottom: 18,
+    gap: 14,
+  },
+  heroTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  brandGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flex: 1,
+  },
+  brandName: {
+    color: COLORS.white,
+    fontWeight: '800',
+    letterSpacing: -0.3,
+  },
+  brandTagline: {
+    color: COLORS.lightMint,
+    marginTop: 1,
+  },
+  langPillBtn: {
+    minHeight: 44,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 13,
+    backgroundColor: COLORS.deepGreen,
+    borderWidth: 1,
+    borderColor: 'rgba(217,242,228,0.24)',
+    justifyContent: 'center',
+  },
+  langPillText: {
+    color: COLORS.lightMint,
+    fontWeight: '800',
+  },
+  modeSegment: {
+    flexDirection: 'row',
+    backgroundColor: COLORS.deepGreen,
+    padding: 4,
+    borderRadius: 16,
+    gap: 6,
+  },
+  modeTab: {
+    flex: 1,
+    minHeight: 46,
+    borderRadius: 13,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modeTabActive: {
+    backgroundColor: COLORS.white,
+  },
+  modeTabText: {
+    color: COLORS.lightMint,
+    fontWeight: '800',
+  },
+  modeTabTextActive: {
+    color: COLORS.forest,
+  },
+  bodyPad: {
+    padding: 18,
+    gap: 14,
+  },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  pageTitle: {
+    fontWeight: '800',
+    color: COLORS.charcoal,
+  },
+  pageSubtitle: {
+    color: COLORS.slate,
+    marginTop: 2,
+    lineHeight: 18,
+  },
+  labelBetween: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: -4,
+  },
+  inlineLabel: {
+    fontWeight: '800',
+    color: COLORS.charcoal,
+  },
+  forgotLink: {
+    fontWeight: '800',
+    color: COLORS.deepGreen,
+    textDecorationLine: 'underline',
+  },
+  showHideBtn: {
+    minHeight: 38,
+    paddingHorizontal: 8,
+    justifyContent: 'center',
+  },
+  errorAlert: {
+    backgroundColor: COLORS.errorBg,
+    borderWidth: 1.5,
+    borderColor: COLORS.error,
+    borderRadius: 14,
+    padding: 12,
+  },
+  errorAlertText: {
+    color: '#9F2D2D',
+    fontWeight: '700',
+  },
+  infoAlert: {
+    backgroundColor: COLORS.softMint,
+    borderWidth: 1.5,
+    borderColor: COLORS.emerald,
+    borderRadius: 14,
+    padding: 12,
+  },
+  infoAlertText: {
+    color: COLORS.deepGreen,
+    fontWeight: '700',
+  },
+  mfaBox: {
+    backgroundColor: COLORS.softMint,
+    borderRadius: 16,
+    padding: 14,
+    borderWidth: 1.5,
+    borderColor: COLORS.emerald,
+    gap: 8,
+  },
+  mfaTitle: {
+    fontWeight: '800',
+    color: COLORS.deepGreen,
+  },
+  inviteHelperCard: {
+    backgroundColor: COLORS.white,
+    borderRadius: 18,
+    padding: 14,
+    borderWidth: 1.5,
+    borderColor: COLORS.border,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  inviteIconBox: {
+    width: 46,
+    height: 46,
+    borderRadius: 14,
+    backgroundColor: COLORS.warningBg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inviteHelperTitle: {
+    fontWeight: '800',
+    color: COLORS.charcoal,
+  },
+  inviteHelperSub: {
+    color: COLORS.slate,
+    marginTop: 2,
+  },
+  sandboxBox: {
+    backgroundColor: '#EDF4F0',
+    borderRadius: 16,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  sandboxTitle: {
+    fontWeight: '800',
+    color: COLORS.slate,
+    textAlign: 'center',
+  },
+  devInput: {
+    minHeight: 46,
+    backgroundColor: COLORS.white,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: COLORS.inputBorder,
+    paddingHorizontal: 10,
+    fontSize: 12,
+  },
+  roleCard: {
+    minHeight: 74,
+    backgroundColor: COLORS.white,
+    borderRadius: 18,
+    borderWidth: 1.5,
+    borderColor: COLORS.border,
+    padding: 13,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  roleCardActive: {
+    borderColor: COLORS.emerald,
+    borderWidth: 2,
+    backgroundColor: '#F2FBF6',
+  },
+  roleIconWrap: {
+    width: 48,
+    height: 48,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  roleCardTitle: {
+    fontWeight: '800',
+    color: COLORS.charcoal,
+  },
+  roleCardSub: {
+    color: COLORS.slate,
+    marginTop: 2,
+  },
+  radioCircle: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    borderWidth: 2,
+    borderColor: COLORS.emerald,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  otpCard: {
+    backgroundColor: COLORS.white,
+    borderRadius: 20,
+    borderWidth: 1.5,
+    borderColor: COLORS.border,
+    padding: 20,
+    alignItems: 'center',
+    gap: 10,
+  },
+  otpInput: {
+    minHeight: 58,
+    width: '100%',
+    textAlign: 'center',
+    letterSpacing: 10,
+    fontWeight: '900',
+    color: COLORS.forest,
+    backgroundColor: COLORS.warmIvory,
+    borderRadius: 16,
+    borderWidth: 2,
+    borderColor: COLORS.emerald,
+    marginVertical: 4,
+  },
+});

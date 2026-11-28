@@ -41,7 +41,13 @@ public class OgaLandLordSuiteTests
 
     private sealed class FakeRealtime : IRealtimeMessenger
     {
+        public List<(Guid ConversationId, Guid SenderUserId, string SenderName, bool IsTyping)> TypingEvents { get; } = new();
         public Task BroadcastConversationMessageAsync(Guid conversationId, object messagePayload, CancellationToken ct = default) => Task.CompletedTask;
+        public Task BroadcastTypingStatusAsync(Guid conversationId, Guid senderUserId, string senderName, bool isTyping, CancellationToken ct = default)
+        {
+            TypingEvents.Add((conversationId, senderUserId, senderName, isTyping));
+            return Task.CompletedTask;
+        }
         public Task SendUserNotificationAsync(Guid userId, object notificationPayload, CancellationToken ct = default) => Task.CompletedTask;
     }
 
@@ -355,6 +361,11 @@ public class OgaLandLordSuiteTests
         {
             var rendered = emailService.RenderTemplate(tpl, sampleTokens);
             Assert.Contains("OgaLandLord", rendered);
+            Assert.Contains("Google Play", rendered);
+            Assert.Contains("App Store", rendered);
+            Assert.Contains("alt=\"Android\"", rendered);
+            Assert.Contains("alt=\"Apple\"", rendered);
+            Assert.DoesNotContain("<svg", rendered, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("{{", rendered);
             Assert.DoesNotContain("<script>alert(1)</script>", rendered);
             if (tpl.StartsWith("registration-welcome", StringComparison.OrdinalIgnoreCase))
@@ -432,6 +443,8 @@ public class OgaLandLordSuiteTests
             Task.FromResult(string.Empty);
         public Task<string> SignObjectReadUrlAsync(string objectKey, int expiryMinutes = 60, CancellationToken ct = default) =>
             Task.FromResult(string.Empty);
+        public Task<int> DeleteObjectsAsync(IEnumerable<string> objectKeys, IEnumerable<Guid>? deletedUserIds = null, CancellationToken ct = default) =>
+            Task.FromResult(objectKeys?.Count() ?? 0);
         public Task<object> GetStorageOverviewAsync(CancellationToken ct = default) =>
             Task.FromResult<object>(new { });
     }
@@ -1921,26 +1934,27 @@ public class OgaLandLordSuiteTests
         Assert.Contains("search_verified_and_external_rentals", hhEnv.Data!.ToolsExecuted);
         Assert.Contains("evaluate_fair_rent_benchmark", hhEnv.Data.ToolsExecuted);
         Assert.Contains("Lekki Luxury 2-Bed Flat", hhEnv.Data.ReplyMarkdown);
-        Assert.Equal(3.0000m, hhEnv.Data.CreditsUsed); // 1000 in + (4 * 500 out) = 3000 weighted -> 3.0000 credits
-        Assert.Equal(47.0000m, hhEnv.Data.RemainingCreditBalance);
+        Assert.Equal(0.0438m, hhEnv.Data.CreditsUsed); // Spend ₦0.4375 * 500% margin = ₦2.1875 / ₦50.00 = 0.0438 cr
+        Assert.Equal(49.9562m, hhEnv.Data.RemainingCreditBalance);
         Assert.NotNull(hhEnv.Data.FollowUpPrompts);
         Assert.NotEmpty(hhEnv.Data.FollowUpPrompts!);
         var recAd = Assert.Single(hhEnv.Data.RecommendedAds!);
         Assert.Equal(2, recAd.MediaUrls.Count); // Full slide gallery URLs preserved!
 
-        // Verify persisted ₦1,750/$1 FX rate, 4:1 credit deduction, and call profit:
+        // Verify persisted ₦1,750/$1 FX rate, 500% default margin deduction, and call profit:
         // Cost = 1000 prompt ($0.00005) + 500 completion ($0.00020) = $0.000250 * 1750 = ₦0.4375
-        // Charged = 3.0000 credits * ₦50.00 = ₦150.0000 -> Profit = ₦149.5625!
+        // Charged = ₦0.4375 * 500% = ₦2.1875 -> Credits = 0.0438 cr -> Profit = ₦1.7500!
         var tenantUsage = await db.AIUsageRecords.AsNoTracking().SingleAsync(u => u.UserId == tenantUser.Id);
         Assert.Equal(1500, tenantUsage.TotalTokens);
         Assert.Equal(3000, tenantUsage.WeightedTokens);
-        Assert.Equal(3.0000m, tenantUsage.CreditsUsed);
-        Assert.Equal(47.0000m, tenantUsage.CreditsBalanceAfter);
+        Assert.Equal(500.00m, tenantUsage.ProfitMarginPercent);
+        Assert.Equal(0.0438m, tenantUsage.CreditsUsed);
+        Assert.Equal(49.9562m, tenantUsage.CreditsBalanceAfter);
         Assert.Equal(1750.00m, tenantUsage.UsdToNgnRate);
         Assert.Equal(0.000250m, tenantUsage.EstimatedCostUsd);
         Assert.Equal(0.4375m, tenantUsage.EstimatedCostNgn);
-        Assert.Equal(150.0000m, tenantUsage.ChargedAmountNgn);
-        Assert.Equal(149.5625m, tenantUsage.ProfitNgn);
+        Assert.Equal(2.1875m, tenantUsage.ChargedAmountNgn);
+        Assert.Equal(1.7500m, tenantUsage.ProfitNgn);
 
         // 4. Admin sets Tenant AI = gpt-4o-mini & Landlord AI = gpt-nano (normalizes to gpt-5-nano) ->
         //    Landlord AI Assistant uses gpt-5-nano, puts Deterministic Answer FIRST before analysis, supports Simple mode & Charts!
@@ -1974,11 +1988,12 @@ public class OgaLandLordSuiteTests
         Assert.Contains("gpt-5-nano", llEnv.Data!.ModelUsed, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("get_landlord_portfolio_summary", llEnv.Data.ToolsExecuted);
         Assert.Contains("get_landlord_apartments", llEnv.Data.ToolsExecuted);
-        Assert.StartsWith("**Deterministic Answer:** You currently have **1** apartment available for rent out of **1** total apartment", llEnv.Data.ReplyMarkdown);
+        Assert.StartsWith("You currently have **1** apartment available for rent out of **1** total apartment", llEnv.Data.ReplyMarkdown);
+        Assert.DoesNotContain("Deterministic", llEnv.Data.ReplyMarkdown, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("Flat 2B", llEnv.Data.ReplyMarkdown);
-        int detIdx = llEnv.Data.ReplyMarkdown.IndexOf("**Deterministic Answer:**", StringComparison.Ordinal);
-        int analysisIdx = llEnv.Data.ReplyMarkdown.IndexOf("Analysis", StringComparison.OrdinalIgnoreCase);
-        Assert.True(detIdx >= 0 && analysisIdx > detIdx); // Deterministic answer strictly precedes analysis!
+        int summaryIdx = llEnv.Data.ReplyMarkdown.IndexOf("You currently have **1** apartment", StringComparison.Ordinal);
+        int nextStepsIdx = llEnv.Data.ReplyMarkdown.IndexOf("Key Takeaways", StringComparison.OrdinalIgnoreCase);
+        Assert.True(summaryIdx >= 0 && (nextStepsIdx > summaryIdx || llEnv.Data.ReplyMarkdown.Contains("Analysis", StringComparison.OrdinalIgnoreCase)));
         Assert.NotNull(llEnv.Data.Charts);
         Assert.Contains(llEnv.Data.Charts!, c => c.Id == "apt-availability-donut");
         Assert.NotNull(llEnv.Data.FollowUpPrompts);
@@ -1996,8 +2011,9 @@ public class OgaLandLordSuiteTests
         var llSimpleEnv = Assert.IsType<OgaLandLord.Contracts.Common.ApiEnvelope<AIChatResponseDto>>(
             Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(llSimpleRes.Result).Value);
         Assert.Equal("simple", llSimpleEnv.Data!.ResponseStyle);
-        Assert.StartsWith("**Deterministic Answer:**", llSimpleEnv.Data.ReplyMarkdown);
-        Assert.DoesNotContain("### AI Portfolio Analysis", llSimpleEnv.Data.ReplyMarkdown);
+        Assert.StartsWith("You currently have **1** apartment available for rent", llSimpleEnv.Data.ReplyMarkdown);
+        Assert.DoesNotContain("Deterministic", llSimpleEnv.Data.ReplyMarkdown, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("### Key Takeaways", llSimpleEnv.Data.ReplyMarkdown);
         Assert.Null(llSimpleEnv.Data.Charts);
 
         // 5. Admin switches persisted AI Engine to local Ollama ("qwen3:8b") -> Landlord tool-calling runs via Ollama with $0 / ₦0 cost!
@@ -2228,15 +2244,15 @@ public class OgaLandLordSuiteTests
         Assert.DoesNotContain("TENANT_HOUSE_HUNTING", publicPlansJson, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("\"Audience\":\"Tenant\"", publicPlansJson, StringComparison.OrdinalIgnoreCase);
 
-        // 2. Admin sets Tenant Credit Rate = ₦60.00 per credit (1,000 input / 250 output tokens = 1 credit) & FX = ₦1,363.49/$1
+        // 2. Admin sets Tenant Credit Rate = ₦50.00/cr, Profit Margin = 500%, FX = ₦1,600.00/$1, Model = gpt-5-nano ($0.000050/1k in, $0.000400/1k out)
         userCtx.UserId = adminUser.Id;
         userCtx.IsPlatformAdmin = true;
         await adminCtrl.UpdatePlatformAiSettings(
-            new UpdatePlatformAiSettingsRequest("OpenAI", "gpt-4o-mini", 1363.49m, 60.00m, 10.00m),
+            new UpdatePlatformAiSettingsRequest("OpenAI", "gpt-5-nano", 1600.00m, 50.00m, 10.00m, TenantAiProfitMarginPercent: 500.00m),
             CancellationToken.None);
 
         var creditCfg = await hhSvc.GetTenantAiCreditPricingAsync();
-        Assert.Equal(60.00m, creditCfg.PricePerCreditNgn);
+        Assert.Equal(50.00m, creditCfg.PricePerCreditNgn);
         Assert.Equal(10.00m, creditCfg.MinCreditPurchase);
 
         // 3. Tenant below minimum purchase (5 credits < 10 min) MUST fail
@@ -2245,17 +2261,17 @@ public class OgaLandLordSuiteTests
         userCtx.IsPlatformAdmin = false;
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             payCtrl.InitiateCheckout(
-                new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 300m, "Paystack", CreditsQuantity: 5m),
+                new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 250m, "Paystack", CreditsQuantity: 5m),
                 CancellationToken.None));
 
-        // 4. Tenant purchases 50 AI Credits -> server computes 50 * ₦60 = ₦3,000.00 and credits wallet upon verification
+        // 4. Tenant purchases 50 AI Credits -> server computes 50 * ₦50 = ₦2,500.00 and credits wallet upon verification
         var checkoutRes = await payCtrl.InitiateCheckout(
             new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 0m, "Paystack", CreditsQuantity: 50m),
             CancellationToken.None);
         var checkoutOk = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(checkoutRes.Result);
         Assert.NotNull(checkoutOk.Value);
         var createdPayment = await db.Payments.AsNoTracking().SingleAsync(p => p.PayerUserId == tenantUser.Id);
-        Assert.Equal(3000.00m, createdPayment.Amount);
+        Assert.Equal(2500.00m, createdPayment.Amount);
         string payRef = createdPayment.PaymentReference;
 
         await payCtrl.VerifyPaymentServerSide(payRef, null, CancellationToken.None);
@@ -2263,13 +2279,11 @@ public class OgaLandLordSuiteTests
         var walletAfterPurchase = await db.TenantAiCreditWallets.AsNoTracking().SingleAsync(w => w.UserId == tenantUser.Id);
         Assert.Equal(50.0000m, walletAfterPurchase.BalanceCredits);
         Assert.Equal(50.0000m, walletAfterPurchase.TotalCreditsPurchased);
-        Assert.Equal(3000.00m, walletAfterPurchase.TotalAmountSpentNgn);
+        Assert.Equal(2500.00m, walletAfterPurchase.TotalAmountSpentNgn);
 
-        // 5. Tenant makes an AI call consuming 1,000 input tokens + 250 output tokens:
-        //    Weighted = 1000 + (4 * 250) = 2000 -> CreditsUsed = 2.0000 credits (1 cr input + 1 cr output!)
-        //    ChargedAmountNgn = 2.0000 * ₦60.00 = ₦120.0000
-        //    Provider Cost (gpt-4o-mini) = (1.0 * $0.000150) + (0.25 * $0.000600) = $0.000300 * 1363.49 = ₦0.4090
-        //    Net Profit = ₦120.0000 - ₦0.4090 = ₦119.5910!
+        // 5. PERCENTAGE PROFIT MARGIN BILLING VERIFICATION:
+        //    Call 1: 4,500 prompt + 1,000 completion on gpt-5-nano = $0.000625 * ₦1,600.00 = ₦1.0000 provider spend.
+        //    At 500% margin -> ChargedAmountNgn = ₦1.0000 * (500 / 100) = ₦5.0000 -> 0.1000 cr deducted (BalanceAfter = 49.9000 cr), Profit = ₦4.0000!
         var tel = await aiOrchestrator.RecordAiInteractionAsync(
             tenantUser.Id,
             null,
@@ -2279,42 +2293,78 @@ public class OgaLandLordSuiteTests
             "Found verified duplexes.",
             false,
             180,
-            "openai:gpt-4o-mini",
-            actualPromptTokens: 1000,
-            actualCompletionTokens: 250);
+            "openai:gpt-5-nano",
+            actualPromptTokens: 4500,
+            actualCompletionTokens: 1000);
 
-        Assert.Equal(2.0000m, tel.CreditsUsed);
-        Assert.Equal(48.0000m, tel.CreditsBalanceAfter);
+        Assert.Equal(0.1000m, tel.CreditsUsed);
+        Assert.Equal(49.9000m, tel.CreditsBalanceAfter);
 
         var usageRow = await db.AIUsageRecords.AsNoTracking().SingleAsync(u => u.UserId == tenantUser.Id);
-        Assert.Equal(2000, usageRow.WeightedTokens);
-        Assert.Equal(2.0000m, usageRow.CreditsUsed);
-        Assert.Equal(48.0000m, usageRow.CreditsBalanceAfter);
-        Assert.Equal(60.00m, usageRow.PricePerCreditNgn);
-        Assert.Equal(120.0000m, usageRow.ChargedAmountNgn);
-        Assert.Equal(0.000300m, usageRow.EstimatedCostUsd);
-        Assert.Equal(0.4090m, usageRow.EstimatedCostNgn);
-        Assert.Equal(119.5910m, usageRow.ProfitNgn);
+        Assert.Equal(500.00m, usageRow.ProfitMarginPercent);
+        Assert.Equal(0.1000m, usageRow.CreditsUsed);
+        Assert.Equal(49.9000m, usageRow.CreditsBalanceAfter);
+        Assert.Equal(50.00m, usageRow.PricePerCreditNgn);
+        Assert.Equal(0.000625m, usageRow.EstimatedCostUsd);
+        Assert.Equal(1.0000m, usageRow.EstimatedCostNgn);
+        Assert.Equal(5.0000m, usageRow.ChargedAmountNgn);
+        Assert.Equal(4.0000m, usageRow.ProfitNgn);
 
-        // 6. Tenant wallet endpoint returns updated balance & usage logs (without exposing internal profit)
+        // 5b. Admin dynamically adjusts Profit Margin to 800% -> ₦100.00 provider spend (450,000 in + 100,000 out = $0.0625 * 1600 = ₦100.00)
+        //     charges ₦800.00 (16.0000 credits deducted -> BalanceAfter = 33.9000 cr) & yields ₦700.00 profit!
+        userCtx.UserId = adminUser.Id;
+        userCtx.IsPlatformAdmin = true;
+        await adminCtrl.UpdateTenantAiCreditPricing(
+            new UpdateTenantAiCreditPricingRequest(50.00m, 10.00m, ProfitMarginPercent: 800.00m),
+            CancellationToken.None);
+
+        var tel800 = await aiOrchestrator.RecordAiInteractionAsync(
+            tenantUser.Id,
+            null,
+            "HouseHunting",
+            "search_verified_and_external_rentals",
+            "Compare duplexes in Victoria Island",
+            "Found 3 matching duplexes.",
+            false,
+            165,
+            "openai:gpt-5-nano",
+            actualPromptTokens: 450000,
+            actualCompletionTokens: 100000);
+        Assert.Equal(16.0000m, tel800.CreditsUsed);
+        Assert.Equal(33.9000m, tel800.CreditsBalanceAfter);
+
+        // 5c. Verify Explain Agreement AI is strictly blocked on the Tenant module!
+        userCtx.UserId = tenantUser.Id;
+        userCtx.IsPlatformAdmin = false;
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            mktCtrl.ChatWithAi(new AIChatRequest("Agreement", "Explain my lease"), CancellationToken.None));
+
+        // 6. Tenant wallet & config endpoints NEVER expose internal calculation details (no ProfitNgn, no ProfitMarginPercent, no PromptTokens, no ChargedAmountNgn, no ModelUsed)
         var myWalletRes = await mktCtrl.GetMyAiCreditWalletAndUsage(CancellationToken.None);
         var myWalletJson = System.Text.Json.JsonSerializer.Serialize(
             Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(myWalletRes.Result).Value);
-        Assert.Contains("\"BalanceCredits\":48", myWalletJson);
-        Assert.Contains("\"TotalCreditsUsed\":2", myWalletJson);
+        Assert.Contains("\"BalanceCredits\":33.9", myWalletJson);
+        Assert.Contains("\"TotalCreditsUsed\":16.1", myWalletJson);
         Assert.DoesNotContain("ProfitNgn", myWalletJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("ProfitMarginPercent", myWalletJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("PromptTokens", myWalletJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("ChargedAmountNgn", myWalletJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("ModelUsed", myWalletJson, StringComparison.OrdinalIgnoreCase);
 
-        // 7. Admin AI Usage endpoint reports exact tenant credits used and net profit!
+        // 7. Dedicated Admin AI Profit endpoint reports exact spend (₦101), charged (₦805), credits (16.1), and net profit (₦704)!
         userCtx.UserId = adminUser.Id;
         userCtx.IsPlatformAdmin = true;
-        var adminAiRes = await adminCtrl.GetAiUsage(ct: CancellationToken.None);
-        using var adminAiDoc = System.Text.Json.JsonDocument.Parse(
+        var adminProfitRes = await adminCtrl.GetAdminAiProfitReport(ct: CancellationToken.None);
+        using var profitDoc = System.Text.Json.JsonDocument.Parse(
             System.Text.Json.JsonSerializer.Serialize(
-                Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(adminAiRes.Result).Value));
-        var summaryEl = adminAiDoc.RootElement.GetProperty("Data").GetProperty("Summary");
-        Assert.Equal(2.0000m, summaryEl.GetProperty("TotalCreditsUsed").GetDecimal());
-        Assert.Equal(120.0000m, summaryEl.GetProperty("TotalChargedNgn").GetDecimal());
-        Assert.Equal(119.5910m, summaryEl.GetProperty("TotalProfitNgn").GetDecimal());
+                Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(adminProfitRes.Result).Value));
+        var kpisEl = profitDoc.RootElement.GetProperty("Data").GetProperty("Kpis");
+        Assert.Equal(2, kpisEl.GetProperty("TenantRequestsCount").GetInt32());
+        Assert.Equal(101.0000m, kpisEl.GetProperty("ProviderSpendNgn").GetDecimal());
+        Assert.Equal(805.0000m, kpisEl.GetProperty("TotalChargedNgn").GetDecimal());
+        Assert.Equal(16.1000m, kpisEl.GetProperty("TotalCreditsDeducted").GetDecimal());
+        Assert.Equal(704.0000m, kpisEl.GetProperty("GrossTenantAiProfitNgn").GetDecimal());
+        Assert.Equal(2500.00m, kpisEl.GetProperty("VerifiedCreditPurchasesNgn").GetDecimal());
     }
 
     [Fact]
@@ -2680,5 +2730,2348 @@ public class OgaLandLordSuiteTests
         userCtx.UserId = landlordUserId;
         await controller.DeleteTenancyDocument(createdTenancy.Id, guarDocId, CancellationToken.None);
         Assert.Equal(1, await db.TenancyDocuments.CountAsync(d => d.TenancyId == createdTenancy.Id));
+    }
+
+    private sealed class PrivatePropertyMockHttpHandler : HttpMessageHandler
+    {
+        public List<string> RequestedUrls { get; } = new();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string url = request.RequestUri?.ToString() ?? string.Empty;
+            RequestedUrls.Add(url);
+
+            if (url.Contains("/listings/", StringComparison.OrdinalIgnoreCase))
+            {
+                const string detailHtml = """
+                <html><head><title>4 Bedroom Terraced Duplex in Orchid Road, Lekki</title></head>
+                <body>
+                  <h2>Property Description</h2>
+                  <p>Newly built 4 bedroom duplex with BQ, fitted kitchen, 24hr security and treated water on Orchid Road, Lekki, Lagos. Service Charge: ₦600,000.</p>
+                </body></html>
+                """;
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(detailHtml, Encoding.UTF8, "text/html")
+                });
+            }
+
+            const string searchHtml = """
+            <html><body>
+              <div class="similar-listings-item">
+                <div>
+                  <a href="https://privateproperty.ng/listings/4-bedroom-duplex-for-rent-orchid-lekki-pp101">4 Bedroom Terraced Duplex for Rent in Orchid, Lekki</a>
+                  <img src="https://privateproperty.ng/uploads/orchid-duplex-101.jpg" />
+                  <p class="listings-location">Orchid Road, Lekki, Lagos</p>
+                  <span>₦ 8,500,000 / year</span>
+                </div>
+              </div>
+              <div class="similar-listings-item">
+                <div>
+                  <a href="https://privateproperty.ng/listings/4-bedroom-duplex-for-rent-orchid-lekki-pp102">Luxury 4 Bedroom Detached Duplex in Orchid, Lekki</a>
+                  <img src="https://privateproperty.ng/uploads/orchid-duplex-102.jpg" />
+                  <p class="listings-location">Orchid Road, Lekki, Lagos</p>
+                  <span>₦ 14,000,000 / year</span>
+                </div>
+              </div>
+            </body></html>
+            """;
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(searchHtml, Encoding.UTF8, "text/html")
+            });
+        }
+    }
+
+    [Fact]
+    public async Task PrivatePropertyConnector_BuildsExactSearchUrlFormat_And_ExtractsVerifiedCardsWithinMinMaxBudget()
+    {
+        // 1. Exact URL format check matching:
+        //    https://privateproperty.ng/duplexes-for-rent?search=orchid&auto=&bedroom=4&min_price=5000000&max_price=10000000&button=
+        string builtUrl = LiveConnectorWebScraperService.BuildLiveSearchUrl(
+            "PRIVPROP-NG",
+            "https://privateproperty.ng/property-for-rent",
+            "4 bedroom duplexes for rent in orchid between 5m and 10m",
+            "Lagos");
+
+        Assert.Equal(
+            "https://privateproperty.ng/duplexes-for-rent?search=orchid&auto=&bedroom=4&min_price=5000000&max_price=10000000&button=",
+            builtUrl);
+
+        string flatUrl = LiveConnectorWebScraperService.BuildLiveSearchUrl(
+            "PRIVPROP-NG",
+            "https://privateproperty.ng/property-for-rent",
+            "2 bedroom flat in lekki phase 1 under 6m",
+            "Lagos");
+
+        Assert.Equal(
+            "https://privateproperty.ng/flats-apartments-for-rent?search=lekki%20phase%201&auto=&bedroom=2&min_price=&max_price=6000000&button=",
+            flatUrl);
+
+        // 2. Verify Seeder sets https://privateproperty.ng/property-for-rent and LiveScraper extracts in-budget matches
+        var (db, _, _, _, _) = CreateHarness();
+        await PublicRentalConnectorsSeeder.EnsureSeededAsync(db);
+
+        var ppConn = await db.SourceConnectors.Include(c => c.Source)
+            .SingleAsync(c => c.Source != null && c.Source.Code == "PRIVPROP-NG");
+        Assert.Equal("https://privateproperty.ng/property-for-rent", ppConn.EndpointOrFeedPath);
+
+        var handler = new PrivatePropertyMockHttpHandler();
+        var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Ollama:BaseUrl"] = "http://127.0.0.1:1"
+        }).Build();
+        var scraper = new LiveConnectorWebScraperService(new HttpClient(handler), db, cfg);
+
+        var res = await scraper.ScrapeConnectorLiveAsync(
+            ppConn.Source!,
+            ppConn,
+            "4 bedroom duplexes for rent in orchid between 5m and 10m",
+            "Lagos",
+            maxAds: 6);
+
+        Assert.Contains(
+            "https://privateproperty.ng/duplexes-for-rent?search=orchid&auto=&bedroom=4&min_price=5000000&max_price=10000000&button=",
+            handler.RequestedUrls);
+        var matchedAd = Assert.Single(res.Ads); // ₦8.5m matches; ₦14m exceeds ₦10m max_price and is rejected!
+        Assert.Equal(8_500_000m, matchedAd.AskingRent);
+        Assert.Contains("Orchid", matchedAd.Neighbourhood, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task AdminAppStoreLinks_InjectedIntoAllEmails_And_OnlyLandlordCanDeactivateAndRegenerateActivatedInvitationCode()
+    {
+        var (db, userCtx, tokens, audit, notifications) = CreateHarness();
+        var hasher = new BcryptPasswordHasher();
+        await NigeriaGeoAndLookupSeeder.EnsureSeededAsync(db);
+
+        // Seed Admin, Landlord + Organisation + Paid Plan, and Tenant users
+        var adminId = Guid.NewGuid();
+        var landlordId = Guid.NewGuid();
+        var tenantUser = new OgaLandLord.Domain.Modules.Identity.User
+        {
+            Email = "newtenant@ogalandlord.ng",
+            PhoneNumber = "+2348099112233",
+            PasswordHash = hasher.HashPassword("password"),
+            EmailVerified = true
+        };
+        db.Users.AddRange(
+            new OgaLandLord.Domain.Modules.Identity.User { Id = adminId, Email = "superadmin@ogalandlord.ng", PhoneNumber = "+2348000000001", PasswordHash = "h", EmailVerified = true },
+            new OgaLandLord.Domain.Modules.Identity.User { Id = landlordId, Email = "landlord@ogalandlord.ng", PhoneNumber = "+2348000000002", PasswordHash = "h", EmailVerified = true },
+            tenantUser);
+
+        var org = new OgaLandLord.Domain.Modules.Organisations.Organisation
+        {
+            Name = "Victoria Crest Estates",
+            Slug = "victoria-crest-estates",
+            OwnerUserId = landlordId,
+            ContactEmail = "landlord@ogalandlord.ng",
+            ContactPhone = "+2348000000002"
+        };
+        db.Organisations.Add(org);
+        db.UserOrganisationMemberships.Add(new OgaLandLord.Domain.Modules.Organisations.UserOrganisationMembership
+        {
+            UserId = landlordId,
+            OrganisationId = org.Id,
+            Role = SystemRole.OrganisationOwner,
+            IsActive = true
+        });
+
+        var plan = new OgaLandLord.Domain.Modules.Subscriptions.SubscriptionPlan
+        {
+            Name = "Landlord Growth Annual",
+            Code = "LL-GROWTH",
+            Audience = "Landlord",
+            AnnualPrice = 50_000m,
+            MaxProperties = 25,
+            MaxUnits = 200,
+            MaxStaffAccounts = 10,
+            FeaturesJson = OgaLandLord.Domain.Modules.Subscriptions.SubscriptionFeatureCatalog.SerializeFeatures(
+                OgaLandLord.Domain.Modules.Subscriptions.SubscriptionFeatureCatalog.LandlordFullDefaults),
+            IsActive = true
+        };
+        db.SubscriptionPlans.Add(plan);
+        db.OrganisationSubscriptions.Add(new OgaLandLord.Domain.Modules.Subscriptions.OrganisationSubscription
+        {
+            OrganisationId = org.Id,
+            SubscriptionPlanId = plan.Id,
+            BillingCycle = "Annual",
+            Status = "Active",
+            StartsAtUtc = DateTime.UtcNow.AddDays(-1),
+            ExpiresAtUtc = DateTime.UtcNow.AddDays(364)
+        });
+
+        var prop = new OgaLandLord.Domain.Modules.Properties.Property
+        {
+            OrganisationId = org.Id,
+            Name = "Crestview Towers",
+            Code = "CVT-01",
+            PropertyType = PropertyType.FlatApartment,
+            Condition = PropertyCondition.NewlyBuilt,
+            StreetAddress = "12 Admiralty Way",
+            Neighbourhood = "Lekki Phase 1",
+            CityOrLga = "Eti-Osa",
+            State = "Lagos"
+        };
+        db.Properties.Add(prop);
+
+        var unit = new OgaLandLord.Domain.Modules.Properties.Unit
+        {
+            OrganisationId = org.Id,
+            PropertyId = prop.Id,
+            UnitNumber = "Apt 3B",
+            Bedrooms = 3,
+            Bathrooms = 3,
+            Toilets = 4,
+            StandardRentAmount = 6_500_000m,
+            IsEnabled = true,
+            IsMarkedVacant = true
+        };
+        db.Units.Add(unit);
+        await db.SaveChangesAsync();
+
+        // 1. Admin configures custom Google Play Store & Apple App Store URLs on Admin Portal
+        userCtx.UserId = adminId;
+        userCtx.IsPlatformAdmin = true;
+        userCtx.Roles = new[] { SystemRole.PlatformAdministrator };
+        var lookupCtrl = new OgaLandLord.Api.Controllers.LookupsAndLocationsController(db, userCtx, audit);
+
+        const string customPlayUrl = "https://play.google.com/store/apps/details?id=ng.ogalandlord.mobile.prod";
+        const string customAppleUrl = "https://apps.apple.com/ng/app/ogalandlord/id9911223344";
+
+        var updateLinksRes = await lookupCtrl.AdminUpdateMobileAppLinks(
+            new UpdateMobileAppLinksRequest(customPlayUrl, customAppleUrl),
+            CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(updateLinksRes.Result);
+
+        // 2. Verify SmtpTemplatedEmailService dynamically injects Admin store URLs + SignUp/SignIn/Activate links into emails
+        var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Frontend:WebBaseUrl"] = "https://portal.ogalandlord.ng"
+        }).Build();
+        var smtpService = new OgaLandLord.Infrastructure.Services.SmtpTemplatedEmailService(
+            cfg,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OgaLandLord.Infrastructure.Services.SmtpTemplatedEmailService>.Instance,
+            db);
+
+        string renderedTenancyInvite = smtpService.RenderTemplate("tenancy-rented-invitation.html", new Dictionary<string, string>
+        {
+            ["RecipientName"] = "Chinedu Eze",
+            ["OrganisationName"] = org.Name,
+            ["PropertyAndUnit"] = "Crestview Towers — Apt 3B",
+            ["PropertyAddress"] = "12 Admiralty Way, Lekki Phase 1, Lagos",
+            ["LeasePeriod"] = "01 Dec 2026 – 30 Nov 2027",
+            ["FormattedRent"] = "₦6,500,000.00 (Annual)",
+            ["InvitationToken"] = "OGL-INV-TEST998877",
+            ["ExpiresAt"] = "31 Dec 2026",
+            ["AgreementFileName"] = "Crestview-Lease.pdf",
+            ["AgreementUrl"] = "https://portal.ogalandlord.ng/agr"
+        });
+
+        Assert.Contains(customPlayUrl, renderedTenancyInvite);
+        Assert.Contains(customAppleUrl, renderedTenancyInvite);
+        Assert.Contains("Google Play", renderedTenancyInvite);
+        Assert.Contains("App Store", renderedTenancyInvite);
+        Assert.Contains("https://portal.ogalandlord.ng/register?role=Tenant", renderedTenancyInvite);
+        Assert.Contains("https://portal.ogalandlord.ng/login", renderedTenancyInvite);
+        Assert.Contains("https://portal.ogalandlord.ng/tenant?tab=activate-invitation", renderedTenancyInvite);
+        Assert.DoesNotContain("{{", renderedTenancyInvite);
+
+        string renderedOtp = smtpService.RenderTemplate("otp-verification.html", new Dictionary<string, string>
+        {
+            ["RecipientName"] = "Chinedu Eze",
+            ["Purpose"] = "Registration",
+            ["OtpCode"] = "654321",
+            ["ExpiryMinutes"] = "10"
+        });
+        Assert.Contains(customPlayUrl, renderedOtp);
+        Assert.Contains(customAppleUrl, renderedOtp);
+
+        // 3. Landlord creates tenancy -> tenant activates invitation code -> locked against re-use & tenant tampering!
+        userCtx.IsPlatformAdmin = false;
+        userCtx.UserId = landlordId;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+
+        var capEmail = new CapturingEmailService();
+        var tenancySvc = new TenancyDomainService(db, tokens, audit, notifications, capEmail, hasher, cfg);
+        var valEngine = new DeterministicValuationEngine(db);
+        var propCtrl = new OgaLandLord.Api.Controllers.PropertiesAndTenancyController(
+            db, userCtx, tenancySvc, valEngine, audit, new NoopFileStorageService(db));
+
+        var leaseBytes = Encoding.UTF8.GetBytes("Signed Tenancy Agreement PDF");
+        using var leaseStream = new MemoryStream(leaseBytes);
+        var leaseFile = new Microsoft.AspNetCore.Http.FormFile(leaseStream, 0, leaseBytes.Length, "agreementFile", "Apt3B-Lease.pdf")
+        {
+            Headers = new Microsoft.AspNetCore.Http.HeaderDictionary(),
+            ContentType = "application/pdf"
+        };
+
+        await propCtrl.RentOutApartmentWithAgreement(
+            propertyId: prop.Id,
+            unitId: unit.Id,
+            tenantFullName: "Chinedu Eze",
+            tenantEmail: tenantUser.Email,
+            tenantPhone: tenantUser.PhoneNumber,
+            startDateUtc: DateTime.UtcNow.AddDays(-1),
+            endDateUtc: DateTime.UtcNow.AddDays(364),
+            rentAmount: 6_500_000m,
+            rentFrequency: RentFrequency.Annual,
+            securityDepositAmount: 500_000m,
+            serviceChargeAmount: 750_000m,
+            confirmChargesPaid: true,
+            specialConditions: "No subletting.",
+            agreementFile: leaseFile,
+            ct: CancellationToken.None);
+
+        Assert.Contains(capEmail.Dispatched, d => d.To == tenantUser.Email && d.Template == "tenancy-rented-invitation.html");
+
+        var createdTenancy = await db.Tenancies.AsNoTracking().SingleAsync(t => t.UnitId == unit.Id);
+        var firstInv = await db.TenantInvitations.AsNoTracking().SingleAsync(i => i.DraftTenancyId == createdTenancy.Id);
+        string firstCode = firstInv.InvitationCodePreview;
+        Assert.StartsWith("OGL-INV-", firstCode);
+
+        // Switch to Tenant and activate firstCode
+        userCtx.UserId = tenantUser.Id;
+        userCtx.ActiveOrganisationId = null;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+
+        await propCtrl.AcceptTenantInvitation(new AcceptTenantInvitationRequest(firstCode), CancellationToken.None);
+
+        // Re-activating an already-activated invitation code MUST fail
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            propCtrl.AcceptTenantInvitation(new AcceptTenantInvitationRequest(firstCode), CancellationToken.None));
+
+        // Tenant MUST NOT be able to deactivate or regenerate the invitation code (both via controller & domain service)!
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            propCtrl.DeactivateTenancyInvitation(createdTenancy.Id, new DeactivateTenancyInvitationRequest("Tenant attempt"), CancellationToken.None));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            propCtrl.RegenerateTenancyInvitation(createdTenancy.Id, new RegenerateTenancyInvitationRequest("Tenant attempt"), CancellationToken.None));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            tenancySvc.DeactivateTenancyInvitationAsync(org.Id, createdTenancy.Id, tenantUser.Id, "Direct service attempt", CancellationToken.None));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            tenancySvc.RegenerateTenancyInvitationAsync(org.Id, createdTenancy.Id, tenantUser.Id, "Direct service attempt", CancellationToken.None));
+
+        // 4. Switch back to Landlord -> Deactivate code -> Tenant no longer has active portal link for that tenancy!
+        userCtx.UserId = landlordId;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+
+        var deactRes = await propCtrl.DeactivateTenancyInvitation(
+            createdTenancy.Id,
+            new DeactivateTenancyInvitationRequest("Tenant requested account switch"),
+            CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(deactRes.Result);
+
+        userCtx.UserId = tenantUser.Id;
+        userCtx.ActiveOrganisationId = null;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+        var summaryAfterDeact = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await propCtrl.GetTenantPortalSummary(CancellationToken.None)).Result);
+        var summaryJsonAfterDeact = System.Text.Json.JsonSerializer.Serialize(summaryAfterDeact.Value);
+        Assert.DoesNotContain("Crestview Towers", summaryJsonAfterDeact);
+
+        // 5. Landlord regenerates a brand-new invitation code -> emails tenant -> tenant activates new code!
+        userCtx.UserId = landlordId;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+
+        int emailsBeforeRegen = capEmail.Dispatched.Count;
+        var regenRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await propCtrl.RegenerateTenancyInvitation(createdTenancy.Id, new RegenerateTenancyInvitationRequest("Re-issue code"), CancellationToken.None)).Result);
+        Assert.True(capEmail.Dispatched.Count > emailsBeforeRegen);
+
+        var latestInv = await db.TenantInvitations.AsNoTracking()
+            .OrderByDescending(i => i.CreatedAtUtc)
+            .FirstAsync(i => i.DraftTenancyId == createdTenancy.Id && !i.IsDeactivated);
+        string secondCode = latestInv.InvitationCodePreview;
+        Assert.StartsWith("OGL-INV-", secondCode);
+        Assert.NotEqual(firstCode, secondCode);
+
+        // Tenant activates regenerated code -> Crestview Towers is restored in Tenant Portal!
+        userCtx.UserId = tenantUser.Id;
+        userCtx.ActiveOrganisationId = null;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+        await propCtrl.AcceptTenantInvitation(new AcceptTenantInvitationRequest(secondCode), CancellationToken.None);
+
+        var summaryAfterReaccept = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await propCtrl.GetTenantPortalSummary(CancellationToken.None)).Result);
+        var summaryJsonAfterReaccept = System.Text.Json.JsonSerializer.Serialize(summaryAfterReaccept.Value);
+        Assert.Contains("Crestview Towers", summaryJsonAfterReaccept);
+
+        // 6. Admin Purge: delete all tenancies, tenants, tenant profiles, agreements, and tenancy documents
+        db.UserProfiles.Add(new OgaLandLord.Domain.Modules.Identity.UserProfile
+        {
+            UserId = tenantUser.Id,
+            FirstName = "Chinedu",
+            LastName = "Eze"
+        });
+        await db.SaveChangesAsync();
+
+        var docBytes = Encoding.UTF8.GetBytes("Inspection checklist PDF");
+        using var docStream = new MemoryStream(docBytes);
+        var docFile = new Microsoft.AspNetCore.Http.FormFile(docStream, 0, docBytes.Length, "file", "Checklist.pdf")
+        {
+            Headers = new Microsoft.AspNetCore.Http.HeaderDictionary(),
+            ContentType = "application/pdf"
+        };
+        userCtx.UserId = landlordId;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+        await propCtrl.UploadTenancyDocument(createdTenancy.Id, docFile, "Checklist", "MoveInInspection", null, true, CancellationToken.None);
+
+        userCtx.UserId = adminId;
+        userCtx.IsPlatformAdmin = true;
+        userCtx.Roles = new[] { SystemRole.PlatformAdministrator };
+        var adminCtrl = new OgaLandLord.Api.Controllers.SubscriptionsAndAdminController(
+            db, userCtx, audit, null, null, new NoopFileStorageService(db));
+        var purgeRes = await adminCtrl.PurgeAllTenanciesAndTenants(CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(purgeRes.Result);
+
+        Assert.Equal(0, await db.Tenancies.CountAsync());
+        Assert.Equal(0, await db.Tenants.CountAsync());
+        Assert.Equal(0, await db.TenantInvitations.CountAsync());
+        Assert.Equal(0, await db.Agreements.CountAsync());
+        Assert.Equal(0, await db.TenancyDocuments.CountAsync());
+        Assert.Equal(0, await db.StoredFiles.CountAsync());
+        Assert.False(await db.Users.AnyAsync(u => u.Id == tenantUser.Id));
+        Assert.False(await db.UserProfiles.AnyAsync(p => p.UserId == tenantUser.Id));
+        Assert.True(await db.Users.AnyAsync(u => u.Id == landlordId));
+        Assert.True(await db.Users.AnyAsync(u => u.Id == adminId));
+    }
+
+    private sealed class TokenCapturingEmailService : IEmailService
+    {
+        public List<(string To, string Subject, string Template, Dictionary<string, string> Tokens)> Sent { get; } = new();
+
+        public Task<(bool Succeeded, string ProviderResponse)> SendTemplatedEmailAsync(
+            string toEmail,
+            string subject,
+            string templateFileName,
+            IDictionary<string, string> tokens,
+            CancellationToken ct = default)
+        {
+            Sent.Add((toEmail, subject, templateFileName, new Dictionary<string, string>(tokens)));
+            return Task.FromResult((true, "Captured"));
+        }
+    }
+
+    [Fact]
+    public async Task AuthSecurity_Blocks_MfaBypass_Enforces_LiveMode_Otp_AccountLockout_And_ResetAttemptCap()
+    {
+        var (db, userCtx, tokens, audit, _) = CreateHarness();
+        var hasher = new BcryptPasswordHasher();
+        var capEmail = new TokenCapturingEmailService();
+        var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Security:AllowSandboxTestCodesInDev"] = "true"
+        }).Build();
+
+        var admin = new User
+        {
+            Email = "secadmin@ogalandlord.ng",
+            PhoneNumber = "+2348090001111",
+            PasswordHash = hasher.HashPassword("StrongPass#2026"),
+            EmailVerified = true,
+            MfaEnabled = true
+        };
+        db.Users.Add(admin);
+        db.UserRoleAssignments.Add(new UserRoleAssignment { UserId = admin.Id, Role = SystemRole.PlatformAdministrator });
+        db.PlatformRuntimeSettings.Add(new OgaLandLord.Domain.Modules.Lookups.PlatformRuntimeSettings
+        {
+            EnvironmentMode = "Live",
+            ActivePaymentProvider = "Paystack"
+        });
+        await db.SaveChangesAsync();
+
+        var authCtrl = new OgaLandLord.Api.Controllers.IdentityAndOrganisationController(
+            db, hasher, tokens, userCtx, audit, capEmail, new NoopFileStorageService(db), cfg);
+
+        // 1. Omitting MFA code MUST NOT bypass MFA (SEC-01)
+        var missingMfaRes = await authCtrl.Login(new LoginRequest(admin.Email, "StrongPass#2026", null, null, null, null, "web"), CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.UnauthorizedObjectResult>(missingMfaRes.Result);
+
+        // 2. Hardcoded "123456" MFA MUST be rejected in Live mode (SEC-01)
+        var liveSandboxMfaRes = await authCtrl.Login(new LoginRequest(admin.Email, "StrongPass#2026", "123456", null, null, null, "web"), CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.UnauthorizedObjectResult>(liveSandboxMfaRes.Result);
+
+        // 3. Real OTP issued via SendOtp succeeds once and cannot be replayed
+        await authCtrl.SendOtp(new SendOtpRequest(admin.Email, "MFA"), CancellationToken.None);
+        string issuedOtp = capEmail.Sent.Last().Tokens["OtpCode"];
+        Assert.NotEqual(issuedOtp, (await db.Users.AsNoTracking().SingleAsync(u => u.Id == admin.Id)).EmailVerificationCode); // Hashed at rest!
+
+        var validMfaLogin = await authCtrl.Login(new LoginRequest(admin.Email, "StrongPass#2026", issuedOtp, null, null, null, "web"), CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(validMfaLogin.Result);
+
+        // Replay of single-use MFA OTP MUST fail
+        var replayMfaLogin = await authCtrl.Login(new LoginRequest(admin.Email, "StrongPass#2026", issuedOtp, null, null, null, "web"), CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.UnauthorizedObjectResult>(replayMfaLogin.Result);
+
+        // 4. Phone & Email VerifyContact MUST reject invalid codes and "246810" in Live mode (SEC-06)
+        userCtx.UserId = admin.Id;
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            authCtrl.VerifyContact(new VerifyContactRequest("phone", "000000"), CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            authCtrl.VerifyContact(new VerifyContactRequest("email", "246810"), CancellationToken.None));
+
+        // 5. Account Lockout after 5 failed password attempts (SEC-07)
+        var standardUser = new User
+        {
+            Email = "locktest@ogalandlord.ng",
+            PhoneNumber = "+2348090002222",
+            PasswordHash = hasher.HashPassword("CorrectHorse#99"),
+            EmailVerified = true
+        };
+        db.Users.Add(standardUser);
+        await db.SaveChangesAsync();
+
+        for (int i = 0; i < 5; i++)
+        {
+            var bad = await authCtrl.Login(new LoginRequest(standardUser.Email, "WrongPass!", null, null, null, null, "web"), CancellationToken.None);
+            Assert.IsType<Microsoft.AspNetCore.Mvc.UnauthorizedObjectResult>(bad.Result);
+        }
+
+        // 6th attempt even with the RIGHT password MUST return HTTP 423 Locked!
+        var lockedRes = await authCtrl.Login(new LoginRequest(standardUser.Email, "CorrectHorse#99", null, null, null, null, "web"), CancellationToken.None);
+        var objRes = Assert.IsType<Microsoft.AspNetCore.Mvc.ObjectResult>(lockedRes.Result);
+        Assert.Equal(423, objRes.StatusCode);
+
+        // 6. Password reset brute-force cap invalidates token after 5 bad guesses (SEC-07)
+        await authCtrl.ForgotPassword(new ForgotPasswordRequest(standardUser.Email), CancellationToken.None);
+        string realResetOtp = capEmail.Sent.Last().Tokens["ResetToken"];
+        for (int i = 0; i < 5; i++)
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                authCtrl.ResetPassword(new ResetPasswordRequest(standardUser.Email, "000000", "NewValidPass#2026"), CancellationToken.None));
+        }
+
+        // Token was invalidated after 5 bad guesses, so even realResetOtp is now rejected!
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            authCtrl.ResetPassword(new ResetPasswordRequest(standardUser.Email, realResetOtp, "NewValidPass#2026"), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PaymentSecurity_Blocks_PlanTampering_UnauthorisedVerify_And_WebhookAmountMismatch()
+    {
+        var (db, userCtx, _, audit, notifs) = CreateHarness();
+        var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Payments:PaystackSecretKey"] = "psk_webhook_test_key"
+        }).Build();
+
+        var ownerId = Guid.NewGuid();
+        var attackerId = Guid.NewGuid();
+        db.Users.AddRange(
+            new User { Id = ownerId, Email = "owner@estate.ng", PhoneNumber = "+2348010001001", PasswordHash = "h" },
+            new User { Id = attackerId, Email = "attacker@estate.ng", PhoneNumber = "+2348010001002", PasswordHash = "h" });
+
+        var org = new Organisation { Name = "Victoria Prime", Slug = "victoria-prime", OwnerUserId = ownerId };
+        db.Organisations.Add(org);
+        db.UserOrganisationMemberships.Add(new UserOrganisationMembership
+        {
+            OrganisationId = org.Id,
+            UserId = ownerId,
+            Role = SystemRole.OrganisationOwner,
+            IsActive = true
+        });
+
+        var starterPlan = new SubscriptionPlan
+        {
+            Code = "STARTER_SEC",
+            Name = "Starter Landlord",
+            Audience = "Landlord",
+            AnnualPrice = 25_000m,
+            IsActive = true
+        };
+        var enterprisePlan = new SubscriptionPlan
+        {
+            Code = "ENTERPRISE_SEC",
+            Name = "Enterprise Landlord",
+            Audience = "Landlord",
+            AnnualPrice = 500_000m,
+            IsActive = true
+        };
+        db.SubscriptionPlans.AddRange(starterPlan, enterprisePlan);
+        await db.SaveChangesAsync();
+
+        var gateway = new PaystackFlutterwaveGatewayService(new HttpClient(), cfg, db);
+        var finSvc = new RentalFinanceService(db, audit, notifs);
+        var valEngine = new DeterministicValuationEngine(db);
+        var hhSvc = new HouseHuntingDiscoveryService(db, valEngine, Array.Empty<IPropertyListingConnector>(), audit, notifs);
+
+        userCtx.UserId = ownerId;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+
+        var finCtrl = new OgaLandLord.Api.Controllers.FinanceAndPaymentsController(db, userCtx, finSvc, hhSvc, gateway, audit);
+
+        // 1. Initiate checkout for Starter (₦25,000)
+        var checkoutOk = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await finCtrl.InitiateCheckout(
+            new InitiateGatewayCheckoutRequest(PaymentPurpose.LandlordSubscription, 25_000m, "Paystack", org.Id, null, null, starterPlan.Id),
+            CancellationToken.None)).Result);
+
+        var payment = await db.Payments.AsNoTracking().SingleAsync();
+        Assert.Equal(25_000m, payment.Amount);
+
+        // 2. Unauthorised third-party user CANNOT verify another user's payment reference (SEC-02)
+        userCtx.UserId = attackerId;
+        userCtx.ActiveOrganisationId = null;
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            finCtrl.VerifyPaymentServerSide(payment.PaymentReference, starterPlan.Id, CancellationToken.None));
+
+        // 3. Landlord CANNOT tamper subscriptionPlanId to activate ₦500k Enterprise on a ₦25k Starter checkout! (SEC-02)
+        userCtx.UserId = ownerId;
+        userCtx.ActiveOrganisationId = org.Id;
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            finCtrl.VerifyPaymentServerSide(payment.PaymentReference, enterprisePlan.Id, CancellationToken.None));
+        Assert.Equal(0, await db.OrganisationSubscriptions.CountAsync());
+
+        // 4. Forged-amount webhook (reporting ₦1,000 = 100,000 kobo instead of ₦25,000) MUST be rejected without activating subscription!
+        string tamperedWebhookJson = $"{{\"id\":\"evt_bad_amt\",\"data\":{{\"reference\":\"{payment.PaymentReference}\",\"amount\":100000}}}}";
+        using var hmac = new HMACSHA512(Encoding.UTF8.GetBytes("psk_webhook_test_key"));
+        string badAmtSig = Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(tamperedWebhookJson))).ToLowerInvariant();
+
+        var httpCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        httpCtx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(tamperedWebhookJson));
+        httpCtx.Request.Headers["x-paystack-signature"] = badAmtSig;
+        finCtrl.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = httpCtx };
+
+        var webhookMismatchRes = await finCtrl.ReceiveGatewayWebhook("Paystack", CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.BadRequestObjectResult>(webhookMismatchRes);
+        Assert.Equal(0, await db.OrganisationSubscriptions.CountAsync());
+
+        // 5. Legitimate verify + duplicate webhook replay is strictly idempotent (creates exactly 1 subscription)
+        var verifyOk = await finCtrl.VerifyPaymentServerSide(payment.PaymentReference, starterPlan.Id, CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(verifyOk.Result);
+        Assert.Equal(1, await db.OrganisationSubscriptions.CountAsync(s => s.OrganisationId == org.Id && s.SubscriptionPlanId == starterPlan.Id));
+
+        string validWebhookJson = $"{{\"id\":\"evt_good_amt\",\"data\":{{\"reference\":\"{payment.PaymentReference}\",\"amount\":2500000}}}}";
+        string validSig = Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(validWebhookJson))).ToLowerInvariant();
+        var httpCtx2 = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        httpCtx2.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(validWebhookJson));
+        httpCtx2.Request.Headers["x-paystack-signature"] = validSig;
+        finCtrl.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = httpCtx2 };
+
+        var webhookOkRes = await finCtrl.ReceiveGatewayWebhook("Paystack", CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(webhookOkRes);
+        Assert.Equal(1, await db.OrganisationSubscriptions.CountAsync());
+    }
+
+    [Fact]
+    public async Task AccessControl_And_StorageSecurity_Blocks_AttachmentIdor_CrossOrgWrites_DisguisedExecutables_And_ReceiptXss()
+    {
+        var (db, userCtx, tokens, audit, notifs) = CreateHarness();
+        var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["GoogleCloudStorage:Enabled"] = "false"
+        }).Build();
+
+        // 1. File magic-byte & extension validation (SEC-11)
+        var gcsStorage = new GoogleCloudFileStorageService(
+            db, tokens, audit, cfg, NullLogger<GoogleCloudFileStorageService>.Instance);
+
+        byte[] fakeExeBytes = [0x4D, 0x5A, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]; // Windows PE MZ header disguised as PDF
+        using var badStream = new MemoryStream(fakeExeBytes);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            gcsStorage.UploadDirectAsync(Guid.NewGuid(), null, "malware.pdf", "application/pdf", badStream, false));
+
+        using var badExtStream = new MemoryStream(Encoding.UTF8.GetBytes("echo pwned"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            gcsStorage.UploadDirectAsync(Guid.NewGuid(), null, "script.exe", "text/plain", badExtStream, false));
+
+        byte[] validPdfBytes = Encoding.ASCII.GetBytes("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n");
+        using var goodPdfStream = new MemoryStream(validPdfBytes);
+        var storedPdf = await gcsStorage.UploadDirectAsync(Guid.NewGuid(), null, "Agreement Clean.pdf", "application/pdf", goodPdfStream, false);
+        Assert.Equal("Active", storedPdf.Status);
+
+        // 2. Keyed HMAC Agreement Share Signature cannot be forged with unkeyed SHA-256 (SEC-03)
+        Guid agrId = Guid.NewGuid();
+        Guid tncId = Guid.NewGuid();
+        TenancyDomainService.ConfigureShareSigningKey("Key-Alpha-Secret-32-Chars-Minimum!!");
+        string sigAlpha = TenancyDomainService.ComputeAgreementShareSignature(agrId, tncId);
+        TenancyDomainService.ConfigureShareSigningKey("Key-Beta-Different-32-Chars-Secret!!");
+        string sigBeta = TenancyDomainService.ComputeAgreementShareSignature(agrId, tncId);
+        Assert.NotEqual(sigAlpha, sigBeta);
+
+        // 3. Private GCS Attachment Key IDOR in SubmitMaintenanceRequest & Cross-Org Expense IDOR (SEC-04 & SEC-09)
+        var orgA = new Organisation { Name = "Org A", Slug = "org-a", OwnerUserId = Guid.NewGuid() };
+        var orgB = new Organisation { Name = "Org B", Slug = "org-b", OwnerUserId = Guid.NewGuid() };
+        var propA = new Property { OrganisationId = orgA.Id, Name = "Prop <script>alert(1)</script>", Neighbourhood = "Ikoyi", CityOrLga = "Eti-Osa", State = "Lagos" };
+        var propB = new Property { OrganisationId = orgB.Id, Name = "Victim Prop B", Neighbourhood = "Maitama", CityOrLga = "AMAC", State = "FCT" };
+        var unitA = new Unit { OrganisationId = orgA.Id, PropertyId = propA.Id, UnitNumber = "1A", Bedrooms = 2, Bathrooms = 2, StandardRentAmount = 5_000_000m };
+        var tenantUserA = new User { Email = "tenanta@test.ng", PhoneNumber = "+2348055550001", PasswordHash = "h" };
+        var tenantRecA = new Tenant { OrganisationId = orgA.Id, UserId = tenantUserA.Id, FullName = "Ada <img src=x onerror=alert(1)>", Email = tenantUserA.Email, PhoneNumber = tenantUserA.PhoneNumber, PortalConsentAccepted = true };
+        var tenancyA = new Tenancy { OrganisationId = orgA.Id, PropertyId = propA.Id, UnitId = unitA.Id, TenantId = tenantRecA.Id, StartDateUtc = DateTime.UtcNow.AddDays(-5), EndDateUtc = DateTime.UtcNow.AddDays(360), RentAmount = 5_000_000m, Status = TenancyStatus.Active };
+
+        db.Organisations.AddRange(orgA, orgB);
+        db.Properties.AddRange(propA, propB);
+        db.Units.Add(unitA);
+        db.Users.Add(tenantUserA);
+        db.Tenants.Add(tenantRecA);
+        db.Tenancies.Add(tenancyA);
+        db.UserOrganisationMemberships.Add(new UserOrganisationMembership { OrganisationId = orgA.Id, UserId = orgA.OwnerUserId, Role = SystemRole.OrganisationOwner, IsActive = true });
+        await db.SaveChangesAsync();
+
+        var valEngine = new DeterministicValuationEngine(db);
+        var hhSvc = new HouseHuntingDiscoveryService(db, valEngine, Array.Empty<IPropertyListingConnector>(), audit, notifs);
+        var aiOrch = new GroundedAIOrchestrator(db, valEngine, hhSvc, audit, cfg, new HttpClient());
+        var opsCtrl = new OgaLandLord.Api.Controllers.OperationsAndCommsController(db, userCtx, aiOrch, new FakeRealtime(), notifs, gcsStorage, audit);
+
+        // Tenant A tries to attach Org B's private agreement object key to a maintenance ticket -> MUST throw UnauthorizedAccessException!
+        userCtx.UserId = tenantUserA.Id;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            opsCtrl.SubmitMaintenanceRequest(
+                new CreateMaintenanceRequestDto(
+                    tenancyA.Id,
+                    MaintenanceCategory.Plumbing,
+                    MaintenancePriority.Medium,
+                    "Sink leak",
+                    "Leaking pipe",
+                    new List<string> { $"organisations/{orgB.Id:N}/agreements/generated/2026/11/secret-lease.pdf" }),
+                CancellationToken.None));
+
+        // Owner of Org A tries to record an Expense against Org B's Property -> MUST throw UnauthorizedAccessException!
+        userCtx.UserId = orgA.OwnerUserId;
+        userCtx.ActiveOrganisationId = orgA.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+        var finSvc = new RentalFinanceService(db, audit, notifs);
+        var gateway = new PaystackFlutterwaveGatewayService(new HttpClient(), cfg, db);
+        var finCtrl = new OgaLandLord.Api.Controllers.FinanceAndPaymentsController(db, userCtx, finSvc, hhSvc, gateway, audit);
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            finCtrl.CreateExpense(new RecordExpenseRequest(propB.Id, null, null, "Diesel", "Vendor", "Cross-org test", 50_000m, DateTime.UtcNow), CancellationToken.None));
+
+        // 4. Receipt HTML Download MUST HTML-encode XSS payloads in Tenant/Property names (SEC-11)
+        var receipt = new Receipt
+        {
+            OrganisationId = orgA.Id,
+            ReceiptNumber = "RCP-XSS-001",
+            PaymentId = Guid.NewGuid(),
+            TenantId = tenantRecA.Id,
+            PropertyId = propA.Id,
+            UnitId = unitA.Id,
+            Amount = 5_000_000m,
+            Currency = "NGN",
+            PaymentDateUtc = DateTime.UtcNow,
+            PaymentMethod = "Transfer",
+            PaymentReference = "REF-001",
+            VerificationSource = PaymentSourceType.ManualRecord
+        };
+        db.Receipts.Add(receipt);
+        await db.SaveChangesAsync();
+
+        var fileRes = Assert.IsType<Microsoft.AspNetCore.Mvc.FileContentResult>(await finCtrl.DownloadReceipt(receipt.Id, CancellationToken.None));
+        string html = Encoding.UTF8.GetString(fileRes.FileContents);
+        Assert.DoesNotContain("<script>alert(1)</script>", html);
+        Assert.DoesNotContain("<img src=x onerror=alert(1)>", html);
+        Assert.Contains("&lt;script&gt;alert(1)&lt;/script&gt;", html);
+    }
+
+    [Fact]
+    public async Task LookupBootstrapCache_And_SqlPaginatedSearchListings_Serve_Accurate_Data_And_Invalidate_Cleanly()
+    {
+        var (db, userCtx, _, audit, notifs) = CreateHarness();
+        var cache = new Microsoft.Extensions.Caching.Distributed.MemoryDistributedCache(
+            Microsoft.Extensions.Options.Options.Create(new Microsoft.Extensions.Caching.Memory.MemoryDistributedCacheOptions()));
+
+        var lagos = new OgaLandLord.Domain.Modules.Lookups.NigeriaState
+        {
+            Code = "LA",
+            Name = "Lagos",
+            CapitalCity = "Ikeja",
+            GeopoliticalZone = "South-West",
+            IsActive = true
+        };
+        db.NigeriaStates.Add(lagos);
+        db.NigeriaLgas.Add(new OgaLandLord.Domain.Modules.Lookups.NigeriaLga
+        {
+            StateId = lagos.Id,
+            StateCode = "LA",
+            StateName = "Lagos",
+            Name = "Eti-Osa",
+            IsActive = true
+        });
+        await db.SaveChangesAsync();
+
+        userCtx.IsPlatformAdmin = true;
+        userCtx.Roles = new[] { SystemRole.PlatformAdministrator };
+        var lookupCtrl = new OgaLandLord.Api.Controllers.LookupsAndLocationsController(db, userCtx, audit, cache);
+        await OgaLandLord.Api.Controllers.LookupsAndLocationsController.InvalidateLookupBootstrapCacheAsync(cache);
+
+        var firstRes = Assert.IsType<Microsoft.AspNetCore.Mvc.ContentResult>(await lookupCtrl.GetLookupBootstrap(CancellationToken.None));
+        Assert.Contains("Eti-Osa", firstRes.Content);
+        Assert.DoesNotContain("Oshimili South", firstRes.Content);
+
+        // Adding a new State + LGA via Admin MUST invalidate bootstrap cache so subsequent read reflects Delta immediately
+        var createStateRes = await lookupCtrl.AdminCreateState(
+            new UpsertNigeriaStateRequest("Delta", "DE", "Asaba", "South-South", 10, true),
+            CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(createStateRes.Result);
+        var delta = await db.NigeriaStates.AsNoTracking().SingleAsync(s => s.Code == "DE");
+        await lookupCtrl.AdminCreateLga(new UpsertNigeriaLgaRequest(delta.Id, "Oshimili South", 1, true), CancellationToken.None);
+
+        var refreshedRes = Assert.IsType<Microsoft.AspNetCore.Mvc.ContentResult>(await lookupCtrl.GetLookupBootstrap(CancellationToken.None));
+        Assert.Contains("Oshimili South", refreshedRes.Content);
+
+        // Verify refactored SearchListings pagination & sorting
+        var org = new Organisation { Name = "Lagos Homes", Slug = "lagos-homes", OwnerUserId = userCtx.UserId!.Value };
+        db.Organisations.Add(org);
+        for (int i = 1; i <= 5; i++)
+        {
+            db.PropertyListings.Add(new OgaLandLord.Domain.Modules.Marketplace.PropertyListing
+            {
+                OrganisationId = org.Id,
+                PublishedByUserId = userCtx.UserId!.Value,
+                Title = $"Lekki {i}-Bedroom Residence",
+                Slug = $"lekki-{i}-bed-res",
+                PropertyRef = $"OGL-LK-{i:00}",
+                PropertyType = PropertyType.FlatApartment,
+                Condition = PropertyCondition.NewlyBuilt,
+                Furnishing = FurnishingType.Unfurnished,
+                Status = ListingStatus.Published,
+                StreetAddress = $"{i} Admiralty Way",
+                Neighbourhood = "Lekki Phase 1",
+                CityOrLga = "Eti-Osa",
+                State = "Lagos",
+                Bedrooms = i,
+                Bathrooms = i,
+                Toilets = i + 1,
+                AskingRent = i * 2_000_000m,
+                PublishedAtUtc = DateTime.UtcNow.AddMinutes(-i)
+            });
+        }
+        await db.SaveChangesAsync();
+
+        var valEngine = new DeterministicValuationEngine(db);
+        var hhSvc = new HouseHuntingDiscoveryService(db, valEngine, Array.Empty<IPropertyListingConnector>(), audit, notifs, cache);
+        var aiOrch = new GroundedAIOrchestrator(db, valEngine, hhSvc, audit, new ConfigurationBuilder().Build(), new HttpClient());
+        var mktCtrl = new OgaLandLord.Api.Controllers.MarketplaceHouseHuntingValuationController(db, userCtx, valEngine, hhSvc, aiOrch, audit);
+
+        var searchPage1 = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await mktCtrl.SearchListings(
+            new ListingSearchQuery(State: "Lagos", SortBy: "lowestrent", Page: 1, PageSize: 2),
+            CancellationToken.None)).Result);
+        string page1Json = System.Text.Json.JsonSerializer.Serialize(searchPage1.Value);
+        Assert.Contains("\"TotalCount\":5", page1Json);
+        Assert.Contains("\"TotalPages\":3", page1Json);
+        Assert.Contains("Lekki 1-Bedroom Residence", page1Json);
+        Assert.Contains("Lekki 2-Bedroom Residence", page1Json);
+        Assert.DoesNotContain("Lekki 5-Bedroom Residence", page1Json);
+    }
+
+    private sealed class FakeOpenAiResponsesWebHandler : System.Net.Http.HttpMessageHandler
+    {
+        public int CallCount { get; private set; }
+        public List<string> RequestBodies { get; } = new();
+
+        protected override async Task<System.Net.Http.HttpResponseMessage> SendAsync(
+            System.Net.Http.HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            CallCount++;
+            string body = request.Content is not null
+                ? await request.Content.ReadAsStringAsync(cancellationToken)
+                : string.Empty;
+            RequestBodies.Add(body);
+
+            string responseJson = CallCount == 1
+                ? """
+                  {
+                    "id": "resp_landlord_step1",
+                    "model": "gpt-4o-2025",
+                    "usage": { "input_tokens": 310, "output_tokens": 45 },
+                    "output": [
+                      { "type": "web_search_call", "id": "ws_1", "status": "completed" },
+                      {
+                        "type": "function_call",
+                        "call_id": "call_ext_1",
+                        "name": "compare_external_web_market_rentals",
+                        "arguments": "{\"state\":\"Lagos\",\"neighbourhood\":\"Lekki Phase 1\",\"bedrooms\":3}"
+                      }
+                    ]
+                  }
+                  """
+                : """
+                  {
+                    "id": "resp_landlord_step2",
+                    "model": "gpt-4o-2025",
+                    "usage": { "input_tokens": 420, "output_tokens": 90 },
+                    "output": [
+                      {
+                        "type": "message",
+                        "content": [
+                          {
+                            "type": "output_text",
+                            "text": "### AI Portfolio Analysis & Recommendations\nYour 3-bedroom apartment at **₦5,000,000/yr** sits below both the anonymized OgaLandLord peer median (**₦6,200,000/yr**) and external Lagos rental portals (**₦9,800,000/yr**).\n---FOLLOW_UPS---\n- Compare my service charge with external Lekki Phase 1 portals\n- Show my vacant apartments ready for letting",
+                            "annotations": [
+                              {
+                                "type": "url_citation",
+                                "url": "https://privateproperty.ng/lekki-phase-1-benchmark",
+                                "title": "PrivateProperty.ng Lekki Benchmark"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                  """;
+
+            return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new System.Net.Http.StringContent(responseJson, System.Text.Encoding.UTF8, "application/json")
+            };
+        }
+    }
+
+    [Fact]
+    public async Task LandlordAiAssistant_ExpandsComparisonWithWebToolsWhenModelSupportsWeb_And_UsesOgaLandLordDbOnlyWhenModelDoesNotSupportWeb()
+    {
+        // 1. Verify static model web-capability matrix
+        Assert.True(OgaLandLord.Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-5-nano"));
+        Assert.True(OgaLandLord.Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-5-mini"));
+        Assert.True(OgaLandLord.Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-4o"));
+        Assert.True(OgaLandLord.Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-4o-mini"));
+        Assert.True(OgaLandLord.Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-4.1-mini"));
+
+        Assert.False(OgaLandLord.Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("Ollama", "qwen3:8b"));
+        Assert.False(OgaLandLord.Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-4.1-nano"));
+        Assert.False(OgaLandLord.Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "o1-mini"));
+        Assert.False(OgaLandLord.Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-3.5-turbo"));
+
+        var (db, userCtx, _, audit, notifs) = CreateHarness();
+
+        var orgA = new Organisation { Name = "Crestline Portfolio", Slug = "crestline-portfolio", OwnerUserId = userCtx.UserId!.Value };
+        db.Organisations.Add(orgA);
+        db.UserOrganisationMemberships.Add(new UserOrganisationMembership
+        {
+            UserId = userCtx.UserId.Value,
+            OrganisationId = orgA.Id,
+            Role = SystemRole.OrganisationOwner,
+            IsActive = true
+        });
+        var propA = new Property { OrganisationId = orgA.Id, Name = "Crestline Manor", Neighbourhood = "Lekki Phase 1", CityOrLga = "Eti-Osa", State = "Lagos" };
+        db.Properties.Add(propA);
+        db.Units.Add(new OgaLandLord.Domain.Modules.Properties.Unit
+        {
+            OrganisationId = orgA.Id,
+            PropertyId = propA.Id,
+            UnitNumber = "A1",
+            Bedrooms = 3,
+            StandardRentAmount = 5_000_000m,
+            AnnualServiceCharge = 600_000m,
+            CautionDepositAmount = 500_000m,
+            IsEnabled = true
+        });
+
+        // Internal peer landlord on OgaLandLord (₦6,200,000/yr)
+        var orgPeer = new Organisation { Name = "Hidden Internal Peer Ltd", Slug = "hidden-peer", OwnerUserId = Guid.NewGuid() };
+        db.Organisations.Add(orgPeer);
+        var propPeer = new Property { OrganisationId = orgPeer.Id, Name = "Hidden Peer Court", Neighbourhood = "Lekki Phase 1", CityOrLga = "Eti-Osa", State = "Lagos" };
+        db.Properties.Add(propPeer);
+        db.Units.Add(new OgaLandLord.Domain.Modules.Properties.Unit
+        {
+            OrganisationId = orgPeer.Id,
+            PropertyId = propPeer.Id,
+            UnitNumber = "P1",
+            Bedrooms = 3,
+            StandardRentAmount = 6_200_000m,
+            AnnualServiceCharge = 700_000m,
+            CautionDepositAmount = 600_000m,
+            IsEnabled = true
+        });
+
+        // External portal listing OUTSIDE OgaLandLord database (₦9,800,000/yr on PrivateProperty.ng)
+        var extSource = new OgaLandLord.Domain.Modules.Discovery.ListingSource
+        {
+            Name = "PrivateProperty Nigeria",
+            Code = "NG-PP-EXT",
+            PermissionStatus = "ApprovedAuthorised",
+            IsEnabled = true
+        };
+        db.ListingSources.Add(extSource);
+        db.ExternalListings.Add(new OgaLandLord.Domain.Modules.Discovery.ExternalListing
+        {
+            ListingSourceId = extSource.Id,
+            ExternalRecordId = "PP-LEKKI-9800K",
+            SourceUrl = "https://privateproperty.ng/listings/lekki-3bed-9800k",
+            Title = "Luxury 3 Bedroom Flat in Lekki Phase 1",
+            AttributionText = "PrivateProperty.ng",
+            State = "Lagos",
+            CityOrLga = "Eti-Osa",
+            Neighbourhood = "Lekki Phase 1",
+            Bedrooms = 3,
+            Bathrooms = 3,
+            AskingRent = 9_800_000m,
+            RentFrequency = RentFrequency.Annual,
+            IsActive = true,
+            RetrievedAtUtc = DateTime.UtcNow
+        });
+
+        var runtimeSettings = new OgaLandLord.Domain.Modules.Lookups.PlatformRuntimeSettings
+        {
+            EnvironmentMode = "Development",
+            ActiveAiProvider = "OpenAI",
+            ActiveAiModel = "gpt-4o-mini",
+            LandlordAiProvider = "OpenAI",
+            LandlordAiModel = "gpt-4.1-nano" // Non-web model first!
+        };
+        db.PlatformRuntimeSettings.Add(runtimeSettings);
+        await db.SaveChangesAsync();
+
+        var cfgWithKey = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["OpenAI:ApiKey"] = "sk-test-web-capable-key" })
+            .Build();
+
+        var valEngine = new DeterministicValuationEngine(db);
+        var hhSvc = new HouseHuntingDiscoveryService(db, valEngine, Array.Empty<IPropertyListingConnector>(), audit, notifs);
+
+        // CASE A: Model does NOT support web (OpenAI gpt-4.1-nano) -> MUST use OgaLandLord database ONLY!
+        var nonWebHandler = new FakeOpenAiResponsesWebHandler();
+        var nonWebOrch = new GroundedAIOrchestrator(db, valEngine, hhSvc, audit, cfgWithKey, new HttpClient(nonWebHandler));
+        var dbOnlyResp = await nonWebOrch.ChatAsync(
+            userCtx.UserId.Value,
+            new AIChatRequest(
+                AssistantDomain: "Landlord",
+                Message: "Compare my 3 bedroom rent with the market and other landlords",
+                OrganisationId: orgA.Id,
+                ResponseStyle: "analysis",
+                IncludeCharts: true));
+
+        Assert.False(dbOnlyResp.WebSearchEnabled);
+        Assert.DoesNotContain("web_search", dbOnlyResp.ToolsExecuted);
+        Assert.DoesNotContain("compare_external_web_market_rentals", dbOnlyResp.ToolsExecuted);
+        Assert.Contains("6,200,000", dbOnlyResp.DeterministicDirectAnswer); // Internal OgaLandLord peer median included
+        Assert.DoesNotContain("9,800,000", dbOnlyResp.DeterministicDirectAnswer); // External listing excluded in DB-only mode!
+
+        // CASE B: Switch Landlord AI to web-capable model (OpenAI gpt-4o) -> MUST use web_search + external market comparison!
+        runtimeSettings.LandlordAiProvider = "OpenAI";
+        runtimeSettings.LandlordAiModel = "gpt-4o";
+        runtimeSettings.UpdatedAtUtc = DateTime.UtcNow.AddSeconds(5);
+        await db.SaveChangesAsync();
+
+        var webHandler = new FakeOpenAiResponsesWebHandler();
+        var webOrch = new GroundedAIOrchestrator(db, valEngine, hhSvc, audit, cfgWithKey, new HttpClient(webHandler));
+        var webResp = await webOrch.ChatAsync(
+            userCtx.UserId.Value,
+            new AIChatRequest(
+                AssistantDomain: "Landlord",
+                Message: "Compare my 3 bedroom rent with the market and other landlords",
+                OrganisationId: orgA.Id,
+                ResponseStyle: "analysis",
+                IncludeCharts: true));
+
+        Assert.True(webResp.WebSearchEnabled);
+        Assert.Equal(2, webHandler.CallCount);
+        Assert.Contains("web_search_preview", webHandler.RequestBodies[0]);
+        Assert.Contains("compare_external_web_market_rentals", webHandler.RequestBodies[0]);
+        Assert.Contains("web_search", webResp.ToolsExecuted);
+        Assert.Contains("compare_external_web_market_rentals", webResp.ToolsExecuted);
+        Assert.Contains("6,200,000", webResp.ReplyMarkdown); // Internal OgaLandLord peer median
+        Assert.Contains("9,800,000", webResp.ReplyMarkdown); // External PrivateProperty.ng median outside OgaLandLord DB!
+        Assert.Contains("https://privateproperty.ng/lekki-phase-1-benchmark", webResp.ReplyMarkdown); // Cited web source!
+        Assert.DoesNotContain("Hidden Internal Peer", webResp.ReplyMarkdown, StringComparison.OrdinalIgnoreCase); // Internal peer privacy preserved!
+    }
+
+    [Fact]
+    public async Task ApartmentPhotos_SupportsUploadingUpToFivePictures_BlocksSixthPicture_And_DeletesAndReindexesCleanly()
+    {
+        var (db, userCtx, tokens, audit, notifs) = CreateHarness();
+        await OgaLandLordDataSeeder.EnsureAnnualSubscriptionPlansAsync(db);
+
+        var org = new Organisation { Name = "Gallery Estates", Slug = "gallery-estates", OwnerUserId = userCtx.UserId!.Value };
+        db.Organisations.Add(org);
+        db.UserOrganisationMemberships.Add(new UserOrganisationMembership
+        {
+            UserId = userCtx.UserId.Value,
+            OrganisationId = org.Id,
+            Role = SystemRole.OrganisationOwner,
+            IsActive = true
+        });
+        userCtx.ActiveOrganisationId = org.Id;
+
+        var prop = new Property { OrganisationId = org.Id, Name = "Emerald Court", Neighbourhood = "Ikoyi", CityOrLga = "Eti-Osa", State = "Lagos" };
+        db.Properties.Add(prop);
+        var unit = new OgaLandLord.Domain.Modules.Properties.Unit
+        {
+            OrganisationId = org.Id,
+            PropertyId = prop.Id,
+            UnitNumber = "Flat 3A",
+            Bedrooms = 3,
+            Bathrooms = 3,
+            StandardRentAmount = 8_500_000m,
+            IsEnabled = true
+        };
+        db.Units.Add(unit);
+        await db.SaveChangesAsync();
+
+        var disabledGcsCfg = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["GoogleCloudStorage:Enabled"] = "false" })
+            .Build();
+        var storage = new OgaLandLord.Infrastructure.Services.GoogleCloudFileStorageService(
+            db, tokens, audit, disabledGcsCfg, Microsoft.Extensions.Logging.Abstractions.NullLogger<OgaLandLord.Infrastructure.Services.GoogleCloudFileStorageService>.Instance);
+        var valEngine = new DeterministicValuationEngine(db);
+        var tenancySvc = new OgaLandLord.Application.Modules.Tenancies.TenancyDomainService(db, tokens, audit, notifs);
+        var ctrl = new OgaLandLord.Api.Controllers.PropertiesAndTenancyController(db, userCtx, tenancySvc, valEngine, audit, storage);
+
+        // Valid PNG magic header (\x89PNG\r\n\x1a\n)
+        byte[] validPng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+        Microsoft.AspNetCore.Http.IFormFile MakePngFile(string name)
+        {
+            var ms = new MemoryStream(validPng);
+            return new Microsoft.AspNetCore.Http.FormFile(ms, 0, validPng.Length, "files", name)
+            {
+                Headers = new Microsoft.AspNetCore.Http.HeaderDictionary(),
+                ContentType = "image/png"
+            };
+        }
+
+        // 1. Upload 5 pictures -> succeeds (5/5)
+        var fiveFiles = Enumerable.Range(1, 5).Select(i => MakePngFile($"apt-view-{i}.png")).ToList();
+        var upRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await ctrl.UploadUnitPhotos(unit.Id, fiveFiles, null, CancellationToken.None)).Result);
+        string upJson = System.Text.Json.JsonSerializer.Serialize(upRes.Value);
+        Assert.Contains("\"UploadedCount\":5", upJson);
+        Assert.Contains("\"RemainingSlots\":0", upJson);
+
+        // 2. Attempting a 6th picture is strictly blocked (> 5 limit)
+        var sixthEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ctrl.UploadUnitPhotos(unit.Id, new List<Microsoft.AspNetCore.Http.IFormFile> { MakePngFile("apt-view-6.png") }, null, CancellationToken.None));
+        Assert.Contains("5", sixthEx.Message);
+
+        // 3. Delete 1st picture -> 4 remaining, new #1 promoted to primary, and 5th slot re-opens!
+        var firstPhoto = await db.PropertyImages.OrderBy(i => i.SortOrder).FirstAsync(i => i.UnitId == unit.Id);
+        var delRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await ctrl.DeleteUnitPhoto(unit.Id, firstPhoto.Id, CancellationToken.None)).Result);
+        string delJson = System.Text.Json.JsonSerializer.Serialize(delRes.Value);
+        Assert.Contains("\"UploadedCount\":4", delJson);
+        Assert.Contains("\"RemainingSlots\":1", delJson);
+
+        var remainingInDb = await db.PropertyImages.Where(i => i.UnitId == unit.Id).OrderBy(i => i.SortOrder).ToListAsync();
+        Assert.Equal(4, remainingInDb.Count);
+        Assert.True(remainingInDb[0].IsPrimary);
+        Assert.Equal(1, remainingInDb[0].SortOrder);
+
+        // 4. GET /properties includes the 4 signed apartment photos
+        var propsRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await ctrl.GetProperties(CancellationToken.None)).Result);
+        string propsJson = System.Text.Json.JsonSerializer.Serialize(propsRes.Value);
+        Assert.Contains("\"PhotoCount\":4", propsJson);
+    }
+
+    private sealed class FakeSecretTokenProvider : OgaLandLord.Infrastructure.Secrets.IGoogleSecretTokenProvider
+    {
+        public string? ServiceAccountEmail => "unit-test@oga-landlord-515908.iam.gserviceaccount.com";
+        public Task<string?> TryGetAccessTokenAsync(CancellationToken ct = default) => Task.FromResult<string?>("fake-oauth-token");
+    }
+
+    private sealed class FakeGoogleSecretManagerHttpHandler : HttpMessageHandler
+    {
+        public Dictionary<string, string> Store { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            string query = request.RequestUri?.Query ?? string.Empty;
+
+            // GET /v1/projects/{p}/secrets/{secretId}/versions/latest:access
+            if (request.Method == HttpMethod.Get && path.EndsWith("/versions/latest:access", StringComparison.OrdinalIgnoreCase))
+            {
+                var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                string secretId = parts[4];
+                if (!Store.TryGetValue(secretId, out var val))
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound) { Content = new StringContent("{}") };
+
+                string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(val));
+                string json = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    name = $"projects/oga-landlord-515908/secrets/{secretId}/versions/1",
+                    payload = new { data = b64 }
+                });
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                };
+            }
+
+            // GET /v1/projects/{p}/secrets/{secretId}
+            if (request.Method == HttpMethod.Get && path.Contains("/secrets/", StringComparison.OrdinalIgnoreCase))
+            {
+                string secretId = path.Split('/', StringSplitOptions.RemoveEmptyEntries).Last();
+                if (!Store.ContainsKey(secretId))
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound) { Content = new StringContent("{}") };
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent($"{{\"name\":\"projects/oga-landlord-515908/secrets/{secretId}\"}}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            // POST /v1/projects/{p}/secrets?secretId={secretId}
+            if (request.Method == HttpMethod.Post && query.Contains("secretId=", StringComparison.OrdinalIgnoreCase))
+            {
+                string secretId = Uri.UnescapeDataString(query.Split("secretId=")[1].Split('&')[0]);
+                if (!Store.ContainsKey(secretId)) Store[secretId] = string.Empty;
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent($"{{\"name\":\"projects/oga-landlord-515908/secrets/{secretId}\"}}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            // POST /v1/projects/{p}/secrets/{secretId}:addVersion
+            if (request.Method == HttpMethod.Post && path.EndsWith(":addVersion", StringComparison.OrdinalIgnoreCase))
+            {
+                string secretId = path[..^":addVersion".Length].Split('/', StringSplitOptions.RemoveEmptyEntries).Last();
+                string body = await request.Content!.ReadAsStringAsync(cancellationToken);
+                using var doc = System.Text.Json.JsonDocument.Parse(body);
+                string b64 = doc.RootElement.GetProperty("payload").GetProperty("data").GetString()!;
+                Store[secretId] = Encoding.UTF8.GetString(Convert.FromBase64String(b64));
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent($"{{\"name\":\"projects/oga-landlord-515908/secrets/{secretId}/versions/2\"}}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            // GET /v1/projects/{p}/secrets
+            if (request.Method == HttpMethod.Get && path.EndsWith("/secrets", StringComparison.OrdinalIgnoreCase))
+            {
+                var list = Store.Keys.Select(k => new { name = $"projects/oga-landlord-515908/secrets/{k}" }).ToList();
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { secrets = list }), Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+        }
+    }
+
+    [Fact]
+    public async Task GoogleSecretManager_LoadsStartupConfiguration_And_VaultsLivePaymentSecretsWithoutPlaintextInDb()
+    {
+        OgaLandLord.Infrastructure.Secrets.GoogleSecretManagerVaultService.ClearSharedCache();
+        var (db, userCtx, _, audit, _) = CreateHarness();
+        userCtx.Roles = new[] { SystemRole.PlatformAdministrator };
+        userCtx.IsPlatformAdmin = true;
+
+        var fakeGsm = new FakeGoogleSecretManagerHttpHandler();
+        fakeGsm.Store[OgaLandLord.Infrastructure.Secrets.GoogleSecretCatalog.JwtSecretKey] = "gsm-loaded-super-strong-jwt-signing-secret-key-2026";
+        fakeGsm.Store[OgaLandLord.Infrastructure.Secrets.GoogleSecretCatalog.OpenAiApiKey] = "sk-gsm-unit-test-openai-key";
+
+        var tokenProvider = new FakeSecretTokenProvider();
+        var cfgBuilder = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["GoogleSecretManager:Enabled"] = "true",
+                ["GoogleSecretManager:ProjectId"] = "oga-landlord-515908",
+                ["GoogleSecretManager:AutoSyncLocalSecretsOnStartup"] = "false",
+                ["Jwt:SecretKey"] = "",
+                ["OpenAI:ApiKey"] = ""
+            });
+        OgaLandLord.Infrastructure.Secrets.GoogleSecretManagerConfigurationExtensions.AddGoogleSecretManager(
+            cfgBuilder, "Production", fakeGsm, tokenProvider);
+        var cfg = cfgBuilder.Build();
+
+        Assert.Equal("gsm-loaded-super-strong-jwt-signing-secret-key-2026", cfg["Jwt:SecretKey"]);
+        Assert.Equal("sk-gsm-unit-test-openai-key", cfg["OpenAI:ApiKey"]);
+
+        var client = new OgaLandLord.Infrastructure.Secrets.GoogleSecretManagerClient(new HttpClient(fakeGsm), cfg, tokenProvider);
+        var vault = new OgaLandLord.Infrastructure.Secrets.GoogleSecretManagerVaultService(client, cfg, db);
+        var lookupsCtrl = new OgaLandLord.Api.Controllers.LookupsAndLocationsController(db, userCtx, audit, null, vault);
+
+        string livePsk = "sk_live_test_vaulted_paystack_secret_9876";
+        await lookupsCtrl.AdminUpdateRuntimeSettings(new OgaLandLord.Contracts.Modules.UpdateRuntimeSettingsRequest(
+            EnvironmentMode: "Live",
+            ActivePaymentProvider: "Paystack",
+            PaystackLivePublicKey: "pk_live_abc123",
+            PaystackLiveSecretKey: livePsk,
+            FlutterwaveLivePublicKey: null,
+            FlutterwaveLiveSecretKey: null,
+            FlutterwaveLiveWebhookHash: null,
+            PaymentCallbackUrl: "https://app.ogalandlord.ng/payment-callback"), CancellationToken.None);
+
+        // Verify PostgreSQL row stores ONLY a gsm:// reference, NEVER the raw secret key!
+        var dbSettings = await db.PlatformRuntimeSettings.AsNoTracking().SingleAsync();
+        Assert.NotNull(dbSettings.PaystackLiveSecretKey);
+        Assert.StartsWith("gsm://projects/oga-landlord-515908/secrets/ogl-paystack-live-secret-key|", dbSettings.PaystackLiveSecretKey);
+        Assert.DoesNotContain(livePsk, dbSettings.PaystackLiveSecretKey);
+        Assert.Equal(livePsk, fakeGsm.Store[OgaLandLord.Infrastructure.Secrets.GoogleSecretCatalog.PaystackLiveSecretKey]);
+
+        // Verify webhook HMAC signature verification resolves the live secret from Google Secret Manager
+        var gateway = new OgaLandLord.Infrastructure.Services.PaystackFlutterwaveGatewayService(new HttpClient(), cfg, db, vault);
+        string webhookBody = "{\"event\":\"charge.success\"}";
+        using var hmac = new System.Security.Cryptography.HMACSHA512(Encoding.UTF8.GetBytes(livePsk));
+        string validSig = Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(webhookBody))).ToLowerInvariant();
+        Assert.True(gateway.VerifyWebhookSignature("Paystack", webhookBody, validSig));
+    }
+
+    private sealed class RecordingFileStorageDecorator : IFileStorageService
+    {
+        private readonly IFileStorageService _inner;
+        public List<string> DeletedKeys { get; } = new();
+
+        public RecordingFileStorageDecorator(IFileStorageService inner) => _inner = inner;
+
+        public Task<IReadOnlyList<string>> EnsureBucketFoldersProvisionedAsync(CancellationToken ct = default) => _inner.EnsureBucketFoldersProvisionedAsync(ct);
+        public Task<IReadOnlyList<string>> EnsureEntityFoldersAsync(Guid? userId, Guid? organisationId, CancellationToken ct = default) => _inner.EnsureEntityFoldersAsync(userId, organisationId, ct);
+        public Task<(OgaLandLord.Domain.Modules.Storage.StoredFile FileRecord, string SignedUploadUrl)> CreateSignedUploadAsync(Guid userId, Guid? orgId, string fileName, string contentType, long sizeBytes, bool isPublic, string? scope = null, string? category = null, CancellationToken ct = default) => _inner.CreateSignedUploadAsync(userId, orgId, fileName, contentType, sizeBytes, isPublic, scope, category, ct);
+        public Task<OgaLandLord.Domain.Modules.Storage.StoredFile> UploadDirectAsync(Guid userId, Guid? orgId, string fileName, string contentType, Stream contentStream, bool isPublic, string? scope = null, string? category = null, CancellationToken ct = default) => _inner.UploadDirectAsync(userId, orgId, fileName, contentType, contentStream, isPublic, scope, category, ct);
+        public Task<OgaLandLord.Domain.Modules.Storage.StoredFile> CompleteAndVerifyUploadAsync(Guid fileId, string? sha256Checksum, CancellationToken ct = default) => _inner.CompleteAndVerifyUploadAsync(fileId, sha256Checksum, ct);
+        public Task<string> GenerateAuthorisedReadUrlAsync(OgaLandLord.Domain.Modules.Storage.StoredFile file, Guid accessorUserId, CancellationToken ct = default) => _inner.GenerateAuthorisedReadUrlAsync(file, accessorUserId, ct);
+        public Task<string> SignObjectReadUrlAsync(string objectKey, int expiryMinutes = 60, CancellationToken ct = default) => _inner.SignObjectReadUrlAsync(objectKey, expiryMinutes, ct);
+        public Task<object> GetStorageOverviewAsync(CancellationToken ct = default) => _inner.GetStorageOverviewAsync(ct);
+
+        public Task<int> DeleteObjectsAsync(IEnumerable<string> objectKeys, IEnumerable<Guid>? deletedUserIds = null, CancellationToken ct = default)
+        {
+            var list = objectKeys.ToList();
+            DeletedKeys.AddRange(list);
+            return Task.FromResult(list.Count);
+        }
+    }
+
+    [Fact]
+    public async Task PropertyAndPhotoDeletion_CascadesAllDatabaseReferences_DeletesCloudObjects_And_KeepsBucketRootsClean()
+    {
+        // Verify CanonicalBaseFolders never creates un-scoped subfolders inside organisations/ or personal/ roots
+        Assert.DoesNotContain(OgaLandLord.Infrastructure.Services.GoogleCloudFileStorageService.CanonicalBaseFolders,
+            f => f.StartsWith("organisations/", StringComparison.Ordinal) && f != "organisations/");
+        Assert.DoesNotContain(OgaLandLord.Infrastructure.Services.GoogleCloudFileStorageService.CanonicalBaseFolders,
+            f => f.StartsWith("personal/", StringComparison.Ordinal) && f != "personal/");
+
+        var (db, userCtx, tokens, audit, notifs) = CreateHarness();
+        await OgaLandLordDataSeeder.EnsureAnnualSubscriptionPlansAsync(db);
+
+        var org = new Organisation { Name = "Cascade Estates", Slug = "cascade-estates", OwnerUserId = userCtx.UserId!.Value };
+        db.Organisations.Add(org);
+        db.UserOrganisationMemberships.Add(new UserOrganisationMembership
+        {
+            UserId = userCtx.UserId.Value,
+            OrganisationId = org.Id,
+            Role = SystemRole.OrganisationOwner,
+            IsActive = true
+        });
+        userCtx.ActiveOrganisationId = org.Id;
+
+        var prop = new Property { OrganisationId = org.Id, Name = "Lagoon View Towers", Neighbourhood = "Victoria Island", CityOrLga = "Eti-Osa", State = "Lagos" };
+        db.Properties.Add(prop);
+        var unit = new OgaLandLord.Domain.Modules.Properties.Unit
+        {
+            OrganisationId = org.Id,
+            PropertyId = prop.Id,
+            UnitNumber = "Penthouse A",
+            Bedrooms = 4,
+            Bathrooms = 4,
+            StandardRentAmount = 15_000_000m,
+            IsEnabled = true
+        };
+        db.Units.Add(unit);
+        db.UnitBills.Add(new UnitBill { OrganisationId = org.Id, PropertyId = prop.Id, UnitId = unit.Id, BillName = "Power", Category = "Power", Amount = 50_000m });
+        var listing = new OgaLandLord.Domain.Modules.Marketplace.PropertyListing
+        {
+            OrganisationId = org.Id,
+            PropertyId = prop.Id,
+            UnitId = unit.Id,
+            PublishedByUserId = userCtx.UserId.Value,
+            Title = "4 Bed Penthouse",
+            Slug = "4-bed-penthouse-vi",
+            State = "Lagos",
+            CityOrLga = "Eti-Osa",
+            Neighbourhood = "Victoria Island",
+            AskingRent = 15_000_000m
+        };
+        db.PropertyListings.Add(listing);
+        await db.SaveChangesAsync();
+
+        var disabledGcsCfg = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["GoogleCloudStorage:Enabled"] = "false" })
+            .Build();
+        var baseStorage = new OgaLandLord.Infrastructure.Services.GoogleCloudFileStorageService(
+            db, tokens, audit, disabledGcsCfg, Microsoft.Extensions.Logging.Abstractions.NullLogger<OgaLandLord.Infrastructure.Services.GoogleCloudFileStorageService>.Instance);
+        var recordingStorage = new RecordingFileStorageDecorator(baseStorage);
+
+        var ctrl = new OgaLandLord.Api.Controllers.PropertiesAndTenancyController(
+            db, userCtx,
+            new OgaLandLord.Application.Modules.Tenancies.TenancyDomainService(db, tokens, audit, notifs),
+            new DeterministicValuationEngine(db),
+            audit,
+            recordingStorage);
+
+        byte[] validPng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+        Microsoft.AspNetCore.Http.IFormFile MakePng(string name) =>
+            new Microsoft.AspNetCore.Http.FormFile(new MemoryStream(validPng), 0, validPng.Length, "files", name)
+            {
+                Headers = new Microsoft.AspNetCore.Http.HeaderDictionary(),
+                ContentType = "image/png"
+            };
+
+        await ctrl.UploadUnitPhotos(unit.Id, new List<Microsoft.AspNetCore.Http.IFormFile> { MakePng("pic1.png"), MakePng("pic2.png") }, null, CancellationToken.None);
+        var uploadedPhotos = await db.PropertyImages.Where(p => p.UnitId == unit.Id).OrderBy(p => p.SortOrder).ToListAsync();
+        Assert.Equal(2, uploadedPhotos.Count);
+
+        // 1. Deleting a single picture deletes its GCS object key AND removes its StoredFile row
+        string firstKey = uploadedPhotos[0].Url;
+        await ctrl.DeleteUnitPhoto(unit.Id, uploadedPhotos[0].Id, CancellationToken.None);
+        Assert.Contains(firstKey, recordingStorage.DeletedKeys);
+        Assert.Single(await db.StoredFiles.ToListAsync());
+
+        // 2. Deleting the property deletes remaining cloud pictures + prefixes AND cascades all DB references
+        string secondKey = uploadedPhotos[1].Url;
+        recordingStorage.DeletedKeys.Clear();
+        await ctrl.ArchiveProperty(prop.Id, CancellationToken.None);
+
+        Assert.Contains(secondKey, recordingStorage.DeletedKeys);
+        Assert.Contains($"organisations/{org.Id:N}/properties/{prop.Id:N}/", recordingStorage.DeletedKeys);
+        Assert.Contains($"organisations/{org.Id:N}/apartments/{unit.Id:N}/", recordingStorage.DeletedKeys);
+
+        Assert.Empty(await db.Properties.Where(p => p.Id == prop.Id).ToListAsync());
+        Assert.Empty(await db.Units.Where(u => u.PropertyId == prop.Id).ToListAsync());
+        Assert.Empty(await db.PropertyImages.Where(i => i.PropertyId == prop.Id).ToListAsync());
+        Assert.Empty(await db.PropertyListings.Where(l => l.PropertyId == prop.Id).ToListAsync());
+        Assert.Empty(await db.UnitBills.Where(b => b.PropertyId == prop.Id).ToListAsync());
+        Assert.Empty(await db.StoredFiles.ToListAsync());
+    }
+
+    [Fact]
+    public async Task AuditTrailReports_SupportFilteringByModuleDateAndUser_AcrossAdminAndLandlordEndpoints()
+    {
+        var (db, userCtx, _, audit, notifs) = CreateHarness();
+        userCtx.Roles = new[] { SystemRole.PlatformAdministrator, SystemRole.OrganisationOwner };
+        userCtx.IsPlatformAdmin = true;
+
+        var userA = new User { Id = userCtx.UserId!.Value, Email = "alice@ogalandlord.ng", PhoneNumber = "+2348011111111", PasswordHash = "h" };
+        var userB = new User { Id = Guid.NewGuid(), Email = "bob@ogalandlord.ng", PhoneNumber = "+2348022222222", PasswordHash = "h" };
+        db.Users.AddRange(userA, userB);
+        db.UserProfiles.AddRange(
+            new UserProfile { UserId = userA.Id, FirstName = "Alice", LastName = "Owner" },
+            new UserProfile { UserId = userB.Id, FirstName = "Bob", LastName = "Manager" });
+
+        var org = new Organisation { Name = "Audit Estates", Slug = "audit-estates", OwnerUserId = userA.Id };
+        db.Organisations.Add(org);
+        db.UserOrganisationMemberships.Add(new UserOrganisationMembership
+        {
+            UserId = userA.Id,
+            OrganisationId = org.Id,
+            Role = SystemRole.OrganisationOwner,
+            IsActive = true
+        });
+        userCtx.ActiveOrganisationId = org.Id;
+
+        db.AuditLogs.AddRange(
+            new OgaLandLord.Domain.Modules.Audit.AuditLog
+            {
+                OrganisationId = org.Id,
+                ActorUserId = userA.Id,
+                Action = "Property.Created",
+                EntityType = "Property",
+                EntityId = "prop-1",
+                CreatedAtUtc = new DateTime(2026, 11, 10, 10, 0, 0, DateTimeKind.Utc)
+            },
+            new OgaLandLord.Domain.Modules.Audit.AuditLog
+            {
+                OrganisationId = org.Id,
+                ActorUserId = userB.Id,
+                Action = "Tenancy.Created",
+                EntityType = "Tenancy",
+                EntityId = "ten-1",
+                CreatedAtUtc = new DateTime(2026, 11, 28, 12, 0, 0, DateTimeKind.Utc)
+            });
+        await db.SaveChangesAsync();
+
+        var adminCtrl = new OgaLandLord.Api.Controllers.SubscriptionsAndAdminController(db, userCtx, audit);
+
+        // Filter Admin Audit Trail by Module = Properties -> only Alice's Property.Created event
+        var modRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await adminCtrl.GetAuditAndSecurityLogs(module: "Properties", ct: CancellationToken.None)).Result);
+        string modJson = System.Text.Json.JsonSerializer.Serialize(modRes.Value);
+        Assert.Contains("Property.Created", modJson);
+        Assert.DoesNotContain("Tenancy.Created", modJson);
+
+        // Filter Admin Audit Trail by User = Bob & Date = 2026-11-28 -> only Bob's Tenancy.Created event
+        var usrDateRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await adminCtrl.GetAuditAndSecurityLogs(
+                user: userB.Id.ToString(),
+                fromUtc: new DateTime(2026, 11, 28),
+                toUtc: new DateTime(2026, 11, 28),
+                ct: CancellationToken.None)).Result);
+        string usrDateJson = System.Text.Json.JsonSerializer.Serialize(usrDateRes.Value);
+        Assert.Contains("Tenancy.Created", usrDateJson);
+        Assert.DoesNotContain("Property.Created", usrDateJson);
+
+        // Filter Landlord Activity Trail by Module = Tenancies & User = Bob
+        var finSvc = new OgaLandLord.Application.Modules.Finance.RentalFinanceService(db, audit, notifs);
+        var hhSvc = new OgaLandLord.Application.Modules.HouseHunting.HouseHuntingDiscoveryService(
+            db, new DeterministicValuationEngine(db), Array.Empty<IPropertyListingConnector>(), audit, notifs);
+        var gw = new OgaLandLord.Infrastructure.Services.PaystackFlutterwaveGatewayService(new ConfigurationBuilder().Build());
+        var llCtrl = new OgaLandLord.Api.Controllers.FinanceAndPaymentsController(db, userCtx, finSvc, hhSvc, gw, audit);
+
+        var llRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await llCtrl.GetReadableActivityTrail(
+                page: 1,
+                pageSize: 20,
+                module: "Tenancies",
+                user: userB.Id.ToString(),
+                fromUtc: new DateTime(2026, 11, 28),
+                toUtc: new DateTime(2026, 11, 28),
+                ct: CancellationToken.None)).Result);
+        string llJson = System.Text.Json.JsonSerializer.Serialize(llRes.Value);
+        Assert.Contains("\"TotalCount\":1", llJson);
+        Assert.Contains("Bob Manager", llJson);
+    }
+
+    [Fact]
+    public async Task RentOutApartmentWithAgreement_PopulatesDepositUnitAndProperty_And_MiddlewareReturnsDescriptiveErrors()
+    {
+        var (db, userCtx, tokens, audit, notifs) = CreateHarness();
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+
+        var owner = new User
+        {
+            Id = userCtx.UserId!.Value,
+            Email = "landlord-rentout@ogalandlord.ng",
+            PhoneNumber = "+2348033334444",
+            PasswordHash = "h"
+        };
+        db.Users.Add(owner);
+
+        var org = new Organisation
+        {
+            Name = "Emerald Letting Portfolio",
+            Slug = "emerald-letting-portfolio",
+            OwnerUserId = owner.Id
+        };
+        db.Organisations.Add(org);
+        db.UserOrganisationMemberships.Add(new UserOrganisationMembership
+        {
+            UserId = owner.Id,
+            OrganisationId = org.Id,
+            Role = SystemRole.OrganisationOwner,
+            IsActive = true
+        });
+        userCtx.ActiveOrganisationId = org.Id;
+
+        var prop = new OgaLandLord.Domain.Modules.Properties.Property
+        {
+            OrganisationId = org.Id,
+            Name = "Emerald Court",
+            Code = "EMR-01",
+            PropertyType = PropertyType.FlatApartment,
+            StreetAddress = "12 Admiralty Road",
+            Neighbourhood = "Lekki Phase 1",
+            CityOrLga = "Eti-Osa",
+            State = "Lagos"
+        };
+        db.Properties.Add(prop);
+
+        var unit = new OgaLandLord.Domain.Modules.Properties.Unit
+        {
+            OrganisationId = org.Id,
+            PropertyId = prop.Id,
+            UnitNumber = "Flat 2B",
+            Bedrooms = 3,
+            Bathrooms = 3,
+            Toilets = 4,
+            StandardRentAmount = 4_500_000m,
+            AnnualServiceCharge = 500_000m,
+            CautionDepositAmount = 350_000m,
+            IsEnabled = true,
+            IsMarkedVacant = true
+        };
+        db.Units.Add(unit);
+        await db.SaveChangesAsync();
+
+        var tenancySvc = new OgaLandLord.Application.Modules.Tenancies.TenancyDomainService(db, tokens, audit, notifs);
+
+        // 1. Descriptive validation error on invalid email
+        var invalidEmailEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            tenancySvc.RentOutApartmentAsync(
+                org.Id,
+                owner.Id,
+                new RentOutApartmentRequest(
+                    PropertyId: prop.Id,
+                    UnitId: unit.Id,
+                    TenantFullName: "Ngozi Eze",
+                    TenantEmail: "invalid-email-without-at",
+                    TenantPhone: "+2348099998888",
+                    StartDateUtc: DateTime.UtcNow.Date,
+                    EndDateUtc: DateTime.UtcNow.Date.AddYears(1),
+                    RentAmount: 4_500_000m,
+                    RentFrequency: RentFrequency.Annual,
+                    SecurityDepositAmount: 350_000m,
+                    ServiceChargeAmount: 500_000m,
+                    SpecialConditions: null,
+                    CreateInitialRentObligation: false,
+                    ConfirmRentAndChargesPaidOffPlatform: true)));
+        Assert.Contains("valid tenant email", invalidEmailEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        // 2. Full RentOutApartmentAsync succeeds and populates Deposit.PropertyId & Deposit.UnitId + Agreement + Invitation
+        var outcome = await tenancySvc.RentOutApartmentAsync(
+            org.Id,
+            owner.Id,
+            new RentOutApartmentRequest(
+                PropertyId: prop.Id,
+                UnitId: unit.Id,
+                TenantFullName: "Ngozi Eze",
+                TenantEmail: "ngozi.eze@example.com",
+                TenantPhone: "+2348099998888",
+                StartDateUtc: DateTime.UtcNow.Date,
+                EndDateUtc: DateTime.UtcNow.Date.AddYears(1),
+                RentAmount: 4_500_000m,
+                RentFrequency: RentFrequency.Annual,
+                SecurityDepositAmount: 350_000m,
+                ServiceChargeAmount: 500_000m,
+                SpecialConditions: "No subletting without written consent.",
+                CreateInitialRentObligation: false,
+                ConfirmRentAndChargesPaidOffPlatform: true));
+
+        Assert.StartsWith("OGL-INV-", outcome.InvitationCode);
+        Assert.Equal(outcome.Tenancy.Id, outcome.Agreement.TenancyId);
+
+        var savedDeposit = await db.Deposits.AsNoTracking().SingleAsync(d => d.TenancyId == outcome.Tenancy.Id);
+        Assert.Equal(prop.Id, savedDeposit.PropertyId);
+        Assert.Equal(unit.Id, savedDeposit.UnitId);
+        Assert.Equal(350_000m, savedDeposit.AmountHeld);
+
+        // 3. Verify CorrelationAndExceptionMiddleware maps PostgresException & ArgumentException to descriptive messages
+        var pgDuplicateEmail = new Npgsql.PostgresException(
+            messageText: "duplicate key value violates unique constraint",
+            severity: "ERROR",
+            invariantSeverity: "ERROR",
+            sqlState: "23505",
+            constraintName: "IX_Users_Email",
+            tableName: "Users");
+        var (dupStatus, dupCode, dupMsg) = OgaLandLord.Api.Infrastructure.CorrelationAndExceptionMiddleware
+            .DescribeDatabaseUpdateException(new DbUpdateException("Save failed", pgDuplicateEmail));
+        Assert.Equal(409, dupStatus);
+        Assert.Equal("DUPLICATE_RECORD", dupCode);
+        Assert.Contains("email address already exists", dupMsg, StringComparison.OrdinalIgnoreCase);
+
+        var pgFk = new Npgsql.PostgresException(
+            messageText: "insert or update violates foreign key constraint",
+            severity: "ERROR",
+            invariantSeverity: "ERROR",
+            sqlState: "23503",
+            constraintName: "FK_Agreements_Tenancies_TenancyId",
+            tableName: "Agreements");
+        var (fkStatus, fkCode, fkMsg) = OgaLandLord.Api.Infrastructure.CorrelationAndExceptionMiddleware
+            .DescribeDatabaseUpdateException(new DbUpdateException("FK failed", pgFk));
+        Assert.Equal(400, fkStatus);
+        Assert.Equal("REFERENTIAL_INTEGRITY_ERROR", fkCode);
+        Assert.Contains("tenancy agreement", fkMsg, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task TenancyActivation_SyncsTenantEmailToLogonEmail_LocksFeaturesBeforeActivation_And_EnablesBidirectionalAndPeerChats()
+    {
+        var (db, userCtx, tokens, audit, notifs) = CreateHarness();
+        await OgaLandLordDataSeeder.EnsureAnnualSubscriptionPlansAsync(db);
+
+        // 1. Setup Landlord Organisation with two properties (Property A & Property B) + Rival Landlord Organisation
+        var landlordUser = new User { Email = "landlord-chat@ogalandlord.ng", PhoneNumber = "+2348030001111", PasswordHash = "h", EmailVerified = true };
+        var tenant1User = new User { Email = "actual.logon.tenant1@gmail.com", PhoneNumber = "+2348030002222", PasswordHash = "h", EmailVerified = true };
+        var tenant2User = new User { Email = "fellow.tenant2@gmail.com", PhoneNumber = "+2348030003333", PasswordHash = "h", EmailVerified = true };
+        var rivalLandlord = new User { Email = "rival@ogalandlord.ng", PhoneNumber = "+2348030004444", PasswordHash = "h", EmailVerified = true };
+        var rivalTenantUser = new User { Email = "rival.tenant@gmail.com", PhoneNumber = "+2348030005555", PasswordHash = "h", EmailVerified = true };
+        db.Users.AddRange(landlordUser, tenant1User, tenant2User, rivalLandlord, rivalTenantUser);
+        db.UserProfiles.AddRange(
+            new UserProfile { UserId = landlordUser.Id, FirstName = "Chief", LastName = "Adeyemi" },
+            new UserProfile { UserId = tenant1User.Id, FirstName = "Tunde", LastName = "Bakare" },
+            new UserProfile { UserId = tenant2User.Id, FirstName = "Amaka", LastName = "Obi" });
+
+        var org = new Organisation { Name = "Adeyemi Estates", Slug = "adeyemi-estates", OwnerUserId = landlordUser.Id };
+        var rivalOrg = new Organisation { Name = "Other Landlord Ltd", Slug = "other-landlord-ltd", OwnerUserId = rivalLandlord.Id };
+        db.Organisations.AddRange(org, rivalOrg);
+        db.UserOrganisationMemberships.AddRange(
+            new UserOrganisationMembership { UserId = landlordUser.Id, OrganisationId = org.Id, Role = SystemRole.OrganisationOwner, IsActive = true },
+            new UserOrganisationMembership { UserId = rivalLandlord.Id, OrganisationId = rivalOrg.Id, Role = SystemRole.OrganisationOwner, IsActive = true });
+
+        var propA = new Property { OrganisationId = org.Id, Name = "Adeyemi Court Phase 1", Neighbourhood = "Lekki Phase 1", CityOrLga = "Eti-Osa", State = "Lagos" };
+        var propB = new Property { OrganisationId = org.Id, Name = "Adeyemi Gardens Ikoyi", Neighbourhood = "Ikoyi", CityOrLga = "Eti-Osa", State = "Lagos" };
+        var rivalProp = new Property { OrganisationId = rivalOrg.Id, Name = "Rival Court", Neighbourhood = "Yaba", CityOrLga = "Lagos Mainland", State = "Lagos" };
+        db.Properties.AddRange(propA, propB, rivalProp);
+
+        var unitA1 = new OgaLandLord.Domain.Modules.Properties.Unit { OrganisationId = org.Id, PropertyId = propA.Id, UnitNumber = "Flat A1", Bedrooms = 2, StandardRentAmount = 3_000_000m, IsEnabled = true, IsMarkedVacant = true };
+        var unitB1 = new OgaLandLord.Domain.Modules.Properties.Unit { OrganisationId = org.Id, PropertyId = propB.Id, UnitNumber = "Flat B1", Bedrooms = 3, StandardRentAmount = 4_200_000m, IsEnabled = true, IsMarkedVacant = true };
+        var rivalUnit = new OgaLandLord.Domain.Modules.Properties.Unit { OrganisationId = rivalOrg.Id, PropertyId = rivalProp.Id, UnitNumber = "Flat R1", Bedrooms = 2, StandardRentAmount = 2_000_000m, IsEnabled = true, IsMarkedVacant = true };
+        db.Units.AddRange(unitA1, unitB1, rivalUnit);
+        await db.SaveChangesAsync();
+
+        var tenancySvc = new TenancyDomainService(db, tokens, audit, notifs);
+        var aiOrch = new GroundedAIOrchestrator(
+            db,
+            new DeterministicValuationEngine(db),
+            new HouseHuntingDiscoveryService(db, new DeterministicValuationEngine(db), Array.Empty<IPropertyListingConnector>(), audit, notifs),
+            audit,
+            new ConfigurationBuilder().Build(),
+            new HttpClient());
+        var commsCtrl = new OgaLandLord.Api.Controllers.OperationsAndCommsController(
+            db, userCtx, aiOrch, new FakeRealtime(), notifs, new NoopFileStorageService(), audit);
+
+        // 2. Landlord creates Tenancy 1 using placeholder email "landlord-placeholder@yahoo.com"
+        var rentOut1 = await tenancySvc.RentOutApartmentAsync(
+            org.Id,
+            landlordUser.Id,
+            new RentOutApartmentRequest(
+                PropertyId: propA.Id,
+                UnitId: unitA1.Id,
+                TenantFullName: "Tunde Bakare",
+                TenantEmail: "landlord-placeholder@yahoo.com",
+                TenantPhone: "+2348030002222",
+                StartDateUtc: DateTime.UtcNow.Date,
+                EndDateUtc: DateTime.UtcNow.Date.AddYears(1),
+                RentAmount: 3_000_000m,
+                RentFrequency: RentFrequency.Annual,
+                SecurityDepositAmount: 250_000m,
+                ServiceChargeAmount: 300_000m,
+                SpecialConditions: null,
+                CreateInitialRentObligation: false,
+                ConfirmRentAndChargesPaidOffPlatform: true));
+
+        // 3. BEFORE ACTIVATION: Tenant 1 logs in -> HasActiveActivatedTenancy == false, Landlord chat & Maintenance are LOCKED!
+        Assert.False(await TenancyDomainService.UserHasActiveActivatedTenancyAsync(db, tenant1User.Id));
+
+        // Landlord also cannot message unactivated tenant yet (descriptive message returned)
+        userCtx.UserId = landlordUser.Id;
+        userCtx.Email = landlordUser.Email;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+        var preActivateEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            commsCtrl.LandlordStartOrGetTenantConversation(new LandlordStartTenantChatRequest(rentOut1.Tenancy.Id), CancellationToken.None));
+        Assert.Contains("has not activated", preActivateEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Unactivated tenant attempting to chat with landlord or submit maintenance is blocked with 403/UnauthorizedAccessException
+        userCtx.UserId = tenant1User.Id;
+        userCtx.Email = tenant1User.Email;
+        userCtx.ActiveOrganisationId = null;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            commsCtrl.StartOrGetLandlordConversation(new TenantStartLandlordChatRequest(rentOut1.Tenancy.Id), CancellationToken.None));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            commsCtrl.SubmitMaintenanceRequest(
+                new CreateMaintenanceRequestDto(rentOut1.Tenancy.Id, MaintenanceCategory.Plumbing, MaintenancePriority.Medium, "Leaking tap", "Kitchen sink"),
+                CancellationToken.None));
+
+        // 4. TENANT 1 ACTIVATES INVITATION -> Tenant.Email & Invitation.Email MUST update to logon email ("actual.logon.tenant1@gmail.com")!
+        await tenancySvc.AcceptInvitationExplicitConsentAsync(
+            tenant1User.Id,
+            rentOut1.InvitationCode,
+            CancellationToken.None,
+            tenant1User.Email);
+
+        var activatedTenant1 = await db.Tenants.AsNoTracking().SingleAsync(t => t.Id == rentOut1.Tenant.Id);
+        Assert.Equal("actual.logon.tenant1@gmail.com", activatedTenant1.Email);
+        var updatedInv1 = await db.TenantInvitations.AsNoTracking().SingleAsync(i => i.DraftTenancyId == rentOut1.Tenancy.Id);
+        Assert.Equal("actual.logon.tenant1@gmail.com", updatedInv1.Email);
+        Assert.True(await TenancyDomainService.UserHasActiveActivatedTenancyAsync(db, tenant1User.Id));
+
+        // 5. Create & Activate Tenant 2 in Property B (SAME Landlord) + Rival Tenant (DIFFERENT Landlord)
+        var rentOut2 = await tenancySvc.RentOutApartmentAsync(
+            org.Id, landlordUser.Id,
+            new RentOutApartmentRequest(propB.Id, unitB1.Id, "Amaka Obi", "old-amaka@hotmail.com", "+2348030003333",
+                DateTime.UtcNow.Date, DateTime.UtcNow.Date.AddYears(1), 4_200_000m, RentFrequency.Annual, 300_000m, 400_000m, null, false, true));
+        await tenancySvc.AcceptInvitationExplicitConsentAsync(tenant2User.Id, rentOut2.InvitationCode, CancellationToken.None, tenant2User.Email);
+
+        var rivalRentOut = await tenancySvc.RentOutApartmentAsync(
+            rivalOrg.Id, rivalLandlord.Id,
+            new RentOutApartmentRequest(rivalProp.Id, rivalUnit.Id, "Rival Resident", "rival@old.com", "+2348030005555",
+                DateTime.UtcNow.Date, DateTime.UtcNow.Date.AddYears(1), 2_000_000m, RentFrequency.Annual, 100_000m, 100_000m, null, false, true));
+        await tenancySvc.AcceptInvitationExplicitConsentAsync(rivalTenantUser.Id, rivalRentOut.InvitationCode, CancellationToken.None, rivalTenantUser.Email);
+
+        // 6. BIDIRECTIONAL LANDLORD <-> TENANT CHAT
+        userCtx.UserId = landlordUser.Id;
+        userCtx.Email = landlordUser.Email;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+
+        var llOpenConv = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await commsCtrl.LandlordStartOrGetTenantConversation(
+                new LandlordStartTenantChatRequest(rentOut1.Tenancy.Id, InitialMessage: "Welcome to Adeyemi Court, Tunde!"),
+                CancellationToken.None)).Result);
+        string llOpenJson = System.Text.Json.JsonSerializer.Serialize(llOpenConv.Value);
+        using var llDoc = System.Text.Json.JsonDocument.Parse(llOpenJson);
+        Guid directConvId = llDoc.RootElement.GetProperty("Data").GetProperty("Id").GetGuid();
+
+        // Tenant 1 sees the conversation and replies to Landlord
+        userCtx.UserId = tenant1User.Id;
+        userCtx.Email = tenant1User.Email;
+        userCtx.ActiveOrganisationId = null;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+        await commsCtrl.SendMessage(directConvId, new SendMessageRequest("Thank you Chief Adeyemi!"), CancellationToken.None);
+
+        var directMsgs = await db.Messages.AsNoTracking().Where(m => m.ConversationId == directConvId).ToListAsync();
+        Assert.Equal(2, directMsgs.Count);
+
+        // 7. CHAT WITHIN TENANTS UNDER SAME LANDLORD'S PROPERTIES (Fellow Tenants Directory + 1-on-1 Peer Chat + Portfolio Room)
+        var fellowsRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await commsCtrl.GetFellowTenantsUnderSameLandlord(rentOut1.Tenancy.Id, CancellationToken.None)).Result);
+        string fellowsJson = System.Text.Json.JsonSerializer.Serialize(fellowsRes.Value);
+        Assert.Contains("Amaka Obi", fellowsJson); // Sister property under same landlord IS visible
+        Assert.DoesNotContain("Rival Resident", fellowsJson); // Different landlord is STRICTLY excluded!
+
+        // Tenant 1 starts 1-on-1 Peer Chat with Tenant 2 (across Property A & Property B of same landlord)
+        var peerChatRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await commsCtrl.StartOrGetPeerTenantConversation(
+                new TenantStartPeerChatRequest(rentOut1.Tenancy.Id, tenant2User.Id, "Hi Amaka, welcome to Adeyemi Estates!"),
+                CancellationToken.None)).Result);
+        using var peerDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(peerChatRes.Value));
+        Guid peerConvId = peerDoc.RootElement.GetProperty("Data").GetProperty("Id").GetGuid();
+
+        // Tenant 1 CANNOT start peer chat with Rival Tenant from another landlord
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            commsCtrl.StartOrGetPeerTenantConversation(
+                new TenantStartPeerChatRequest(rentOut1.Tenancy.Id, rivalTenantUser.Id, "Hello?"),
+                CancellationToken.None));
+
+        // Tenant 2 replies in 1-on-1 Peer Chat AND both share the Portfolio-wide Community Room
+        userCtx.UserId = tenant2User.Id;
+        userCtx.Email = tenant2User.Email;
+        await commsCtrl.SendMessage(peerConvId, new SendMessageRequest("Thanks Tunde! Great to connect."), CancellationToken.None);
+        Assert.Equal(2, await db.Messages.CountAsync(m => m.ConversationId == peerConvId));
+
+        var portfolioRoomRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await commsCtrl.JoinOrCreatePropertyChatRoom(
+                new TenantJoinPropertyChatRoomRequest(rentOut2.Tenancy.Id, Scope: "Portfolio"),
+                CancellationToken.None)).Result);
+        using var roomDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(portfolioRoomRes.Value));
+        Guid portfolioRoomId = roomDoc.RootElement.GetProperty("Data").GetProperty("Id").GetGuid();
+
+        var roomMemberIds = await db.ConversationMembers.AsNoTracking()
+            .Where(m => m.ConversationId == portfolioRoomId)
+            .Select(m => m.UserId)
+            .ToListAsync();
+        Assert.Contains(landlordUser.Id, roomMemberIds);
+        Assert.Contains(tenant1User.Id, roomMemberIds);
+        Assert.Contains(tenant2User.Id, roomMemberIds);
+        Assert.DoesNotContain(rivalTenantUser.Id, roomMemberIds);
+
+        // 8. Verify Email Template Renderer injects crisp Android Mascot & Apple Logo PNGs (no stripped <svg> tags!)
+        var emailSvc = new SmtpTemplatedEmailService(
+            new ConfigurationBuilder().Build(),
+            NullLogger<SmtpTemplatedEmailService>.Instance,
+            db);
+        string renderedInviteHtml = emailSvc.RenderTemplate("tenancy-rented-invitation.html", new Dictionary<string, string>
+        {
+            ["RecipientName"] = "Tunde Bakare",
+            ["OrganisationName"] = "Adeyemi Estates",
+            ["PropertyAndUnit"] = "Adeyemi Court Phase 1 — Flat A1",
+            ["InvitationToken"] = rentOut1.InvitationCode
+        });
+        Assert.DoesNotContain("<svg", renderedInviteHtml, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("alt=\"Android\"", renderedInviteHtml);
+        Assert.Contains("alt=\"Apple\"", renderedInviteHtml);
+        Assert.Contains("data:image/png;base64,", renderedInviteHtml);
+    }
+
+    [Fact]
+    public async Task ChatFileSharingTypingAnd30MinuteEmailPolicy_EnforcesPdfAndImageOnly_BroadcastsTyping_SuppressesImmediateEmail_And_SendsEmailOnlyAfter30MinutesUnanswered()
+    {
+        var (db, userCtx, tokens, audit, _) = CreateHarness();
+        await OgaLandLordDataSeeder.EnsureAnnualSubscriptionPlansAsync(db);
+
+        var capturingEmail = new CapturingEmailService();
+        var fakeRealtime = new FakeRealtime();
+        var notifsWithEmail = new NotificationDispatchService(db, fakeRealtime, capturingEmail);
+
+        var landlord = new User { Email = "ll-files@ogalandlord.ng", PhoneNumber = "+2348061110001", PasswordHash = "h", EmailVerified = true };
+        var tenant1 = new User { Email = "tn1-files@gmail.com", PhoneNumber = "+2348061110002", PasswordHash = "h", EmailVerified = true };
+        var tenant2 = new User { Email = "tn2-files@gmail.com", PhoneNumber = "+2348061110003", PasswordHash = "h", EmailVerified = true };
+        db.Users.AddRange(landlord, tenant1, tenant2);
+        db.UserProfiles.AddRange(
+            new UserProfile { UserId = landlord.Id, FirstName = "Chief", LastName = "Balogun" },
+            new UserProfile { UserId = tenant1.Id, FirstName = "Sade", LastName = "Adu" },
+            new UserProfile { UserId = tenant2.Id, FirstName = "Femi", LastName = "Kuti" });
+
+        var org = new Organisation { Name = "Balogun Courts", Slug = "balogun-courts", OwnerUserId = landlord.Id };
+        db.Organisations.Add(org);
+        db.UserOrganisationMemberships.Add(new UserOrganisationMembership
+        {
+            UserId = landlord.Id,
+            OrganisationId = org.Id,
+            Role = SystemRole.OrganisationOwner,
+            IsActive = true
+        });
+
+        var prop = new Property { OrganisationId = org.Id, Name = "Balogun Tower", Neighbourhood = "Victoria Island", CityOrLga = "Eti-Osa", State = "Lagos" };
+        db.Properties.Add(prop);
+        var u1 = new OgaLandLord.Domain.Modules.Properties.Unit { OrganisationId = org.Id, PropertyId = prop.Id, UnitNumber = "101", Bedrooms = 2, StandardRentAmount = 4_000_000m, IsEnabled = true, IsMarkedVacant = true };
+        var u2 = new OgaLandLord.Domain.Modules.Properties.Unit { OrganisationId = org.Id, PropertyId = prop.Id, UnitNumber = "102", Bedrooms = 2, StandardRentAmount = 4_000_000m, IsEnabled = true, IsMarkedVacant = true };
+        db.Units.AddRange(u1, u2);
+        await db.SaveChangesAsync();
+
+        var tenancySvc = new TenancyDomainService(db, tokens, audit, notifsWithEmail);
+        var ro1 = await tenancySvc.RentOutApartmentAsync(
+            org.Id, landlord.Id,
+            new RentOutApartmentRequest(prop.Id, u1.Id, "Sade Adu", tenant1.Email, tenant1.PhoneNumber,
+                DateTime.UtcNow.Date, DateTime.UtcNow.Date.AddYears(1), 4_000_000m, RentFrequency.Annual, 300_000m, 400_000m, null, false, true));
+        await tenancySvc.AcceptInvitationExplicitConsentAsync(tenant1.Id, ro1.InvitationCode, CancellationToken.None, tenant1.Email);
+
+        var ro2 = await tenancySvc.RentOutApartmentAsync(
+            org.Id, landlord.Id,
+            new RentOutApartmentRequest(prop.Id, u2.Id, "Femi Kuti", tenant2.Email, tenant2.PhoneNumber,
+                DateTime.UtcNow.Date, DateTime.UtcNow.Date.AddYears(1), 4_000_000m, RentFrequency.Annual, 300_000m, 400_000m, null, false, true));
+        await tenancySvc.AcceptInvitationExplicitConsentAsync(tenant2.Id, ro2.InvitationCode, CancellationToken.None, tenant2.Email);
+
+        capturingEmail.Dispatched.Clear();
+
+        var valEngine = new DeterministicValuationEngine(db);
+        var hhSvc = new HouseHuntingDiscoveryService(db, valEngine, Array.Empty<IPropertyListingConnector>(), audit, notifsWithEmail);
+        var aiOrch = new GroundedAIOrchestrator(db, valEngine, hhSvc, audit, new ConfigurationBuilder().Build(), new HttpClient());
+        var commsCtrl = new OgaLandLord.Api.Controllers.OperationsAndCommsController(
+            db, userCtx, aiOrch, fakeRealtime, notifsWithEmail, new NoopFileStorageService(db), audit);
+
+        // 1. Open Conversation 1 (Tenant 1 -> Landlord) & Conversation 2 (Tenant 2 -> Landlord)
+        userCtx.UserId = tenant1.Id;
+        userCtx.Email = tenant1.Email;
+        userCtx.ActiveOrganisationId = null;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+
+        var conv1Res = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await commsCtrl.StartOrGetLandlordConversation(new TenantStartLandlordChatRequest(ro1.Tenancy.Id), CancellationToken.None)).Result);
+        using var conv1Doc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(conv1Res.Value));
+        Guid conv1Id = conv1Doc.RootElement.GetProperty("Data").GetProperty("Id").GetGuid();
+
+        // 2. FILE SHARING: Disallowed file types (.docx, .txt) MUST be rejected; PDF & PNG MUST succeed!
+        var badDocxBytes = new byte[] { 0x50, 0x4B, 0x03, 0x04, 0x14, 0x00 };
+        var badDocxFormFile = new Microsoft.AspNetCore.Http.FormFile(new MemoryStream(badDocxBytes), 0, badDocxBytes.Length, "file", "Contract.docx")
+        {
+            Headers = new Microsoft.AspNetCore.Http.HeaderDictionary(),
+            ContentType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        };
+        var docxEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            commsCtrl.UploadChatAttachment(conv1Id, badDocxFormFile, CancellationToken.None));
+        Assert.Contains("Only PDF documents and image files", docxEx.Message);
+
+        var pdfBytes = Encoding.ASCII.GetBytes("%PDF-1.4 sample chat pdf receipt");
+        var pdfFormFile = new Microsoft.AspNetCore.Http.FormFile(new MemoryStream(pdfBytes), 0, pdfBytes.Length, "file", "Payment-Proof.pdf")
+        {
+            Headers = new Microsoft.AspNetCore.Http.HeaderDictionary(),
+            ContentType = "application/pdf"
+        };
+        var upPdfOk = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await commsCtrl.UploadChatAttachment(conv1Id, pdfFormFile, CancellationToken.None)).Result);
+        using var upPdfDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(upPdfOk.Value));
+        string pdfObjKey = upPdfDoc.RootElement.GetProperty("Data").GetProperty("ObjectKey").GetString()!;
+
+        var pngBytes = Convert.FromBase64String(SmtpTemplatedEmailService.AndroidMascotPngBase64);
+        var pngFormFile = new Microsoft.AspNetCore.Http.FormFile(new MemoryStream(pngBytes), 0, pngBytes.Length, "file", "Meter-Photo.png")
+        {
+            Headers = new Microsoft.AspNetCore.Http.HeaderDictionary(),
+            ContentType = "image/png"
+        };
+        var upPngOk = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await commsCtrl.UploadChatAttachment(conv1Id, pngFormFile, CancellationToken.None)).Result);
+        using var upPngDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(upPngOk.Value));
+        string pngObjKey = upPngDoc.RootElement.GetProperty("Data").GetProperty("ObjectKey").GetString()!;
+
+        // 3. TYPING INDICATOR broadcast check
+        await commsCtrl.SendTypingIndicator(conv1Id, new TypingStatusRequest(true, "Sade Adu"), CancellationToken.None);
+        Assert.Contains(fakeRealtime.TypingEvents, e => e.ConversationId == conv1Id && e.SenderUserId == tenant1.Id && e.IsTyping);
+
+        // 4. SEND CHAT MESSAGE WITH PDF & IMAGE ATTACHMENTS -> In-App Notification created for Landlord, ZERO immediate email sent!
+        await commsCtrl.SendMessage(
+            conv1Id,
+            new SendMessageRequest(
+                Body: "", // Attachment-only message allowed!
+                Attachments: new List<ChatAttachmentUploadInput>
+                {
+                    new(null, pdfObjKey, "Payment-Proof.pdf", "application/pdf"),
+                    new(null, pngObjKey, "Meter-Photo.png", "image/png")
+                }),
+            CancellationToken.None);
+
+        Assert.Empty(capturingEmail.Dispatched); // NO email sent when chat message is sent!
+        Assert.Equal(2, await db.MessageAttachments.CountAsync());
+        Assert.True(await db.Notifications.AnyAsync(n => n.UserId == landlord.Id && n.EventType == "NewMessage" && !n.IsRead));
+
+        // Add a non-chat notification (MaintenanceUpdate) for Landlord so we verify ONLY read chats are purged from notification log!
+        await notifsWithEmail.NotifyUserAsync(
+            landlord.Id, org.Id, "MaintenanceUpdate", "Plumbing Ticket Logged", "Flat 101 reported sink leak",
+            "Maintenance update", "/landlord", deduplicationKey: null, ct: CancellationToken.None, sendEmail: false);
+
+        // Landlord checks GET /notifications BEFORE reading chat -> BOTH NewMessage (unread chat) & MaintenanceUpdate are present
+        userCtx.UserId = landlord.Id;
+        userCtx.Email = landlord.Email;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+
+        var beforeReadNotifsRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await commsCtrl.GetNotifications(includeRead: false, CancellationToken.None)).Result);
+        string beforeReadJson = System.Text.Json.JsonSerializer.Serialize(beforeReadNotifsRes.Value);
+        Assert.Contains("NewMessage", beforeReadJson);
+        Assert.Contains("MaintenanceUpdate", beforeReadJson);
+
+        // Landlord opens conv1 (GET /conversations/{conv1Id}/messages) -> chat is READ, so unread chat notification MUST be removed from notification log!
+        await commsCtrl.GetMessages(conv1Id, CancellationToken.None);
+
+        var afterReadChatNotifsRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await commsCtrl.GetNotifications(includeRead: false, CancellationToken.None)).Result);
+        string afterReadChatJson = System.Text.Json.JsonSerializer.Serialize(afterReadChatNotifsRes.Value);
+        Assert.DoesNotContain("NewMessage", afterReadChatJson); // Read chat removed from notification log!
+        Assert.Contains("MaintenanceUpdate", afterReadChatJson); // Unread non-chat notification still shown!
+
+        // Landlord marks remaining notifications read -> read notifications MUST NOT show in default GET /notifications (under notification icons), while preserved in DB history!
+        await commsCtrl.MarkAllNotificationsRead(CancellationToken.None);
+        Assert.False(await db.Notifications.AnyAsync(n => n.UserId == landlord.Id && !n.IsRead));
+        Assert.True(await db.Notifications.AnyAsync(n => n.UserId == landlord.Id && n.EventType == "MaintenanceUpdate" && n.IsRead));
+
+        var afterMarkAllReadRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await commsCtrl.GetNotifications(includeRead: false, CancellationToken.None)).Result);
+        string afterMarkAllReadJson = System.Text.Json.JsonSerializer.Serialize(afterMarkAllReadRes.Value);
+        Assert.DoesNotContain("MaintenanceUpdate", afterMarkAllReadJson); // Read notification hidden under notification icon!
+
+        // 5. Open Conversation 2 where Tenant 2 sends a message AND Landlord replies within 10 minutes
+        userCtx.UserId = tenant2.Id;
+        userCtx.Email = tenant2.Email;
+        userCtx.ActiveOrganisationId = null;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+        var conv2Res = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await commsCtrl.StartOrGetLandlordConversation(
+                new TenantStartLandlordChatRequest(ro2.Tenancy.Id, InitialMessage: "Quick question about gate remote"),
+                CancellationToken.None)).Result);
+        using var conv2Doc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(conv2Res.Value));
+        Guid conv2Id = conv2Doc.RootElement.GetProperty("Data").GetProperty("Id").GetGuid();
+
+        userCtx.UserId = landlord.Id;
+        userCtx.Email = landlord.Email;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+        await commsCtrl.SendMessage(conv2Id, new SendMessageRequest("Sure Femi, collect it from security."), CancellationToken.None);
+        // Tenant 2 also replies back so neither side is unanswered if Tenant 2 replied? Wait: if Tenant 2 DOES NOT reply to Landlord's answer, Landlord's message would be unanswered by Tenant 2! Let's check both!
+        Assert.Empty(capturingEmail.Dispatched); // Still ZERO emails sent immediately on any chat!
+
+        var jobs = new OgaLandLord.Infrastructure.Jobs.ScheduledPlatformJobs(
+            db, hhSvc, notifsWithEmail, NullLogger<OgaLandLord.Infrastructure.Jobs.ScheduledPlatformJobs>.Instance);
+
+        var t0 = DateTime.UtcNow;
+
+        // 6. At +20 minutes (< 30m): ZERO unanswered chat emails dispatched!
+        int sentAt20m = await jobs.DispatchUnansweredChatEmailsAsync(t0.AddMinutes(20));
+        Assert.Equal(0, sentAt20m);
+        Assert.Empty(capturingEmail.Dispatched);
+
+        // Suppose Tenant 2 replies in conv2 at +25m (before 30m!)
+        var replyInConv2 = new OgaLandLord.Domain.Modules.Communications.Message
+        {
+            ConversationId = conv2Id,
+            SenderUserId = tenant2.Id,
+            SenderName = "Femi Kuti",
+            Body = "Got it, thank you!",
+            CreatedAtUtc = t0.AddMinutes(25)
+        };
+        db.Messages.Add(replyInConv2);
+        await db.SaveChangesAsync();
+
+        // 7. At +31 minutes (>= 30m for conv1, while conv2's latest message is only 6m old!):
+        //    ONLY conv1 (Landlord awaiting reply to Tenant 1) gets an email!
+        int sentAt31m = await jobs.DispatchUnansweredChatEmailsAsync(t0.AddMinutes(31));
+        Assert.Equal(1, sentAt31m);
+        var singleEmail = Assert.Single(capturingEmail.Dispatched);
+        Assert.Equal(landlord.Email, singleEmail.To);
+        Assert.Equal("announcement-message-notification.html", singleEmail.Template);
+
+        // 8. Re-running at +35 minutes MUST NOT send duplicate emails for the same unanswered streak!
+        int sentAt35m = await jobs.DispatchUnansweredChatEmailsAsync(t0.AddMinutes(35));
+        Assert.Equal(0, sentAt35m);
+        Assert.Single(capturingEmail.Dispatched);
+    }
+
+    private sealed class NanoRephraserAndToolAgentHttpHandler : HttpMessageHandler
+    {
+        public List<string> ModelsInvoked { get; } = new();
+        public List<string> PayloadsSent { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string url = request.RequestUri?.ToString() ?? string.Empty;
+            string reqBody = request.Content is not null ? await request.Content.ReadAsStringAsync(cancellationToken) : string.Empty;
+            PayloadsSent.Add(reqBody);
+
+            if (url.Contains("api.openai.com/v1/chat/completions", StringComparison.OrdinalIgnoreCase))
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(reqBody);
+                string model = doc.RootElement.TryGetProperty("model", out var mp) ? (mp.GetString() ?? "") : "";
+                ModelsInvoked.Add(model);
+
+                // 1) gpt-5-nano query rephraser & structured token generator
+                if (string.Equals(model, "gpt-5-nano", StringComparison.OrdinalIgnoreCase) &&
+                    !reqBody.Contains("\"tools\":", StringComparison.OrdinalIgnoreCase))
+                {
+                    const string nanoJson = """
+                    {
+                      "model": "gpt-5-nano-2025-08-07",
+                      "usage": { "prompt_tokens": 220, "completion_tokens": 95 },
+                      "choices": [{
+                        "message": {
+                          "content": "{\"rephrasedPrompt\":\"Find an exact 4-bedroom duplex for rent inside Royal Pine Estate, Orchid Road, Lekki, Lagos State with annual rent at or below ₦12,000,000 per annum.\",\"portalSearchKeywords\":\"royal pine orchid\",\"state\":\"Lagos\",\"cityOrArea\":\"Lekki\",\"subAreaOrRoad\":\"Orchid\",\"estateName\":\"Royal Pine Estate\",\"estateStem\":\"royal pine\",\"exactBedrooms\":4,\"minBedrooms\":null,\"maxBedrooms\":null,\"propertyCategory\":\"Duplex\",\"propertySubtype\":\"Duplex\",\"minBudgetNgn\":null,\"maxBudgetNgn\":12000000,\"rentFrequency\":\"Annual\",\"requiredAmenities\":[],\"isRentFairnessQuestion\":false}"
+                        }
+                      }]
+                    }
+                    """;
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(nanoJson, Encoding.UTF8, "application/json")
+                    };
+                }
+
+                // 2) Main Tenant House-Hunting Agent: first step invokes search_verified_and_external_rentals (even with simplified args!)
+                bool hasToolResult = reqBody.Contains("\"role\":\"tool\"", StringComparison.OrdinalIgnoreCase);
+                if (!hasToolResult)
+                {
+                    const string toolCallJson = """
+                    {
+                      "model": "gpt-4o-mini-2024-07-18",
+                      "usage": { "prompt_tokens": 410, "completion_tokens": 45 },
+                      "choices": [{
+                        "message": {
+                          "role": "assistant",
+                          "content": null,
+                          "tool_calls": [{
+                            "id": "call_rp_1",
+                            "type": "function",
+                            "function": {
+                              "name": "search_verified_and_external_rentals",
+                              "arguments": "{\"query\":\"4 bedroom duplex\"}"
+                            }
+                          }]
+                        }
+                      }]
+                    }
+                    """;
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(toolCallJson, Encoding.UTF8, "application/json")
+                    };
+                }
+
+                // Verify the tool output handed to the LLM NEVER contained Oyo/Ibadan, wrong-type, wrong-bedroom, or over-budget items!
+                foreach (var msgEl in doc.RootElement.GetProperty("messages").EnumerateArray())
+                {
+                    if (msgEl.TryGetProperty("role", out var rEl) && rEl.GetString() == "tool")
+                    {
+                        string toolContent = msgEl.GetProperty("content").GetString() ?? "";
+                        if (toolContent.Contains("Ibadan", StringComparison.OrdinalIgnoreCase) ||
+                            toolContent.Contains("Oyo", StringComparison.OrdinalIgnoreCase) ||
+                            toolContent.Contains("Bodija", StringComparison.OrdinalIgnoreCase) ||
+                            toolContent.Contains("14500000", StringComparison.OrdinalIgnoreCase) ||
+                            toolContent.Contains("4 Bedroom Flat", StringComparison.OrdinalIgnoreCase) ||
+                            toolContent.Contains("3 Bedroom", StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new InvalidOperationException($"Off-criteria listing leaked into LLM tool output: {toolContent}");
+                        }
+                    }
+                }
+
+                const string finalReplyJson = """
+                {
+                  "model": "gpt-4o-mini-2024-07-18",
+                  "usage": { "prompt_tokens": 520, "completion_tokens": 130 },
+                  "choices": [{
+                    "message": {
+                      "role": "assistant",
+                      "content": "Here is a verified **4-bedroom duplex** inside **Royal Pine Estate, Orchid, Lekki, Lagos** within your **₦12,000,000/year** budget:\n\n- **4 Bedroom Semi-Detached Duplex in Royal Pine Estate** — **₦10,500,000/year** (Orchid, Lekki, Lagos).\n\n---FOLLOW_UPS---\n- Show 4 bedroom duplexes on Orchid Road with a BQ\n- Is ₦10.5m fair for a 4 bedroom duplex in Orchid, Lekki?\n- Alert me when another 4 bedroom duplex is listed in Royal Pine Estate"
+                    }
+                  }]
+                }
+                """;
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(finalReplyJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+        }
+    }
+
+    [Fact]
+    public async Task TenantAiSearch_UsesGpt5NanoRephraser_CapturesAllTokens_LocksState_And_NeverReturnsOyoOrOffCriteriaListings()
+    {
+        var (db, userCtx, _, audit, notifs) = CreateHarness();
+        await PublicRentalConnectorsSeeder.EnsureSeededAsync(db);
+        var valEngine = new DeterministicValuationEngine(db);
+        var hhSvc = new HouseHuntingDiscoveryService(db, valEngine, Array.Empty<IPropertyListingConnector>(), audit, notifs);
+
+        const string exactUserPrompt = "check a decent 4 bedroom duplex inside royal pine estate, orchid that is below 12 million naira per annum";
+
+        // 1. Verify deterministic token extraction & scraper CleanEstateStem cleanly capture every token without "check a decent..." noise
+        var detTokens = GroundedAIOrchestrator.ExtractDeterministicTenantSearchPrompt(exactUserPrompt, explicitState: null);
+        Assert.Equal("Lagos", detTokens.State);
+        Assert.Equal("Lekki", detTokens.CityOrArea);
+        Assert.Equal("Orchid", detTokens.SubAreaOrRoad);
+        Assert.Equal("Royal Pine Estate", detTokens.EstateName);
+        Assert.Equal("royal pine", detTokens.EstateStem);
+        Assert.Equal(4, detTokens.ExactBedrooms);
+        Assert.Equal("Duplex", detTokens.PropertyCategory);
+        Assert.Equal(12_000_000m, detTokens.MaxBudgetNgn);
+        Assert.Equal("Annual", detTokens.RentFrequency);
+
+        var scraperIntent = LiveConnectorWebScraperService.ParseDeterministicSearchIntent(exactUserPrompt, explicitState: null);
+        Assert.Equal("royal pine", scraperIntent.EstateStem);
+        Assert.Equal("Royal Pine Estate", scraperIntent.EstateName);
+        Assert.Equal("Orchid", scraperIntent.SubAreaOrRoad);
+        Assert.Equal("Lekki", scraperIntent.CityOrArea);
+        Assert.Equal("Lagos", scraperIntent.State);
+        Assert.Equal(4, scraperIntent.ExactBedrooms);
+        Assert.Equal("Duplex", scraperIntent.PropertyCategory);
+        Assert.Equal(12_000_000m, scraperIntent.MaxBudgetNgn);
+
+        // 2. Seed trap listings in ExternalListings & PropertyListings:
+        //    - Trap A: Oyo State (Bodija, Ibadan) 4-bed duplex at ₦8.5m (MUST BE EXCLUDED!)
+        //    - Trap B: Over-budget Royal Pine Estate 4-bed duplex at ₦14.5m > ₦12m (MUST BE EXCLUDED!)
+        //    - Trap C: Wrong house type (4-bed Flat/Apartment) in Orchid at ₦9m (MUST BE EXCLUDED!)
+        //    - Trap D: Wrong bedroom count (3-bed Duplex) in Royal Pine Estate at ₦9m (MUST BE EXCLUDED!)
+        //    - Valid Match: 4-bed Semi-Detached Duplex inside Royal Pine Estate, Orchid, Lekki, Lagos at ₦10.5m (MUST MATCH!)
+        var src = await db.ListingSources.FirstAsync();
+        db.ExternalListings.AddRange(
+            new OgaLandLord.Domain.Modules.Discovery.ExternalListing
+            {
+                ListingSourceId = src.Id,
+                ExternalRecordId = "OYO-TRAP-401",
+                SourceUrl = "https://nigeriapropertycentre.com/for-rent/houses/oyo/ibadan/bodija/4-bed-duplex-401",
+                AttributionText = "NPC Verified",
+                Title = "Decent 4 Bedroom Duplex in Bodija Estate, Ibadan",
+                RawDescriptionUntrusted = "Spacious 4 bedroom duplex in Bodija, Ibadan, Oyo State.",
+                PropertyType = PropertyType.Duplex,
+                EstateName = "Bodija Estate",
+                Neighbourhood = "Bodija",
+                CityOrLga = "Ibadan",
+                State = "Oyo",
+                Bedrooms = 4,
+                Bathrooms = 4,
+                AskingRent = 8_500_000m,
+                IsActive = true,
+                RetrievedAtUtc = DateTime.UtcNow.AddMinutes(5)
+            },
+            new OgaLandLord.Domain.Modules.Discovery.ExternalListing
+            {
+                ListingSourceId = src.Id,
+                ExternalRecordId = "OVERBUDGET-TRAP-402",
+                SourceUrl = "https://propertypro.ng/property/4-bedroom-duplex-royal-pine-estate-orchid-lekki-lagos-402",
+                AttributionText = "PropertyPro Verified",
+                Title = "Luxury 4 Bedroom Detached Duplex inside Royal Pine Estate, Orchid, Lekki",
+                RawDescriptionUntrusted = "4 bedroom duplex inside Royal Pine Estate, Orchid, Lekki, Lagos.",
+                PropertyType = PropertyType.DetachedHouse,
+                EstateName = "Royal Pine Estate",
+                Neighbourhood = "Orchid",
+                CityOrLga = "Lekki",
+                State = "Lagos",
+                Bedrooms = 4,
+                Bathrooms = 5,
+                AskingRent = 14_500_000m,
+                IsActive = true,
+                RetrievedAtUtc = DateTime.UtcNow.AddMinutes(4)
+            },
+            new OgaLandLord.Domain.Modules.Discovery.ExternalListing
+            {
+                ListingSourceId = src.Id,
+                ExternalRecordId = "FLAT-TRAP-403",
+                SourceUrl = "https://propertypro.ng/property/4-bedroom-flat-royal-pine-estate-orchid-lekki-lagos-403",
+                AttributionText = "PropertyPro Verified",
+                Title = "4 Bedroom Flat for Rent in Royal Pine Estate, Orchid, Lekki",
+                RawDescriptionUntrusted = "4 bedroom apartment flat inside Royal Pine Estate, Orchid.",
+                PropertyType = PropertyType.FlatApartment,
+                EstateName = "Royal Pine Estate",
+                Neighbourhood = "Orchid",
+                CityOrLga = "Lekki",
+                State = "Lagos",
+                Bedrooms = 4,
+                Bathrooms = 4,
+                AskingRent = 9_000_000m,
+                IsActive = true,
+                RetrievedAtUtc = DateTime.UtcNow.AddMinutes(3)
+            },
+            new OgaLandLord.Domain.Modules.Discovery.ExternalListing
+            {
+                ListingSourceId = src.Id,
+                ExternalRecordId = "BEDS3-TRAP-404",
+                SourceUrl = "https://propertypro.ng/property/3-bedroom-duplex-royal-pine-estate-orchid-lekki-lagos-404",
+                AttributionText = "PropertyPro Verified",
+                Title = "3 Bedroom Terraced Duplex inside Royal Pine Estate, Orchid, Lekki",
+                RawDescriptionUntrusted = "3 bedroom duplex inside Royal Pine Estate, Orchid, Lekki, Lagos.",
+                PropertyType = PropertyType.Duplex,
+                EstateName = "Royal Pine Estate",
+                Neighbourhood = "Orchid",
+                CityOrLga = "Lekki",
+                State = "Lagos",
+                Bedrooms = 3,
+                Bathrooms = 3,
+                AskingRent = 8_500_000m,
+                IsActive = true,
+                RetrievedAtUtc = DateTime.UtcNow.AddMinutes(2)
+            },
+            new OgaLandLord.Domain.Modules.Discovery.ExternalListing
+            {
+                ListingSourceId = src.Id,
+                ExternalRecordId = "VALID-RP-405",
+                SourceUrl = "https://nigeriapropertycentre.com/for-rent/houses/lagos/lekki/orchid/4-bedroom-duplex-royal-pine-estate-405",
+                AttributionText = "NPC Verified",
+                Title = "4 Bedroom Semi-Detached Duplex inside Royal Pine Estate, Orchid, Lekki",
+                RawDescriptionUntrusted = "Well-finished 4 bedroom semi-detached duplex inside Royal Pine Estate, Orchid Road, Lekki, Lagos.",
+                PropertyType = PropertyType.SemiDetachedHouse,
+                EstateName = "Royal Pine Estate",
+                Neighbourhood = "Orchid",
+                CityOrLga = "Lekki",
+                State = "Lagos",
+                Bedrooms = 4,
+                Bathrooms = 4,
+                AskingRent = 10_500_000m,
+                IsActive = true,
+                RetrievedAtUtc = DateTime.UtcNow.AddMinutes(1)
+            });
+
+        var tenant = new User { Email = "royal.pine.seeker@test.ng", PasswordHash = "x", EmailVerified = true };
+        db.Users.Add(tenant);
+        db.TenantAiCreditWallets.Add(new OgaLandLord.Domain.Modules.AI.TenantAiCreditWallet
+        {
+            UserId = tenant.Id,
+            BalanceCredits = 100m,
+            TotalCreditsPurchased = 100m
+        });
+        await db.SaveChangesAsync();
+
+        var nanoHandler = new NanoRephraserAndToolAgentHttpHandler();
+        var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["OpenAI:ApiKey"] = "sk-test-nano-rephraser-key"
+        }).Build();
+
+        var ai = new GroundedAIOrchestrator(db, valEngine, hhSvc, audit, cfg, new HttpClient(nanoHandler));
+        userCtx.UserId = tenant.Id;
+        userCtx.Email = tenant.Email;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+
+        var ctrl = new OgaLandLord.Api.Controllers.MarketplaceHouseHuntingValuationController(db, userCtx, valEngine, hhSvc, ai, audit, liveScraper: null);
+        var actionRes = await ctrl.ChatWithAi(
+            new AIChatRequest(
+                AssistantDomain: "HouseHunting",
+                Message: exactUserPrompt,
+                State: "Lagos"),
+            CancellationToken.None);
+
+        var okObj = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(actionRes.Result);
+        var env = Assert.IsType<OgaLandLord.Contracts.Common.ApiEnvelope<AIChatResponseDto>>(okObj.Value);
+        Assert.NotNull(env.Data);
+
+        // Prove gpt-5-nano was invoked FIRST to rephrase the question & extract tokens!
+        Assert.Contains("gpt-5-nano", nanoHandler.ModelsInvoked);
+
+        // Prove ONLY the valid Lagos 4-Bedroom Duplex <= ₦12m in Royal Pine Estate was returned (ZERO Oyo State / over-budget / flat / 3-bed!)
+        var ads = env.Data!.RecommendedAds!;
+        var matchedAd = Assert.Single(ads);
+        Assert.Contains("Royal Pine Estate", matchedAd.Title);
+        Assert.Equal(4, matchedAd.Bedrooms);
+        Assert.Equal(10_500_000m, matchedAd.AskingRent);
+        Assert.DoesNotContain(ads, a => a.Location.Contains("Oyo", StringComparison.OrdinalIgnoreCase) || a.Location.Contains("Ibadan", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain("Oyo", env.Data.ReplyMarkdown, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Ibadan", env.Data.ReplyMarkdown, StringComparison.OrdinalIgnoreCase);
+
+        // Prove calculation/token details are hidden from Tenant response while recorded in Admin usage telemetry (including gpt-5-nano tokens!)
+        Assert.Null(env.Data.PromptTokens);
+        Assert.Null(env.Data.CompletionTokens);
+        var usageRec = await db.AIUsageRecords.AsNoTracking().SingleAsync(u => u.UserId == tenant.Id);
+        Assert.Equal(220 + 410 + 520, usageRec.PromptTokens);
+        Assert.Equal(95 + 45 + 130, usageRec.CompletionTokens);
+
+        // 3. Also prove explicit State Dropdown override locks results strictly to the selected state (e.g. selecting "Oyo" excludes Lagos ads!)
+        var oyoPrompt = GroundedAIOrchestrator.ExtractDeterministicTenantSearchPrompt("4 bedroom duplex below 12 million naira per annum", explicitState: "Oyo");
+        Assert.Equal("Oyo", oyoPrompt.State);
+        var filteredForOyo = GroundedAIOrchestrator.FilterRecommendedAdsStrictly(ads, oyoPrompt);
+        Assert.Empty(filteredForOyo);
     }
 }

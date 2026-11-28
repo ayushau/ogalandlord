@@ -27,47 +27,124 @@ public class GoogleCloudFileStorageService : IFileStorageService
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     };
 
+    private static readonly HashSet<string> AllowedExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".jpg", ".jpeg", ".png", ".webp", ".gif",
+        ".pdf", ".mp4", ".csv", ".txt", ".docx", ".xlsx"
+    };
+
+    private static string SanitiseUploadFileName(string fileName)
+    {
+        string baseName = Path.GetFileName(fileName ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(baseName))
+            throw new InvalidOperationException("A valid file name is required.");
+
+        string ext = Path.GetExtension(baseName);
+        if (string.IsNullOrWhiteSpace(ext) || !AllowedExtensions.Contains(ext))
+            throw new InvalidOperationException($"Unsupported or disallowed file extension '{ext}'.");
+
+        string cleaned = System.Text.RegularExpressions.Regex.Replace(baseName, @"[^A-Za-z0-9._-]", "-");
+        return cleaned.Length > 120 ? $"{cleaned[..100]}{ext.ToLowerInvariant()}" : cleaned;
+    }
+
+    private static void ValidateFileSignatureMagicBytes(ReadOnlySpan<byte> bytes, string contentType, string safeName)
+    {
+        if (bytes.Length == 0)
+            throw new InvalidOperationException("Uploaded file content cannot be empty.");
+
+        // Reject Windows PE / ELF binaries universally
+        if ((bytes.Length >= 2 && bytes[0] == 0x4D && bytes[1] == 0x5A) ||
+            (bytes.Length >= 4 && bytes[0] == 0x7F && bytes[1] == (byte)'E' && bytes[2] == (byte)'L' && bytes[3] == (byte)'F'))
+        {
+            throw new InvalidOperationException("Executable binary files are strictly prohibited.");
+        }
+
+        string ct = contentType.Trim().ToLowerInvariant();
+        string ext = Path.GetExtension(safeName).ToLowerInvariant();
+
+        if (ct == "application/pdf" || ext == ".pdf")
+        {
+            if (bytes.Length < 5 || bytes[0] != (byte)'%' || bytes[1] != (byte)'P' || bytes[2] != (byte)'D' || bytes[3] != (byte)'F' || bytes[4] != (byte)'-')
+                throw new InvalidOperationException("File content does not match a valid PDF document signature.");
+            return;
+        }
+
+        if (ct == "image/png" || ext == ".png")
+        {
+            if (bytes.Length < 8 || bytes[0] != 0x89 || bytes[1] != (byte)'P' || bytes[2] != (byte)'N' || bytes[3] != (byte)'G')
+                throw new InvalidOperationException("File content does not match a valid PNG image signature.");
+            return;
+        }
+
+        if (ct == "image/jpeg" || ext is ".jpg" or ".jpeg")
+        {
+            if (bytes.Length < 3 || bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[2] != 0xFF)
+                throw new InvalidOperationException("File content does not match a valid JPEG image signature.");
+            return;
+        }
+
+        if (ct == "image/gif" || ext == ".gif")
+        {
+            if (bytes.Length < 6 || bytes[0] != (byte)'G' || bytes[1] != (byte)'I' || bytes[2] != (byte)'F' || bytes[3] != (byte)'8')
+                throw new InvalidOperationException("File content does not match a valid GIF image signature.");
+            return;
+        }
+
+        if (ct == "image/webp" || ext == ".webp")
+        {
+            if (bytes.Length < 12 ||
+                bytes[0] != (byte)'R' || bytes[1] != (byte)'I' || bytes[2] != (byte)'F' || bytes[3] != (byte)'F' ||
+                bytes[8] != (byte)'W' || bytes[9] != (byte)'E' || bytes[10] != (byte)'B' || bytes[11] != (byte)'P')
+                throw new InvalidOperationException("File content does not match a valid WebP image signature.");
+            return;
+        }
+
+        if (ext is ".docx" or ".xlsx" || ct.Contains("openxmlformats"))
+        {
+            if (bytes.Length < 4 || bytes[0] != 0x50 || bytes[1] != 0x4B || bytes[2] != 0x03 || bytes[3] != 0x04)
+                throw new InvalidOperationException("File content does not match a valid Office Open XML archive signature.");
+            return;
+        }
+
+        if (ct == "video/mp4" || ext == ".mp4")
+        {
+            if (bytes.Length < 12 || bytes[4] != (byte)'f' || bytes[5] != (byte)'t' || bytes[6] != (byte)'y' || bytes[7] != (byte)'p')
+                throw new InvalidOperationException("File content does not match a valid MP4 media container signature.");
+            return;
+        }
+
+        if (ct is "text/plain" or "text/csv" || ext is ".txt" or ".csv")
+        {
+            int sampleLen = Math.Min(bytes.Length, 4096);
+            for (int i = 0; i < sampleLen; i++)
+            {
+                if (bytes[i] == 0x00)
+                    throw new InvalidOperationException("Binary data is not permitted in plain-text or CSV uploads.");
+            }
+        }
+    }
+
     /// <summary>
-    /// Canonical directory structure provisioned inside the Google Cloud Storage bucket (`ogalandlord-bucket`)
-    /// separating public, personal, organisation, and system files.
+    /// Canonical directory structure provisioned inside the Google Cloud Storage bucket (`ogalandlord-bucket`).
+    /// Note: `organisations/` and `personal/` roots contain ONLY `{organisationId}/` and `{userId}/` folders respectively —
+    /// never un-scoped category folders at the root level.
     /// </summary>
     public static readonly string[] CanonicalBaseFolders =
     [
-        // 1. Public folders (marketplace, property showcase, apartment tours, branding)
+        // 1. Public folders (marketplace & platform branding)
         "public/",
         "public/marketplace/listings/",
-        "public/properties/photos/",
-        "public/apartments/media/",
-        "public/announcements/media/",
         "public/branding/",
 
-        // 2. Personal user-scoped folders (profile, KYC, tenant docs, receipts, house-hunting)
+        // 2. Tenant / Individual user root (only `{userId}/` folders live inside)
         "personal/",
-        "personal/avatars/",
-        "personal/kyc-identity/",
-        "personal/tenancy-agreements/",
-        "personal/payment-receipts/",
-        "personal/maintenance-evidence/",
-        "personal/house-hunting/",
 
-        // 3. Organisation / Landlord multi-tenant folders
+        // 3. Landlord / Organisation root (only `{organisationId}/` folders live inside)
         "organisations/",
-        "organisations/shared-templates/",
-        "organisations/corporate-kyc/",
-        "organisations/properties/documents/",
-        "organisations/apartments/inspections/",
-        "organisations/agreements/templates/",
-        "organisations/agreements/generated/",
-        "organisations/finance/receipts/",
-        "organisations/finance/expenses-invoices/",
-        "organisations/maintenance/work-orders/",
-        "organisations/communications/attachments/",
 
-        // 4. Platform / System governance folders
+        // 4. Platform / System root
         "system/",
-        "system/reports/financial/",
-        "system/temp-uploads/",
-        "system/quarantine/"
+        "system/temp-uploads/"
     ];
 
     private readonly IAppDbContext _db;
@@ -104,7 +181,9 @@ public class GoogleCloudFileStorageService : IFileStorageService
         [
             Path.Combine(AppContext.BaseDirectory, configured),
             Path.Combine(Directory.GetCurrentDirectory(), configured),
-            Path.Combine(Directory.GetCurrentDirectory(), "..", "OgaLandLord.Infrastructure", configured)
+            Path.Combine(Directory.GetCurrentDirectory(), "..", "OgaLandLord.Infrastructure", configured),
+            Path.Combine(Directory.GetCurrentDirectory(), "backend", "OgaLandLord.Infrastructure", configured),
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "OgaLandLord.Infrastructure", configured))
         ];
 
         return candidates.FirstOrDefault(File.Exists);
@@ -137,47 +216,70 @@ public class GoogleCloudFileStorageService : IFileStorageService
         using var client = gcs.Value.Client;
         var desiredFolders = new HashSet<string>(CanonicalBaseFolders, StringComparer.Ordinal);
 
-        // Also provision dedicated tenant-isolated subfolders for existing organisations and users
+        // Provision clean, relevant subfolders strictly inside each active organisation (`organisations/{orgId}/...`)
         var orgIds = await _db.Organisations.AsNoTracking().Select(o => o.Id).ToListAsync(ct);
         foreach (var orgId in orgIds)
         {
             string prefix = $"organisations/{orgId:N}";
             desiredFolders.Add($"{prefix}/");
-            desiredFolders.Add($"{prefix}/corporate-kyc/");
-            desiredFolders.Add($"{prefix}/properties/photos/");
-            desiredFolders.Add($"{prefix}/properties/documents/");
-            desiredFolders.Add($"{prefix}/apartments/media/");
-            desiredFolders.Add($"{prefix}/apartments/inspections/");
-            desiredFolders.Add($"{prefix}/agreements/generated/");
-            desiredFolders.Add($"{prefix}/finance/receipts/");
-            desiredFolders.Add($"{prefix}/finance/expenses-invoices/");
-            desiredFolders.Add($"{prefix}/maintenance/work-orders/");
-            desiredFolders.Add($"{prefix}/communications/attachments/");
+            desiredFolders.Add($"{prefix}/properties/");
+            desiredFolders.Add($"{prefix}/apartments/");
+            desiredFolders.Add($"{prefix}/agreements/");
+            desiredFolders.Add($"{prefix}/maintenance/");
         }
 
-        var userIds = await _db.Users.AsNoTracking().Select(u => u.Id).Take(25).ToListAsync(ct);
+        // Provision clean, relevant subfolders strictly inside each active user (`personal/{userId}/...`)
+        var userIds = await _db.Users.AsNoTracking().Select(u => u.Id).ToListAsync(ct);
         foreach (var uid in userIds)
         {
             string uPrefix = $"personal/{uid:N}";
             desiredFolders.Add($"{uPrefix}/");
             desiredFolders.Add($"{uPrefix}/avatars/");
-            desiredFolders.Add($"{uPrefix}/kyc-identity/");
-            desiredFolders.Add($"{uPrefix}/documents/");
-            desiredFolders.Add($"{uPrefix}/receipts/");
+            desiredFolders.Add($"{uPrefix}/agreements/");
             desiredFolders.Add($"{uPrefix}/maintenance/");
         }
 
-        var existingObjects = new HashSet<string>(StringComparer.Ordinal);
+        var existingFolders = new HashSet<string>(StringComparer.Ordinal);
+        var realFileKeys = new List<string>();
         await foreach (var obj in client.ListObjectsAsync(BucketName, null).WithCancellation(ct))
         {
             if (obj.Name.EndsWith('/'))
-                existingObjects.Add(obj.Name);
+            {
+                if ((obj.Size ?? 0UL) == 0UL)
+                    existingFolders.Add(obj.Name);
+            }
+            else
+            {
+                realFileKeys.Add(obj.Name);
+            }
+        }
+
+        // Prune obsolete / irrelevant empty directory placeholder objects (e.g. un-scoped root folders under organisations/ & personal/ or stale subfolders)
+        int prunedCount = 0;
+        foreach (var existingFolder in existingFolders)
+        {
+            if (desiredFolders.Contains(existingFolder))
+                continue;
+
+            bool containsLiveFile = realFileKeys.Any(f => f.StartsWith(existingFolder, StringComparison.Ordinal));
+            if (containsLiveFile)
+                continue;
+
+            try
+            {
+                await client.DeleteObjectAsync(BucketName, existingFolder, cancellationToken: ct);
+                prunedCount++;
+            }
+            catch (Google.GoogleApiException ex) when (ex.HttpStatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                // Already removed
+            }
         }
 
         var created = new List<string>();
         foreach (var folder in desiredFolders.OrderBy(x => x, StringComparer.Ordinal))
         {
-            if (existingObjects.Contains(folder))
+            if (existingFolders.Contains(folder))
                 continue;
 
             using var empty = new MemoryStream(Array.Empty<byte>());
@@ -191,8 +293,8 @@ public class GoogleCloudFileStorageService : IFileStorageService
         }
 
         _logger.LogInformation(
-            "Verified Google Cloud Storage bucket '{Bucket}' (Project '{Project}'): {Total} folder paths active ({NewCount} newly created).",
-            BucketName, ProjectId, desiredFolders.Count, created.Count);
+            "Verified Google Cloud Storage bucket '{Bucket}' (Project '{Project}'): {Total} folder paths active ({NewCount} created, {PrunedCount} irrelevant/stale folders removed).",
+            BucketName, ProjectId, desiredFolders.Count, created.Count, prunedCount);
 
         return desiredFolders.OrderBy(x => x, StringComparer.Ordinal).ToList();
     }
@@ -208,7 +310,7 @@ public class GoogleCloudFileStorageService : IFileStorageService
         if (userId.HasValue)
         {
             string p = $"personal/{userId.Value:N}";
-            targets.AddRange([$"{p}/", $"{p}/avatars/", $"{p}/kyc-identity/", $"{p}/documents/", $"{p}/receipts/", $"{p}/maintenance/"]);
+            targets.AddRange([$"{p}/", $"{p}/avatars/", $"{p}/agreements/", $"{p}/maintenance/"]);
         }
 
         if (organisationId.HasValue)
@@ -216,16 +318,10 @@ public class GoogleCloudFileStorageService : IFileStorageService
             string o = $"organisations/{organisationId.Value:N}";
             targets.AddRange([
                 $"{o}/",
-                $"{o}/corporate-kyc/",
-                $"{o}/properties/photos/",
-                $"{o}/properties/documents/",
-                $"{o}/apartments/media/",
-                $"{o}/apartments/inspections/",
-                $"{o}/agreements/generated/",
-                $"{o}/finance/receipts/",
-                $"{o}/finance/expenses-invoices/",
-                $"{o}/maintenance/work-orders/",
-                $"{o}/communications/attachments/"
+                $"{o}/properties/",
+                $"{o}/apartments/",
+                $"{o}/agreements/",
+                $"{o}/maintenance/"
             ]);
         }
 
@@ -284,7 +380,7 @@ public class GoogleCloudFileStorageService : IFileStorageService
         if (sizeBytes <= 0 || sizeBytes > 50 * 1024 * 1024)
             throw new InvalidOperationException("File size must be between 1 byte and 50 MB.");
 
-        string safeName = Path.GetFileName(fileName).Replace(" ", "-");
+        string safeName = SanitiseUploadFileName(fileName);
         var (folderCat, prefix) = BuildStructuredPrefix(userId, orgId, isPublic, scope, category);
         string objectKey = $"{prefix}/{Guid.NewGuid():N}-{safeName}";
 
@@ -349,14 +445,15 @@ public class GoogleCloudFileStorageService : IFileStorageService
         if (!AllowedContentTypes.Contains(contentType))
             throw new InvalidOperationException($"Unsupported file content type '{contentType}'.");
 
+        string safeName = SanitiseUploadFileName(fileName);
         using var ms = new MemoryStream();
         await contentStream.CopyToAsync(ms, ct);
         if (ms.Length <= 0 || ms.Length > 50 * 1024 * 1024)
             throw new InvalidOperationException("File size must be between 1 byte and 50 MB.");
 
         byte[] bytes = ms.ToArray();
+        ValidateFileSignatureMagicBytes(bytes, contentType, safeName);
         string sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-        string safeName = Path.GetFileName(fileName).Replace(" ", "-");
         var (folderCat, prefix) = BuildStructuredPrefix(userId, orgId, isPublic, scope, category);
         string objectKey = $"{prefix}/{Guid.NewGuid():N}-{safeName}";
 
@@ -482,20 +579,59 @@ public class GoogleCloudFileStorageService : IFileStorageService
         return $"/api/v1/files/{file.Id}/private?exp={new DateTimeOffset(expires).ToUnixTimeSeconds()}&sig={sig[..24]}";
     }
 
+    public static string? TryExtractBucketObjectKey(string? rawKeyOrUrl, string bucketName)
+    {
+        if (string.IsNullOrWhiteSpace(rawKeyOrUrl))
+            return null;
+
+        string trimmed = rawKeyOrUrl.Trim();
+        if (!trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            return null;
+
+        // Path-style GCS URL: https://storage.googleapis.com/{bucket}/{objectKey}?X-Goog-...
+        if (uri.Host.Equals("storage.googleapis.com", StringComparison.OrdinalIgnoreCase) ||
+            uri.Host.Equals("storage.cloud.google.com", StringComparison.OrdinalIgnoreCase))
+        {
+            string path = uri.AbsolutePath.TrimStart('/');
+            string expectedPrefix = $"{bucketName}/";
+            if (path.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                string decoded = Uri.UnescapeDataString(path[expectedPrefix.Length..]);
+                return string.IsNullOrWhiteSpace(decoded) ? null : decoded;
+            }
+            return null;
+        }
+
+        // Virtual-hosted GCS URL: https://{bucket}.storage.googleapis.com/{objectKey}?X-Goog-...
+        if (uri.Host.Equals($"{bucketName}.storage.googleapis.com", StringComparison.OrdinalIgnoreCase))
+        {
+            string decoded = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/'));
+            return string.IsNullOrWhiteSpace(decoded) ? null : decoded;
+        }
+
+        // Non-GCS external URL (e.g. Unsplash placeholder)
+        return null;
+    }
+
     public async Task<string> SignObjectReadUrlAsync(string objectKey, int expiryMinutes = 60, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(objectKey)) return string.Empty;
         if (objectKey.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
             objectKey.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
         {
-            const string gcsPrefix = "https://storage.googleapis.com/";
-            if (!objectKey.StartsWith(gcsPrefix, StringComparison.OrdinalIgnoreCase) || objectKey.Contains("X-Goog-Signature="))
+            if (objectKey.Contains("X-Goog-Signature=", StringComparison.OrdinalIgnoreCase))
                 return objectKey;
 
-            string remainder = objectKey[gcsPrefix.Length..];
-            int slashIdx = remainder.IndexOf('/');
-            if (slashIdx > 0)
-                objectKey = remainder[(slashIdx + 1)..];
+            string? extracted = TryExtractBucketObjectKey(objectKey, BucketName);
+            if (string.IsNullOrWhiteSpace(extracted))
+                return objectKey;
+            objectKey = extracted;
         }
 
         var gcs = TryCreateGcsClients();
@@ -512,6 +648,75 @@ public class GoogleCloudFileStorageService : IFileStorageService
             reqTemplate,
             UrlSigner.Options.FromDuration(TimeSpan.FromMinutes(Math.Clamp(expiryMinutes, 5, 240))),
             ct);
+    }
+
+    public async Task<int> DeleteObjectsAsync(
+        IEnumerable<string> objectKeys,
+        IEnumerable<Guid>? deletedUserIds = null,
+        CancellationToken ct = default)
+    {
+        var gcs = TryCreateGcsClients();
+        if (gcs is null) return 0;
+
+        using var client = gcs.Value.Client;
+        int deletedCount = 0;
+        var exactKeys = new HashSet<string>(StringComparer.Ordinal);
+        var prefixesToSweep = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var raw in objectKeys ?? Array.Empty<string>())
+        {
+            string? resolved = TryExtractBucketObjectKey(raw, BucketName);
+            if (string.IsNullOrWhiteSpace(resolved))
+                continue;
+
+            if (resolved.EndsWith('/'))
+                prefixesToSweep.Add(resolved);
+            else
+                exactKeys.Add(resolved);
+        }
+
+        if (deletedUserIds is not null)
+        {
+            foreach (var uid in deletedUserIds.Distinct())
+            {
+                prefixesToSweep.Add($"personal/{uid:N}/");
+            }
+        }
+
+        foreach (var prefix in prefixesToSweep)
+        {
+            try
+            {
+                await foreach (var obj in client.ListObjectsAsync(BucketName, prefix).WithCancellation(ct))
+                {
+                    if (!string.IsNullOrWhiteSpace(obj.Name))
+                        exactKeys.Add(obj.Name);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Unable to list GCS prefix '{Prefix}' during object deletion.", prefix);
+            }
+        }
+
+        foreach (var objectKey in exactKeys)
+        {
+            try
+            {
+                await client.DeleteObjectAsync(BucketName, objectKey, cancellationToken: ct);
+                deletedCount++;
+            }
+            catch (Google.GoogleApiException ex) when (ex.HttpStatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                // Object already absent in bucket
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Warning deleting GCS object '{ObjectKey}'.", objectKey);
+            }
+        }
+
+        return deletedCount;
     }
 
     public async Task<object> GetStorageOverviewAsync(CancellationToken ct = default)

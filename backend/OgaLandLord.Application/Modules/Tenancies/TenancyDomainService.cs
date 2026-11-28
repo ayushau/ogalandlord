@@ -23,6 +23,16 @@ public sealed record RentOutApartmentResult(
     string AgreementShareUrl,
     bool EmailDispatched);
 
+public sealed record RegeneratedTenancyInvitationResult(
+    Guid TenancyId,
+    Guid PropertyId,
+    string PropertyName,
+    string UnitNumber,
+    string TenantEmail,
+    string InvitationCode,
+    DateTime ExpiresAtUtc,
+    bool EmailDispatched);
+
 public class TenancyDomainService
 {
     private readonly IAppDbContext _db;
@@ -51,10 +61,24 @@ public class TenancyDomainService
         _config = config;
     }
 
+    private static byte[] _shareSigningKeyBytes = SHA256.HashData(
+        Encoding.UTF8.GetBytes(
+            Environment.GetEnvironmentVariable("OGL_SHARE_SIGNING_KEY")
+            ?? "OgaLandLord-Super-Secure-JWT-Signing-Key-2026-Nigeria-PropTech!"));
+
+    public static void ConfigureShareSigningKey(string? secretKey)
+    {
+        if (!string.IsNullOrWhiteSpace(secretKey))
+        {
+            _shareSigningKeyBytes = SHA256.HashData(Encoding.UTF8.GetBytes($"ogl-share-hmac-v3:{secretKey.Trim()}"));
+        }
+    }
+
     public static string ComputeAgreementShareSignature(Guid agreementId, Guid tenancyId)
     {
-        byte[] bytes = Encoding.UTF8.GetBytes($"ogl-agr-share-v2:{agreementId:N}:{tenancyId:N}");
-        return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant()[..32];
+        byte[] payload = Encoding.UTF8.GetBytes($"ogl-agr-share-v3:{agreementId:N}:{tenancyId:N}");
+        byte[] mac = HMACSHA256.HashData(_shareSigningKeyBytes, payload);
+        return Convert.ToHexString(mac).ToLowerInvariant()[..32];
     }
 
     /// <summary>
@@ -101,6 +125,90 @@ public class TenancyDomainService
             activeStatuses.Contains(t.Status) &&
             t.StartDateUtc <= now &&
             t.EndDateUtc >= now, ct);
+    }
+
+    /// <summary>
+    /// Returns true only if the user currently has at least one consented, non-deactivated, active/ongoing tenancy.
+    /// </summary>
+    public static async Task<bool> UserHasActiveActivatedTenancyAsync(
+        IAppDbContext db,
+        Guid userId,
+        CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow;
+        var tenantIds = await db.Tenants.AsNoTracking()
+            .Where(t => t.UserId == userId && t.PortalConsentAccepted && t.IsEnabled)
+            .Select(t => t.Id)
+            .ToListAsync(ct);
+
+        if (tenantIds.Count == 0)
+            return false;
+
+        var activeStatuses = new[] { TenancyStatus.Active, TenancyStatus.ExpiringSoon };
+        var candidateTenancyIds = await db.Tenancies.AsNoTracking()
+            .Where(t => tenantIds.Contains(t.TenantId) && activeStatuses.Contains(t.Status) && t.EndDateUtc >= now)
+            .Select(t => t.Id)
+            .ToListAsync(ct);
+
+        if (candidateTenancyIds.Count == 0)
+            return false;
+
+        var invitations = await db.TenantInvitations.AsNoTracking()
+            .Where(i => i.DraftTenancyId != null && candidateTenancyIds.Contains(i.DraftTenancyId.Value))
+            .OrderByDescending(i => i.CreatedAtUtc)
+            .ToListAsync(ct);
+
+        foreach (var tid in candidateTenancyIds)
+        {
+            var latest = invitations.FirstOrDefault(i => i.DraftTenancyId == tid);
+            if (latest is null)
+                return true;
+            if (latest.IsUsed && !latest.IsDeactivated && (latest.AcceptedByUserId == null || latest.AcceptedByUserId == userId))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Returns true only if the specified tenancy is currently active, consented, and linked to the given tenant user.
+    /// </summary>
+    public static async Task<bool> IsTenancyActivatedForTenantUserAsync(
+        IAppDbContext db,
+        Guid tenancyId,
+        Guid userId,
+        CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow;
+        var tenancy = await db.Tenancies.AsNoTracking()
+            .FirstOrDefaultAsync(t => t.Id == tenancyId, ct);
+
+        if (tenancy is null)
+            return false;
+
+        if ((tenancy.Status != TenancyStatus.Active && tenancy.Status != TenancyStatus.ExpiringSoon) ||
+            tenancy.EndDateUtc < now)
+        {
+            return false;
+        }
+
+        bool isConsentedTenant = await db.Tenants.AsNoTracking().AnyAsync(
+            tn => tn.Id == tenancy.TenantId && tn.UserId == userId && tn.PortalConsentAccepted && tn.IsEnabled,
+            ct);
+        if (!isConsentedTenant)
+            return false;
+
+        var latestInv = await db.TenantInvitations.AsNoTracking()
+            .Where(i => i.DraftTenancyId == tenancy.Id)
+            .OrderByDescending(i => i.CreatedAtUtc)
+            .FirstOrDefaultAsync(ct);
+
+        if (latestInv is null)
+            return true;
+
+        return latestInv.IsUsed &&
+               !latestInv.IsDeactivated &&
+               (latestInv.AcceptedByUserId == null || latestInv.AcceptedByUserId == userId);
     }
 
     public async Task<(Tenant Tenant, Tenancy Tenancy, TenantInvitation Invitation, string RawOneTimeToken)> InviteTenantAndCreatePendingTenancyAsync(
@@ -160,6 +268,9 @@ public class TenancyDomainService
             RecordedByUserId = actorUserId
         });
 
+        // Persist parent Tenant & Tenancy first so PostgreSQL FK constraints on dependent tables are always satisfied
+        await _db.SaveChangesAsync(ct);
+
         // Create secure one-time-use expiring token (PRD §6.5: entering phone/email does NOT constitute consent!)
         string rawToken = $"OGL-INV-{_tokens.GenerateSecureRandomToken(18)}";
         string tokenHash = _tokens.ComputeSha256(rawToken);
@@ -187,56 +298,137 @@ public class TenancyDomainService
 
         if (_email is not null)
         {
-            var org = await _db.Organisations.AsNoTracking().FirstOrDefaultAsync(o => o.Id == orgId, ct);
-            var prop = await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == req.PropertyId, ct);
-            var unit = await _db.Units.AsNoTracking().FirstOrDefaultAsync(u => u.Id == req.UnitId, ct);
+            try
+            {
+                var org = await _db.Organisations.AsNoTracking().FirstOrDefaultAsync(o => o.Id == orgId, ct);
+                var prop = await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == req.PropertyId, ct);
+                var unit = await _db.Units.AsNoTracking().FirstOrDefaultAsync(u => u.Id == req.UnitId, ct);
+                string webBase = (_config?["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173").TrimEnd('/');
 
-            await _email.SendTemplatedEmailAsync(
-                tenant.Email,
-                $"OgaLandLord Tenancy Invitation — {prop?.Name} ({unit?.UnitNumber})",
-                "tenant-invitation.html",
-                new Dictionary<string, string>
-                {
-                    ["RecipientName"] = tenant.FullName,
-                    ["OrganisationName"] = org?.Name ?? "Your Landlord",
-                    ["PropertyAndUnit"] = $"{prop?.Name} — {unit?.UnitNumber}",
-                    ["FormattedRent"] = $"₦{tenancy.RentAmount:N2} ({tenancy.RentFrequency})",
-                    ["InvitationToken"] = rawToken,
-                    ["ExpiresAt"] = invitation.ExpiresAtUtc.ToString("dd MMM yyyy"),
-                    ["ActionUrl"] = "http://127.0.0.1:5173/accept-invitation"
-                }, ct);
+                await _email.SendTemplatedEmailAsync(
+                    tenant.Email,
+                    $"OgaLandLord Tenancy Invitation — {prop?.Name} ({unit?.UnitNumber})",
+                    "tenant-invitation.html",
+                    new Dictionary<string, string>
+                    {
+                        ["RecipientName"] = tenant.FullName,
+                        ["OrganisationName"] = org?.Name ?? "Your Landlord",
+                        ["PropertyAndUnit"] = $"{prop?.Name} — {unit?.UnitNumber}",
+                        ["FormattedRent"] = $"₦{tenancy.RentAmount:N2} ({tenancy.RentFrequency})",
+                        ["InvitationToken"] = rawToken,
+                        ["ExpiresAt"] = invitation.ExpiresAtUtc.ToString("dd MMM yyyy"),
+                        ["SignUpUrl"] = $"{webBase}/register?role=Tenant",
+                        ["SignInUrl"] = $"{webBase}/login",
+                        ["ActivateInvitationUrl"] = $"{webBase}/tenant?tab=activate-invitation",
+                        ["ActionUrl"] = $"{webBase}/accept-invitation?code={Uri.EscapeDataString(rawToken)}"
+                    }, ct);
+            }
+            catch
+            {
+                // Email delivery failures do not roll back persisted invitation records
+            }
         }
 
         return (tenant, tenancy, invitation, rawToken);
     }
 
+    public async Task<object> PreviewInvitationAsync(
+        string rawInvitationToken,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(rawInvitationToken))
+            throw new InvalidOperationException("Please enter your invitation code.");
+
+        var tokenHash = _tokens.ComputeSha256(rawInvitationToken.Trim());
+        var invitation = await _db.TenantInvitations.AsNoTracking()
+                             .FirstOrDefaultAsync(i => i.TokenHash == tokenHash, ct)
+                         ?? throw new InvalidOperationException("Invalid tenancy invitation code. Please check the code from your landlord and try again.");
+
+        if (invitation.IsDeactivated)
+            throw new InvalidOperationException("This tenancy invitation code has been deactivated by the landlord. Ask your landlord for the regenerated code.");
+
+        if (invitation.IsUsed)
+            throw new InvalidOperationException("This one-time tenancy invitation code has already been used.");
+
+        if (invitation.ExpiresAtUtc < DateTime.UtcNow)
+            throw new InvalidOperationException("This tenancy invitation code has expired. Ask your landlord to regenerate a fresh code.");
+
+        var tenancy = await _db.Tenancies.AsNoTracking()
+            .FirstOrDefaultAsync(t => t.Id == invitation.DraftTenancyId, ct)
+            ?? throw new InvalidOperationException("Linked tenancy record was not found.");
+
+        var prop = await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == tenancy.PropertyId, ct);
+        var unit = await _db.Units.AsNoTracking().FirstOrDefaultAsync(u => u.Id == tenancy.UnitId, ct);
+        var org = await _db.Organisations.AsNoTracking().FirstOrDefaultAsync(o => o.Id == tenancy.OrganisationId, ct);
+        var tenant = await _db.Tenants.AsNoTracking().FirstOrDefaultAsync(t => t.Id == tenancy.TenantId, ct);
+
+        return new
+        {
+            InvitationId = invitation.Id,
+            TenancyId = tenancy.Id,
+            LandlordName = org?.Name ?? "Landlord",
+            PropertyName = prop?.Name ?? "Property",
+            PropertyAddress = prop is null ? "" : $"{prop.StreetAddress}, {prop.Neighbourhood}, {prop.CityOrLga}, {prop.State}",
+            UnitNumber = unit?.UnitNumber ?? "",
+            Bedrooms = unit?.Bedrooms ?? 0,
+            TenantFullName = tenant?.FullName ?? "",
+            StartDateUtc = tenancy.StartDateUtc,
+            EndDateUtc = tenancy.EndDateUtc,
+            RentAmount = tenancy.RentAmount,
+            RentFrequency = tenancy.RentFrequency.ToString(),
+            ServiceChargeAmount = tenancy.ServiceChargeAmount,
+            SecurityDepositAmount = tenancy.SecurityDepositAmount,
+            ExpiresAtUtc = invitation.ExpiresAtUtc
+        };
+    }
+
     public async Task<Tenancy> AcceptInvitationExplicitConsentAsync(
         Guid acceptingUserId,
         string rawInvitationToken,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? logonUserEmail = null)
     {
         var tokenHash = _tokens.ComputeSha256(rawInvitationToken.Trim());
         var invitation = await _db.TenantInvitations.FirstOrDefaultAsync(i => i.TokenHash == tokenHash, ct)
                          ?? throw new InvalidOperationException("Invalid tenant invitation token.");
 
+        if (invitation.IsDeactivated)
+            throw new InvalidOperationException("This tenancy invitation code has been deactivated by the landlord. Ask your landlord for the regenerated invitation code.");
+
         if (invitation.IsUsed)
-            throw new InvalidOperationException("This one-time tenant invitation has already been used.");
+            throw new InvalidOperationException("This one-time tenant invitation has already been activated. Once activated, only the landlord can deactivate and regenerate an invitation code for the property.");
 
         if (invitation.ExpiresAtUtc < DateTime.UtcNow)
             throw new InvalidOperationException("This tenant invitation has expired. Ask your landlord to send a fresh invitation.");
 
+        var acceptingUser = await _db.Users.AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == acceptingUserId, ct);
+        string? resolvedLogonEmail = !string.IsNullOrWhiteSpace(acceptingUser?.Email)
+            ? acceptingUser.Email.Trim().ToLowerInvariant()
+            : (!string.IsNullOrWhiteSpace(logonUserEmail) ? logonUserEmail.Trim().ToLowerInvariant() : null);
+
         var tenant = await _db.Tenants.FirstAsync(t => t.Id == invitation.TenantId, ct);
+        string previousTenantEmail = tenant.Email;
         tenant.UserId = acceptingUserId;
+        if (!string.IsNullOrWhiteSpace(resolvedLogonEmail))
+        {
+            // Sync the landlord-created tenant email to the logged-in tenant's actual account email upon activation
+            tenant.Email = resolvedLogonEmail;
+            invitation.Email = resolvedLogonEmail;
+        }
         tenant.PortalConsentAccepted = true;
         tenant.PortalConsentAcceptedAtUtc = DateTime.UtcNow;
         tenant.ContactVerified = true;
 
+        var now = DateTime.UtcNow;
         var tenancy = await _db.Tenancies.FirstAsync(t => t.Id == invitation.DraftTenancyId, ct);
-        tenancy.Status = TenancyStatus.Active;
-        tenancy.UpdatedAtUtc = DateTime.UtcNow;
+        tenancy.Status = tenancy.EndDateUtc < now
+            ? TenancyStatus.Expired
+            : (tenancy.EndDateUtc <= now.AddDays(60) ? TenancyStatus.ExpiringSoon : TenancyStatus.Active);
+        tenancy.UpdatedAtUtc = now;
 
         invitation.IsUsed = true;
-        invitation.AcceptedAtUtc = DateTime.UtcNow;
+        invitation.AcceptedAtUtc = now;
         invitation.AcceptedByUserId = acceptingUserId;
         invitation.InvitationCodePreview = "[ACCEPTED-REDACTED]";
 
@@ -305,8 +497,50 @@ public class TenancyDomainService
             });
         }
 
-        _audit.EnqueueAudit("Tenancy.ActivatedByConsent", nameof(Tenancy), tenancy.Id.ToString(), tenancy.OrganisationId, acceptingUserId);
+        _audit.EnqueueAudit(
+            "Tenancy.ActivatedByConsent",
+            nameof(Tenancy),
+            tenancy.Id.ToString(),
+            tenancy.OrganisationId,
+            acceptingUserId,
+            new
+            {
+                summary = !string.Equals(previousTenantEmail, tenant.Email, StringComparison.OrdinalIgnoreCase)
+                    ? $"Activated tenancy for {tenant.FullName} and updated tenant email from '{previousTenantEmail}' to '{tenant.Email}'"
+                    : $"Activated tenancy for {tenant.FullName} ({tenant.Email})",
+                previousTenantEmail,
+                updatedTenantEmail = tenant.Email
+            });
         _audit.EnqueueOutboxEvent(EventRoutingKeys.TenancyActivated, tenancy.Id, tenancy.OrganisationId, acceptingUserId);
+
+        // Automatically enrol the newly activated tenant into any existing Landlord Portfolio or Building community chat rooms
+        var communityRooms = await _db.Conversations.AsNoTracking()
+            .Where(c => c.OrganisationId == tenancy.OrganisationId &&
+                        c.ConversationType == ConversationType.GroupChatroom &&
+                        (c.PropertyId == null || c.PropertyId == tenancy.PropertyId))
+            .Select(c => c.Id)
+            .ToListAsync(ct);
+
+        if (communityRooms.Count > 0)
+        {
+            var alreadyInRooms = (await _db.ConversationMembers.AsNoTracking()
+                .Where(m => communityRooms.Contains(m.ConversationId) && m.UserId == acceptingUserId)
+                .Select(m => m.ConversationId)
+                .ToListAsync(ct)).ToHashSet();
+
+            foreach (var roomId in communityRooms)
+            {
+                if (!alreadyInRooms.Contains(roomId))
+                {
+                    _db.ConversationMembers.Add(new Domain.Modules.Communications.ConversationMember
+                    {
+                        ConversationId = roomId,
+                        UserId = acceptingUserId,
+                        DisplayRole = "Resident"
+                    });
+                }
+            }
+        }
 
         await _db.SaveChangesAsync(ct);
 
@@ -338,14 +572,30 @@ public class TenancyDomainService
                 "Please ensure and confirm that rent, service charge, and all other applicable charges have been paid off-platform before creating this tenancy.");
         }
 
+        if (string.IsNullOrWhiteSpace(req.TenantFullName))
+            throw new InvalidOperationException("Tenant full name is required before creating a tenancy.");
+
+        if (string.IsNullOrWhiteSpace(req.TenantEmail) || !req.TenantEmail.Contains('@'))
+            throw new InvalidOperationException("Please enter a valid tenant email address so the invitation code and tenancy agreement link can be sent.");
+
+        if (string.IsNullOrWhiteSpace(req.TenantPhone) || req.TenantPhone.Trim().Length < 7)
+            throw new InvalidOperationException("Please enter a valid tenant phone number (for example, +2348012345678).");
+
+        if (req.RentAmount <= 0m)
+            throw new InvalidOperationException("Agreed rent amount must be greater than ₦0.");
+
+        if (req.SecurityDepositAmount < 0m || req.ServiceChargeAmount < 0m)
+            throw new InvalidOperationException("Service charge and caution deposit amounts cannot be negative.");
+
         var startUtc = DateTime.SpecifyKind(req.StartDateUtc, DateTimeKind.Utc);
         var endUtc = DateTime.SpecifyKind(req.EndDateUtc, DateTimeKind.Utc);
 
-        var org = await _db.Organisations.AsNoTracking().FirstOrDefaultAsync(o => o.Id == orgId, ct);
+        var org = await _db.Organisations.AsNoTracking().FirstOrDefaultAsync(o => o.Id == orgId, ct)
+                  ?? throw new InvalidOperationException("Active landlord organisation could not be found.");
         var prop = await _db.Properties.FirstOrDefaultAsync(p => p.Id == req.PropertyId && p.OrganisationId == orgId && !p.IsDeleted, ct)
-                   ?? throw new InvalidOperationException("Property not found.");
+                   ?? throw new InvalidOperationException("Selected property could not be found in your organisation.");
         var unit = await _db.Units.FirstOrDefaultAsync(u => u.Id == req.UnitId && u.PropertyId == prop.Id && u.OrganisationId == orgId && !u.IsDeleted, ct)
-                   ?? throw new InvalidOperationException("Apartment not found.");
+                   ?? throw new InvalidOperationException("Selected apartment could not be found under the chosen property.");
 
         if (endUtc > DateTime.UtcNow)
         {
@@ -458,6 +708,10 @@ public class TenancyDomainService
                 l.Status = ListingStatus.Paused;
         }
 
+        // Persist parent Tenant & Tenancy before inserting dependent Agreement / Finance / Invitation records
+        // so PostgreSQL FK constraints (e.g. FK_Agreements_Tenancies_TenancyId) are strictly honoured.
+        await _db.SaveChangesAsync(ct);
+
         // Record off-platform settled RentSchedule (zero portal payment balance)
         var schedule = new RentSchedule
         {
@@ -480,6 +734,8 @@ public class TenancyDomainService
                 OrganisationId = orgId,
                 TenancyId = tenancy.Id,
                 TenantId = tenant.Id,
+                PropertyId = prop.Id,
+                UnitId = unit.Id,
                 AmountHeld = tenancy.SecurityDepositAmount,
                 AmountRefunded = 0m,
                 Status = "Held (Off-Platform)"
@@ -593,6 +849,9 @@ public class TenancyDomainService
                     ["AgreementFileName"] = uploadedFile?.OriginalFileName ?? $"{resolvedAgreementTitle}.html",
                     ["AgreementUrl"] = agreementShareUrl,
                     ["AcceptInvitationUrl"] = acceptInvitationUrl,
+                    ["SignUpUrl"] = $"{webBase}/register?role=Tenant",
+                    ["SignInUrl"] = $"{webBase}/login",
+                    ["ActivateInvitationUrl"] = $"{webBase}/tenant?tab=activate-invitation",
                     ["ActionUrl"] = acceptInvitationUrl
                 },
                 ct);
@@ -605,9 +864,9 @@ public class TenancyDomainService
                 existingUser.Id, orgId,
                 "TenancyInvitationSent",
                 $"Tenancy Invitation — {prop.Name} ({unit.UnitNumber})",
-                $"Your landlord created a tenancy for {prop.Name} ({unit.UnitNumber}). Invitation Code: {invitationCode}. Check your email or enter your code to link your tenancy and view the agreement.",
+                $"Your landlord created a tenancy for {prop.Name} ({unit.UnitNumber}). Invitation Code: {invitationCode}. Sign in to your Tenant Portal and open Activate Invitation Code to link your tenancy.",
                 "New tenancy invitation & agreement available.",
-                $"/accept-invitation?code={Uri.EscapeDataString(invitationCode)}",
+                $"/tenant?tab=activate-invitation",
                 $"tenancy-rentout-{tenancy.Id}", ct);
         }
 
@@ -618,6 +877,242 @@ public class TenancyDomainService
             invitationCode,
             agreement,
             agreementShareUrl,
+            emailSent);
+    }
+
+    private async Task EnsureLandlordAuthorityForPropertyAsync(Guid orgId, Guid actorUserId, CancellationToken ct)
+    {
+        var org = await _db.Organisations.AsNoTracking().FirstOrDefaultAsync(o => o.Id == orgId, ct)
+                  ?? throw new InvalidOperationException("Landlord organisation not found.");
+
+        bool isLandlordOrStaff = org.OwnerUserId == actorUserId ||
+                                 await _db.UserOrganisationMemberships.AsNoTracking()
+                                     .AnyAsync(m => m.OrganisationId == orgId && m.UserId == actorUserId && m.IsActive, ct);
+
+        if (!isLandlordOrStaff)
+            throw new UnauthorizedAccessException("Only the landlord can deactivate or regenerate a tenancy invitation code for this property.");
+    }
+
+    /// <summary>
+    /// Landlord-only: Deactivates an active or pending invitation code on a property tenancy and unlinks portal consent
+    /// for that tenancy until the landlord regenerates a new code.
+    /// </summary>
+    public async Task<int> DeactivateTenancyInvitationAsync(
+        Guid orgId,
+        Guid tenancyId,
+        Guid actorUserId,
+        string? reason = null,
+        CancellationToken ct = default)
+    {
+        await EnsureLandlordAuthorityForPropertyAsync(orgId, actorUserId, ct);
+
+        var tenancy = await _db.Tenancies.FirstOrDefaultAsync(t => t.Id == tenancyId && t.OrganisationId == orgId, ct)
+                      ?? throw new KeyNotFoundException("Tenancy not found.");
+        var prop = await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == tenancy.PropertyId && p.OrganisationId == orgId, ct)
+                   ?? throw new KeyNotFoundException("Property not found.");
+        var unit = await _db.Units.AsNoTracking().FirstOrDefaultAsync(u => u.Id == tenancy.UnitId && u.OrganisationId == orgId, ct)
+                   ?? throw new KeyNotFoundException("Apartment unit not found.");
+        var tenant = await _db.Tenants.FirstOrDefaultAsync(tn => tn.Id == tenancy.TenantId && tn.OrganisationId == orgId, ct)
+                     ?? throw new KeyNotFoundException("Tenant record not found.");
+
+        var now = DateTime.UtcNow;
+        var invitations = await _db.TenantInvitations
+            .Where(i => i.OrganisationId == orgId && i.DraftTenancyId == tenancy.Id && !i.IsDeactivated)
+            .ToListAsync(ct);
+
+        foreach (var inv in invitations)
+        {
+            inv.IsDeactivated = true;
+            inv.DeactivatedAtUtc = now;
+            inv.DeactivatedByUserId = actorUserId;
+            inv.InvitationCodePreview = "[DEACTIVATED]";
+        }
+
+        bool hasOtherActiveTenancyInvitation = await _db.TenantInvitations.AsNoTracking()
+            .AnyAsync(i =>
+                i.OrganisationId == orgId &&
+                i.TenantId == tenant.Id &&
+                i.DraftTenancyId != tenancy.Id &&
+                i.IsUsed &&
+                !i.IsDeactivated, ct);
+
+        if (!hasOtherActiveTenancyInvitation)
+        {
+            tenant.PortalConsentAccepted = false;
+            tenant.PortalConsentAcceptedAtUtc = null;
+            tenant.UserId = null;
+        }
+
+        _audit.EnqueueAudit(
+            "TenantInvitation.Deactivated",
+            nameof(TenantInvitation),
+            tenancy.Id.ToString(),
+            orgId,
+            actorUserId,
+            new { summary = $"{tenant.FullName} — {prop.Name} ({unit.UnitNumber})", reason });
+
+        await _db.SaveChangesAsync(ct);
+        return invitations.Count;
+    }
+
+    /// <summary>
+    /// Landlord-only: Deactivates any existing (pending or already-activated) invitation code for the property tenancy,
+    /// generates a brand-new OGL-INV-... invitation code, and emails the tenant with Play Store + App Store links and
+    /// Sign-Up / Sign-In activation instructions.
+    /// </summary>
+    public async Task<RegeneratedTenancyInvitationResult> RegenerateTenancyInvitationAsync(
+        Guid orgId,
+        Guid tenancyId,
+        Guid actorUserId,
+        string? reason = null,
+        CancellationToken ct = default)
+    {
+        await EnsureLandlordAuthorityForPropertyAsync(orgId, actorUserId, ct);
+
+        var org = await _db.Organisations.AsNoTracking().FirstOrDefaultAsync(o => o.Id == orgId, ct);
+        var tenancy = await _db.Tenancies.FirstOrDefaultAsync(t => t.Id == tenancyId && t.OrganisationId == orgId, ct)
+                      ?? throw new KeyNotFoundException("Tenancy not found.");
+        var prop = await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == tenancy.PropertyId && p.OrganisationId == orgId, ct)
+                   ?? throw new KeyNotFoundException("Property not found.");
+        var unit = await _db.Units.AsNoTracking().FirstOrDefaultAsync(u => u.Id == tenancy.UnitId && u.OrganisationId == orgId, ct)
+                   ?? throw new KeyNotFoundException("Apartment unit not found.");
+        var tenant = await _db.Tenants.FirstOrDefaultAsync(tn => tn.Id == tenancy.TenantId && tn.OrganisationId == orgId, ct)
+                     ?? throw new KeyNotFoundException("Tenant record not found.");
+
+        var now = DateTime.UtcNow;
+        var priorInvitations = await _db.TenantInvitations
+            .Where(i => i.OrganisationId == orgId && i.DraftTenancyId == tenancy.Id && !i.IsDeactivated)
+            .ToListAsync(ct);
+
+        foreach (var prev in priorInvitations)
+        {
+            prev.IsDeactivated = true;
+            prev.DeactivatedAtUtc = now;
+            prev.DeactivatedByUserId = actorUserId;
+            prev.InvitationCodePreview = "[REPLACED]";
+        }
+
+        bool hasOtherActiveTenancyInvitation = await _db.TenantInvitations.AsNoTracking()
+            .AnyAsync(i =>
+                i.OrganisationId == orgId &&
+                i.TenantId == tenant.Id &&
+                i.DraftTenancyId != tenancy.Id &&
+                i.IsUsed &&
+                !i.IsDeactivated, ct);
+
+        if (!hasOtherActiveTenancyInvitation)
+        {
+            tenant.PortalConsentAccepted = false;
+            tenant.PortalConsentAcceptedAtUtc = null;
+            tenant.UserId = null;
+        }
+
+        string rawSuffix = _tokens.GenerateSecureRandomToken(10)
+            .Replace("-", "")
+            .Replace("_", "")
+            .ToUpperInvariant();
+        if (rawSuffix.Length > 10) rawSuffix = rawSuffix[..10];
+        string newCode = $"OGL-INV-{rawSuffix}";
+        string tokenHash = _tokens.ComputeSha256(newCode);
+
+        var newInvitation = new TenantInvitation
+        {
+            OrganisationId = orgId,
+            TenantId = tenant.Id,
+            PropertyId = prop.Id,
+            UnitId = unit.Id,
+            DraftTenancyId = tenancy.Id,
+            Email = tenant.Email,
+            PhoneNumber = tenant.PhoneNumber,
+            TokenHash = tokenHash,
+            InvitationCodePreview = newCode,
+            ExpiresAtUtc = now.AddDays(30),
+            InvitedByUserId = actorUserId
+        };
+        _db.TenantInvitations.Add(newInvitation);
+
+        _audit.EnqueueAudit(
+            "TenantInvitation.Regenerated",
+            nameof(TenantInvitation),
+            newInvitation.Id.ToString(),
+            orgId,
+            actorUserId,
+            new { summary = $"{tenant.FullName} — {prop.Name} ({unit.UnitNumber}) -> {newCode}", reason });
+
+        await _db.SaveChangesAsync(ct);
+
+        string webBase = (_config?["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173").TrimEnd('/');
+        string apiBase = (_config?["Backend:ApiBaseUrl"] ?? "http://localhost:5088/api/v1").TrimEnd('/');
+        string acceptInvitationUrl = $"{webBase}/accept-invitation?code={Uri.EscapeDataString(newCode)}";
+
+        var agreement = await _db.Agreements.AsNoTracking()
+            .OrderByDescending(a => a.UpdatedAtUtc)
+            .FirstOrDefaultAsync(a => a.TenancyId == tenancy.Id && a.OrganisationId == orgId, ct);
+
+        bool emailSent = false;
+        if (_email is not null)
+        {
+            if (agreement is not null)
+            {
+                string sig = ComputeAgreementShareSignature(agreement.Id, tenancy.Id);
+                string agreementShareUrl = $"{apiBase}/agreements/{agreement.Id}/shared?sig={sig}";
+                var (ok, _) = await _email.SendTemplatedEmailAsync(
+                    tenant.Email,
+                    $"Updated Tenancy Invitation Code — {prop.Name} ({unit.UnitNumber})",
+                    "tenancy-rented-invitation.html",
+                    new Dictionary<string, string>
+                    {
+                        ["RecipientName"] = tenant.FullName,
+                        ["OrganisationName"] = org?.Name ?? "Your Landlord",
+                        ["PropertyAndUnit"] = $"{prop.Name} — {unit.UnitNumber}",
+                        ["PropertyAddress"] = $"{prop.StreetAddress}, {prop.Neighbourhood}, {prop.CityOrLga}, {prop.State}",
+                        ["LeasePeriod"] = $"{tenancy.StartDateUtc:dd MMM yyyy} – {tenancy.EndDateUtc:dd MMM yyyy}",
+                        ["FormattedRent"] = $"₦{tenancy.RentAmount:N2} ({tenancy.RentFrequency})",
+                        ["InvitationToken"] = newCode,
+                        ["ExpiresAt"] = newInvitation.ExpiresAtUtc.ToString("dd MMM yyyy"),
+                        ["AgreementFileName"] = agreement.Title,
+                        ["AgreementUrl"] = agreementShareUrl,
+                        ["AcceptInvitationUrl"] = acceptInvitationUrl,
+                        ["SignUpUrl"] = $"{webBase}/register?role=Tenant",
+                        ["SignInUrl"] = $"{webBase}/login",
+                        ["ActivateInvitationUrl"] = $"{webBase}/tenant?tab=activate-invitation",
+                        ["ActionUrl"] = acceptInvitationUrl
+                    },
+                    ct);
+                emailSent = ok;
+            }
+            else
+            {
+                var (ok, _) = await _email.SendTemplatedEmailAsync(
+                    tenant.Email,
+                    $"Updated Tenancy Invitation Code — {prop.Name} ({unit.UnitNumber})",
+                    "tenant-invitation.html",
+                    new Dictionary<string, string>
+                    {
+                        ["RecipientName"] = tenant.FullName,
+                        ["OrganisationName"] = org?.Name ?? "Your Landlord",
+                        ["PropertyAndUnit"] = $"{prop.Name} — {unit.UnitNumber}",
+                        ["FormattedRent"] = $"₦{tenancy.RentAmount:N2} ({tenancy.RentFrequency})",
+                        ["InvitationToken"] = newCode,
+                        ["ExpiresAt"] = newInvitation.ExpiresAtUtc.ToString("dd MMM yyyy"),
+                        ["SignUpUrl"] = $"{webBase}/register?role=Tenant",
+                        ["SignInUrl"] = $"{webBase}/login",
+                        ["ActivateInvitationUrl"] = $"{webBase}/tenant?tab=activate-invitation",
+                        ["ActionUrl"] = acceptInvitationUrl
+                    },
+                    ct);
+                emailSent = ok;
+            }
+        }
+
+        return new RegeneratedTenancyInvitationResult(
+            tenancy.Id,
+            prop.Id,
+            prop.Name,
+            unit.UnitNumber,
+            tenant.Email,
+            newCode,
+            newInvitation.ExpiresAtUtc,
             emailSent);
     }
 

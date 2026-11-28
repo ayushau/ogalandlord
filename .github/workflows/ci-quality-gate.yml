@@ -1,0 +1,80 @@
+name: OgaLandLord Quality & Security Gate
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  backend-build-test-security:
+    name: Backend (.NET 10) Build, Vulnerability Scan & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Guard against committed private keys or local dev secrets
+        run: |
+          if git ls-files | grep -E '(Credentials/.*\.json$|appsettings\.Development\.json$|\.pfx$|\.pem$)'; then
+            echo "ERROR: Sensitive credential or local appsettings file is tracked in Git!"
+            exit 1
+          fi
+          if grep -RInE 'sk-proj-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN PRIVATE KEY-----' backend/ frontend/ mobile/ infrastructure/; then
+            echo "ERROR: High-confidence secret material detected in tracked source!"
+            exit 1
+          fi
+
+      - name: Restore dependencies
+        run: dotnet restore backend/OgaLandLord.sln
+
+      - name: Scan NuGet packages for known vulnerabilities
+        run: |
+          VULN_OUT=$(dotnet list backend/OgaLandLord.sln package --vulnerable --include-transitive)
+          echo "$VULN_OUT"
+          if echo "$VULN_OUT" | grep -qi "has the following vulnerable packages"; then
+            echo "ERROR: Vulnerable NuGet dependency detected!"
+            exit 1
+          fi
+
+      - name: Compile backend solution (Release)
+        run: dotnet build backend/OgaLandLord.sln -c Release --no-restore
+
+      - name: Execute automated xUnit test suite
+        run: dotnet test backend/OgaLandLord.Tests/OgaLandLord.Tests.csproj -c Release --no-build --verbosity normal
+
+  frontend-typecheck-audit-build:
+    name: Frontend (Web & Admin) Typecheck, Audit & Production Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install, audit, typecheck & build ogalandlord-web
+        working-directory: frontend/ogalandlord-web
+        run: |
+          npm ci
+          npm audit --omit=dev --audit-level=high
+          npm run typecheck
+          npm run build
+
+      - name: Install, audit, typecheck & build ogalandlord-admin
+        working-directory: frontend/ogalandlord-admin
+        run: |
+          npm ci
+          npm audit --omit=dev --audit-level=high
+          npm run typecheck
+          npm run build

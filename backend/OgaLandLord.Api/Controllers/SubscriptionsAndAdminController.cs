@@ -21,19 +21,22 @@ public class SubscriptionsAndAdminController : ControllerBase
     private readonly IAuditService _audit;
     private readonly OgaLandLord.Infrastructure.Connectors.ILiveConnectorWebScraperService? _liveScraper;
     private readonly IOandaExchangeRateService? _oandaFx;
+    private readonly IFileStorageService? _fileStorage;
 
     public SubscriptionsAndAdminController(
         IAppDbContext db,
         ICurrentUserContext currentUser,
         IAuditService audit,
         OgaLandLord.Infrastructure.Connectors.ILiveConnectorWebScraperService? liveScraper = null,
-        IOandaExchangeRateService? oandaFx = null)
+        IOandaExchangeRateService? oandaFx = null,
+        IFileStorageService? fileStorage = null)
     {
         _db = db;
         _currentUser = currentUser;
         _audit = audit;
         _liveScraper = liveScraper;
         _oandaFx = oandaFx;
+        _fileStorage = fileStorage;
     }
 
     [AllowAnonymous]
@@ -2309,10 +2312,60 @@ public class SubscriptionsAndAdminController : ControllerBase
 
         var openAiCatalog = new[]
         {
-            new { Provider = "OpenAI", ModelName = "gpt-5-nano", Label = "OpenAI · gpt-5-nano / gpt-nano (Default Landlord AI · Ultra-Fast)", InputCostPer1mUsd = 0.05m, OutputCostPer1mUsd = 0.40m },
-            new { Provider = "OpenAI", ModelName = "gpt-4o-mini", Label = "OpenAI · gpt-4o-mini (Fast & High Precision)", InputCostPer1mUsd = 0.15m, OutputCostPer1mUsd = 0.60m },
-            new { Provider = "OpenAI", ModelName = "gpt-4.1-mini", Label = "OpenAI · gpt-4.1-mini (Balanced Coding & Tooling)", InputCostPer1mUsd = 0.40m, OutputCostPer1mUsd = 1.60m },
-            new { Provider = "OpenAI", ModelName = "gpt-4o", Label = "OpenAI · gpt-4o (Flagship Multimodal)", InputCostPer1mUsd = 2.50m, OutputCostPer1mUsd = 10.00m }
+            new
+            {
+                Provider = "OpenAI",
+                ModelName = "gpt-5-nano",
+                Label = "OpenAI · gpt-5-nano / gpt-nano (Default Landlord AI · Web + Fast)",
+                InputCostPer1mUsd = 0.05m,
+                OutputCostPer1mUsd = 0.40m,
+                SupportsWebBrowsing = Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-5-nano")
+            },
+            new
+            {
+                Provider = "OpenAI",
+                ModelName = "gpt-5-mini",
+                Label = "OpenAI · gpt-5-mini (Deep Reasoning + Live Web Search)",
+                InputCostPer1mUsd = 0.25m,
+                OutputCostPer1mUsd = 2.00m,
+                SupportsWebBrowsing = Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-5-mini")
+            },
+            new
+            {
+                Provider = "OpenAI",
+                ModelName = "gpt-4o-mini",
+                Label = "OpenAI · gpt-4o-mini (Fast & High Precision + Web Search)",
+                InputCostPer1mUsd = 0.15m,
+                OutputCostPer1mUsd = 0.60m,
+                SupportsWebBrowsing = Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-4o-mini")
+            },
+            new
+            {
+                Provider = "OpenAI",
+                ModelName = "gpt-4.1-mini",
+                Label = "OpenAI · gpt-4.1-mini (Balanced Tooling + Web Search)",
+                InputCostPer1mUsd = 0.40m,
+                OutputCostPer1mUsd = 1.60m,
+                SupportsWebBrowsing = Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-4.1-mini")
+            },
+            new
+            {
+                Provider = "OpenAI",
+                ModelName = "gpt-4o",
+                Label = "OpenAI · gpt-4o (Flagship Multimodal + Web Search)",
+                InputCostPer1mUsd = 2.50m,
+                OutputCostPer1mUsd = 10.00m,
+                SupportsWebBrowsing = Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-4o")
+            },
+            new
+            {
+                Provider = "OpenAI",
+                ModelName = "gpt-4.1-nano",
+                Label = "OpenAI · gpt-4.1-nano (Ultra-Light · OgaLandLord DB Only — No Web)",
+                InputCostPer1mUsd = 0.10m,
+                OutputCostPer1mUsd = 0.40m,
+                SupportsWebBrowsing = Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-4.1-nano")
+            }
         };
 
         var ollamaNames = (ollamaModels.Count > 0 ? ollamaModels : new[] { "qwen3:8b", "qwen3.5:9b" })
@@ -2325,9 +2378,10 @@ public class SubscriptionsAndAdminController : ControllerBase
         {
             Provider = "Ollama",
             ModelName = m,
-            Label = $"Ollama Local · {m} ($0 API Token Cost)",
+            Label = $"Ollama Local · {m} ($0 API Token Cost · OgaLandLord DB Only)",
             InputCostPer1mUsd = 0.00m,
-            OutputCostPer1mUsd = 0.00m
+            OutputCostPer1mUsd = 0.00m,
+            SupportsWebBrowsing = false
         }).ToList();
 
         return Ok(new ApiEnvelope<object>(true, new
@@ -2338,6 +2392,7 @@ public class SubscriptionsAndAdminController : ControllerBase
             LandlordAiProvider = resolved.LandlordAiProvider,
             LandlordAiModel = resolved.LandlordAiModel,
             LandlordSelectionKey = resolved.LandlordSelectionKey,
+            LandlordSupportsWebBrowsing = Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing(resolved.LandlordAiProvider, resolved.LandlordAiModel),
             UsdToNgnExchangeRate = resolved.UsdToNgnExchangeRate,
             ExchangeRateSource = resolved.ExchangeRateSource,
             OandaDailyBid = resolved.OandaDailyBid,
@@ -2346,6 +2401,7 @@ public class SubscriptionsAndAdminController : ControllerBase
             ExchangeRateLastSyncedAtUtc = resolved.ExchangeRateLastSyncedAtUtc,
             TenantPricePerCreditNgn = resolved.TenantPricePerCreditNgn,
             TenantMinCreditPurchase = resolved.TenantMinCreditPurchase,
+            TenantAiProfitMarginPercent = resolved.TenantAiProfitMarginPercent,
             InputTokensPerCredit = Domain.Modules.AI.AiCreditCalculator.InputTokensPerCredit,
             OutputTokensPerCredit = Domain.Modules.AI.AiCreditCalculator.OutputTokensPerCredit,
             OutputToInputWeight = Domain.Modules.AI.AiCreditCalculator.OutputToInputWeight,
@@ -2367,6 +2423,8 @@ public class SubscriptionsAndAdminController : ControllerBase
             throw new InvalidOperationException("Price per AI credit (NGN) must be greater than zero.");
         if (req.MinCreditPurchase <= 0m)
             throw new InvalidOperationException("Minimum credit purchase quantity must be greater than zero.");
+        if (req.ProfitMarginPercent.HasValue && req.ProfitMarginPercent.Value <= 0m)
+            throw new InvalidOperationException("Provider profit margin (%) must be greater than zero.");
 
         var settings = await _db.PlatformRuntimeSettings
             .OrderByDescending(x => x.UpdatedAtUtc)
@@ -2385,12 +2443,20 @@ public class SubscriptionsAndAdminController : ControllerBase
 
         settings.TenantPricePerCreditNgn = decimal.Round(req.PricePerCreditNgn, 2);
         settings.TenantMinCreditPurchase = decimal.Round(req.MinCreditPurchase, 2);
+        if (req.ProfitMarginPercent.HasValue)
+        {
+            settings.TenantAiProfitMarginPercent = decimal.Round(req.ProfitMarginPercent.Value, 2);
+        }
+        else if (settings.TenantAiProfitMarginPercent <= 0m)
+        {
+            settings.TenantAiProfitMarginPercent = Domain.Modules.AI.AiCreditCalculator.DefaultTenantProfitMarginPercent;
+        }
         settings.UpdatedByUserId = _currentUser.UserId;
 
         _audit.EnqueueAudit("Platform.TenantAiCreditPricingUpdated", "AI", settings.Id.ToString(), null, _currentUser.UserId,
             new
             {
-                summary = $"Updated Tenant AI Credit price to ₦{settings.TenantPricePerCreditNgn:N2}/credit (1,000 in / 250 out tokens, min {settings.TenantMinCreditPurchase:N0} credits)"
+                summary = $"Updated Tenant AI Pricing: Margin {settings.TenantAiProfitMarginPercent:N2}%, Credit price ₦{settings.TenantPricePerCreditNgn:N2}/credit (min {settings.TenantMinCreditPurchase:N0} credits)"
             });
 
         await _db.SaveChangesAsync(ct);
@@ -2401,11 +2467,12 @@ public class SubscriptionsAndAdminController : ControllerBase
             {
                 PricePerCreditNgn = settings.TenantPricePerCreditNgn,
                 MinCreditPurchase = settings.TenantMinCreditPurchase,
+                ProfitMarginPercent = settings.TenantAiProfitMarginPercent,
                 InputTokensPerCredit = Domain.Modules.AI.AiCreditCalculator.InputTokensPerCredit,
                 OutputTokensPerCredit = Domain.Modules.AI.AiCreditCalculator.OutputTokensPerCredit,
                 OutputToInputWeight = Domain.Modules.AI.AiCreditCalculator.OutputToInputWeight
             },
-            $"Updated Tenant AI Credit rate to ₦{settings.TenantPricePerCreditNgn:N2} per credit (1,000 input / 250 output tokens)."));
+            $"Updated Tenant AI Profit Margin to {settings.TenantAiProfitMarginPercent:N2}% and Credit rate to ₦{settings.TenantPricePerCreditNgn:N2}/credit."));
     }
 
     [Authorize]
@@ -2560,6 +2627,16 @@ public class SubscriptionsAndAdminController : ControllerBase
         {
             settings.TenantMinCreditPurchase = decimal.Round(req.TenantMinCreditPurchase.Value, 2);
         }
+        if (req.TenantAiProfitMarginPercent.HasValue)
+        {
+            if (req.TenantAiProfitMarginPercent.Value <= 0m)
+                throw new InvalidOperationException("Provider profit margin (%) must be greater than zero.");
+            settings.TenantAiProfitMarginPercent = decimal.Round(req.TenantAiProfitMarginPercent.Value, 2);
+        }
+        else if (settings.TenantAiProfitMarginPercent <= 0m)
+        {
+            settings.TenantAiProfitMarginPercent = Domain.Modules.AI.AiCreditCalculator.DefaultTenantProfitMarginPercent;
+        }
 
         decimal cleanRate = settings.UsdToNgnExchangeRate;
         settings.UpdatedByUserId = _currentUser.UserId;
@@ -2638,6 +2715,7 @@ public class SubscriptionsAndAdminController : ControllerBase
                 LandlordAiProvider = settings.LandlordAiProvider,
                 LandlordAiModel = settings.LandlordAiModel,
                 LandlordSelectionKey = settings.LandlordLlmSelectionKey,
+                LandlordSupportsWebBrowsing = Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing(settings.LandlordAiProvider, settings.LandlordAiModel),
                 UsdToNgnExchangeRate = settings.UsdToNgnExchangeRate,
                 ExchangeRateSource = settings.ExchangeRateSource,
                 OandaDailyBid = settings.OandaDailyBid,
@@ -2645,9 +2723,10 @@ public class SubscriptionsAndAdminController : ControllerBase
                 OandaRateDate = settings.OandaRateDate,
                 ExchangeRateLastSyncedAtUtc = settings.ExchangeRateLastSyncedAtUtc,
                 TenantPricePerCreditNgn = settings.TenantPricePerCreditNgn,
-                TenantMinCreditPurchase = settings.TenantMinCreditPurchase
+                TenantMinCreditPurchase = settings.TenantMinCreditPurchase,
+                TenantAiProfitMarginPercent = settings.TenantAiProfitMarginPercent
             },
-            $"Persisted Tenant AI '{cleanProvider} · {cleanModel}', Landlord AI '{llProv} · {llMdl}', credit rate ₦{settings.TenantPricePerCreditNgn:N2}/cr, and OANDA rate ₦{cleanRate:N2}/$1."));
+            $"Persisted Tenant AI '{cleanProvider} · {cleanModel}', Landlord AI '{llProv} · {llMdl}', margin {settings.TenantAiProfitMarginPercent:N2}%, credit rate ₦{settings.TenantPricePerCreditNgn:N2}/cr, and OANDA rate ₦{cleanRate:N2}/$1."));
     }
 
     [Authorize]
@@ -3100,6 +3179,7 @@ public class SubscriptionsAndAdminController : ControllerBase
         decimal CreditsUsed,
         decimal? CreditsBalanceAfter,
         decimal PricePerCreditNgn,
+        decimal ProfitMarginPercent,
         decimal ChargedAmountNgn,
         decimal ChargedAmountUsd,
         decimal InputCostPer1kUsd,
@@ -3298,19 +3378,29 @@ public class SubscriptionsAndAdminController : ControllerBase
             decimal inRate1mNgn = isOllama ? 0m : decimal.Round(inRate1mUsd * calc.UsdToNgnRate, 2);
             decimal outRate1mNgn = isOllama ? 0m : decimal.Round(outRate1mUsd * calc.UsdToNgnRate, 2);
 
-            var (calcWeighted, calcCredits) = Domain.Modules.AI.AiCreditCalculator.CalculateCreditsFromTokens(pTokens, cTokens);
-            int weightedTokens = u?.WeightedTokens > 0 ? u.WeightedTokens : calcWeighted;
+            var calcEcon = Domain.Modules.AI.AiCreditCalculator.CalculateTenantCallEconomics(
+                pTokens,
+                cTokens,
+                u?.PricePerCreditNgn > 0m ? u.PricePerCreditNgn : persistedAi.TenantPricePerCreditNgn,
+                costUsd,
+                costNgn,
+                calc.UsdToNgnRate > 0m ? calc.UsdToNgnRate : fxRate,
+                u?.ProfitMarginPercent > 0m ? u.ProfitMarginPercent : persistedAi.TenantAiProfitMarginPercent);
+            int weightedTokens = u?.WeightedTokens > 0 ? u.WeightedTokens : calcEcon.WeightedTokens;
             bool isTenantReq = string.Equals(reqType, "Tenant", StringComparison.OrdinalIgnoreCase);
-            decimal creditsUsed = isTenantReq
-                ? (u?.CreditsUsed > 0m ? u.CreditsUsed : calcCredits)
-                : 0m;
-            decimal? creditsBalanceAfter = isTenantReq ? u?.CreditsBalanceAfter : null;
             decimal unitCreditPrice = isTenantReq
                 ? (u?.PricePerCreditNgn > 0m ? u.PricePerCreditNgn : persistedAi.TenantPricePerCreditNgn)
                 : 0m;
-            decimal chargedNgn = isTenantReq
-                ? (u?.ChargedAmountNgn > 0m ? u.ChargedAmountNgn : decimal.Round(creditsUsed * unitCreditPrice, 4))
+            decimal appliedMarginPct = isTenantReq
+                ? (u?.ProfitMarginPercent > 0m ? u.ProfitMarginPercent : persistedAi.TenantAiProfitMarginPercent)
                 : 0m;
+            decimal chargedNgn = isTenantReq
+                ? (u is not null && u.ChargedAmountNgn > 0m ? u.ChargedAmountNgn : calcEcon.ChargedAmountNgn)
+                : 0m;
+            decimal creditsUsed = isTenantReq
+                ? (u is not null && u.CreditsUsed > 0m ? u.CreditsUsed : calcEcon.CreditsUsed)
+                : 0m;
+            decimal? creditsBalanceAfter = isTenantReq ? u?.CreditsBalanceAfter : null;
             decimal chargedUsd = isTenantReq
                 ? decimal.Round(chargedNgn / (calc.UsdToNgnRate > 0m ? calc.UsdToNgnRate : fxRate), 6)
                 : 0m;
@@ -3337,6 +3427,7 @@ public class SubscriptionsAndAdminController : ControllerBase
                 creditsUsed,
                 creditsBalanceAfter,
                 unitCreditPrice,
+                appliedMarginPct,
                 chargedNgn,
                 chargedUsd,
                 inRate1k,
@@ -3530,6 +3621,7 @@ public class SubscriptionsAndAdminController : ControllerBase
             ToUtc = effectiveTo,
             UsdToNgnRate = fxRate,
             TenantPricePerCreditNgn = persistedSettings.TenantPricePerCreditNgn,
+            TenantAiProfitMarginPercent = persistedSettings.TenantAiProfitMarginPercent,
             TotalRequests = items.Count,
             PromptTokens = items.Sum(x => (long)x.PromptTokens),
             CompletionTokens = items.Sum(x => (long)x.CompletionTokens),
@@ -3557,6 +3649,217 @@ public class SubscriptionsAndAdminController : ControllerBase
     }
 
     [Authorize]
+    [HttpGet("admin/ai-profit")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetAdminAiProfitReport(
+        [FromQuery] DateTime? fromUtc = null,
+        [FromQuery] DateTime? toUtc = null,
+        [FromQuery] int? days = 30,
+        [FromQuery] string? provider = null,
+        [FromQuery] string? domain = null,
+        CancellationToken ct = default)
+    {
+        RequireAdmin();
+        var (effectiveFrom, effectiveTo, fxRate, allItems) = await BuildEnrichedAiTelemetryAsync(
+            fromUtc, toUtc, days, audience: null, model: null, usdToNgnRate: null, ct: ct);
+
+        var persistedSettings = await OgaLandLord.Application.Modules.AI.GroundedAIOrchestrator
+            .ResolvePlatformAiSettingsStaticAsync(_db, null, ct);
+
+        var tenantItems = allItems
+            .Where(x => string.Equals(x.RequestorType, "Tenant", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var nonTenantItems = allItems
+            .Where(x => !string.Equals(x.RequestorType, "Tenant", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (!string.IsNullOrWhiteSpace(provider) && !string.Equals(provider, "all", StringComparison.OrdinalIgnoreCase))
+        {
+            tenantItems = tenantItems
+                .Where(x => x.Provider.Contains(provider.Trim(), StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
+        if (!string.IsNullOrWhiteSpace(domain) && !string.Equals(domain, "all", StringComparison.OrdinalIgnoreCase))
+        {
+            tenantItems = tenantItems
+                .Where(x => string.Equals(x.AssistantDomain, domain.Trim(), StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
+
+        decimal tenantSpendNgn = decimal.Round(tenantItems.Sum(x => x.EstimatedCostNgn), 4);
+        decimal tenantSpendUsd = decimal.Round(tenantItems.Sum(x => x.EstimatedCostUsd), 6);
+        decimal totalChargedNgn = decimal.Round(tenantItems.Sum(x => x.ChargedAmountNgn), 4);
+        decimal totalChargedUsd = decimal.Round(tenantItems.Sum(x => x.ChargedAmountUsd), 6);
+        decimal totalCreditsDeducted = decimal.Round(tenantItems.Sum(x => x.CreditsUsed), 4);
+        decimal grossTenantProfitNgn = decimal.Round(tenantItems.Sum(x => x.ProfitNgn), 4);
+        decimal grossTenantProfitUsd = decimal.Round(tenantItems.Sum(x => x.ProfitUsd), 6);
+
+        decimal landlordAndSystemSpendNgn = decimal.Round(nonTenantItems.Sum(x => x.EstimatedCostNgn), 4);
+        decimal landlordAndSystemSpendUsd = decimal.Round(nonTenantItems.Sum(x => x.EstimatedCostUsd), 6);
+        decimal netPlatformProfitNgn = decimal.Round(grossTenantProfitNgn - landlordAndSystemSpendNgn, 4);
+        decimal netPlatformProfitUsd = decimal.Round(grossTenantProfitUsd - landlordAndSystemSpendUsd, 6);
+
+        var purchaseQuery = _db.TenantAiCreditPurchases.AsNoTracking()
+            .Where(p => p.PaymentStatus == Domain.Common.PaymentStatus.Verified);
+        if (effectiveFrom.HasValue)
+            purchaseQuery = purchaseQuery.Where(p => p.CreatedAtUtc >= effectiveFrom.Value);
+        purchaseQuery = purchaseQuery.Where(p => p.CreatedAtUtc <= effectiveTo);
+
+        var verifiedPurchases = await purchaseQuery.ToListAsync(ct);
+        decimal verifiedPurchasesNgn = decimal.Round(verifiedPurchases.Sum(p => p.AmountPaidNgn), 2);
+        decimal verifiedCreditsSold = decimal.Round(verifiedPurchases.Sum(p => p.CreditsPurchased), 4);
+        decimal outstandingWalletCredits = decimal.Round(
+            await _db.TenantAiCreditWallets.AsNoTracking().SumAsync(w => (decimal?)w.BalanceCredits, ct) ?? 0m,
+            4);
+
+        var tenantUserIds = tenantItems.Where(x => x.UserId != Guid.Empty).Select(x => x.UserId).Distinct().ToList();
+        var walletMap = tenantUserIds.Count == 0
+            ? new Dictionary<Guid, decimal>()
+            : await _db.TenantAiCreditWallets.AsNoTracking()
+                .Where(w => tenantUserIds.Contains(w.UserId))
+                .ToDictionaryAsync(w => w.UserId, w => w.BalanceCredits, ct);
+
+        var providerModelBreakdown = tenantItems
+            .GroupBy(x => new { x.Provider, x.ModelUsed })
+            .Select(g => new
+            {
+                g.Key.Provider,
+                g.Key.ModelUsed,
+                RequestsCount = g.Count(),
+                ProviderSpendNgn = decimal.Round(g.Sum(x => x.EstimatedCostNgn), 4),
+                ProviderSpendUsd = decimal.Round(g.Sum(x => x.EstimatedCostUsd), 6),
+                ChargedAmountNgn = decimal.Round(g.Sum(x => x.ChargedAmountNgn), 4),
+                CreditsDeducted = decimal.Round(g.Sum(x => x.CreditsUsed), 4),
+                ProfitNgn = decimal.Round(g.Sum(x => x.ProfitNgn), 4),
+                ProfitUsd = decimal.Round(g.Sum(x => x.ProfitUsd), 6)
+            })
+            .OrderByDescending(x => x.ProfitNgn)
+            .ToList();
+
+        var domainBreakdown = tenantItems
+            .GroupBy(x => x.AssistantDomain)
+            .Select(g => new
+            {
+                AssistantDomain = g.Key,
+                RequestsCount = g.Count(),
+                ProviderSpendNgn = decimal.Round(g.Sum(x => x.EstimatedCostNgn), 4),
+                ChargedAmountNgn = decimal.Round(g.Sum(x => x.ChargedAmountNgn), 4),
+                CreditsDeducted = decimal.Round(g.Sum(x => x.CreditsUsed), 4),
+                ProfitNgn = decimal.Round(g.Sum(x => x.ProfitNgn), 4)
+            })
+            .OrderByDescending(x => x.ProfitNgn)
+            .ToList();
+
+        var tenantProfitLeaderboard = tenantItems
+            .GroupBy(x => new { x.UserId, x.RequestorName, x.RequestorEmail })
+            .Select(g => new
+            {
+                g.Key.UserId,
+                g.Key.RequestorName,
+                g.Key.RequestorEmail,
+                RequestsCount = g.Count(),
+                ProviderSpendNgn = decimal.Round(g.Sum(x => x.EstimatedCostNgn), 4),
+                ChargedAmountNgn = decimal.Round(g.Sum(x => x.ChargedAmountNgn), 4),
+                CreditsDeducted = decimal.Round(g.Sum(x => x.CreditsUsed), 4),
+                CurrentCreditBalance = g.Key.UserId != Guid.Empty ? walletMap.GetValueOrDefault(g.Key.UserId, 0m) : 0m,
+                ProfitNgn = decimal.Round(g.Sum(x => x.ProfitNgn), 4),
+                ProfitUsd = decimal.Round(g.Sum(x => x.ProfitUsd), 6)
+            })
+            .OrderByDescending(x => x.ProfitNgn)
+            .ToList();
+
+        var dailyProfitSeries = tenantItems
+            .GroupBy(x => x.CreatedAtUtc.Date)
+            .OrderBy(g => g.Key)
+            .Select(g => new
+            {
+                Date = g.Key.ToString("yyyy-MM-dd"),
+                Requests = g.Count(),
+                ProviderSpendNgn = decimal.Round(g.Sum(x => x.EstimatedCostNgn), 4),
+                ChargedNgn = decimal.Round(g.Sum(x => x.ChargedAmountNgn), 4),
+                CreditsDeducted = decimal.Round(g.Sum(x => x.CreditsUsed), 4),
+                ProfitNgn = decimal.Round(g.Sum(x => x.ProfitNgn), 4)
+            })
+            .ToList();
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            PricingConfig = new
+            {
+                persistedSettings.ActiveAiProvider,
+                persistedSettings.ActiveAiModel,
+                persistedSettings.TenantAiProfitMarginPercent,
+                persistedSettings.TenantPricePerCreditNgn,
+                persistedSettings.TenantMinCreditPurchase,
+                UsdToNgnExchangeRate = fxRate,
+                persistedSettings.ExchangeRateSource
+            },
+            Kpis = new
+            {
+                FromUtc = effectiveFrom,
+                ToUtc = effectiveTo,
+                TenantRequestsCount = tenantItems.Count,
+                ProviderSpendNgn = tenantSpendNgn,
+                ProviderSpendUsd = tenantSpendUsd,
+                TotalChargedNgn = totalChargedNgn,
+                TotalChargedUsd = totalChargedUsd,
+                TotalCreditsDeducted = totalCreditsDeducted,
+                GrossTenantAiProfitNgn = grossTenantProfitNgn,
+                GrossTenantAiProfitUsd = grossTenantProfitUsd,
+                LandlordAndSystemSpendNgn = landlordAndSystemSpendNgn,
+                LandlordAndSystemSpendUsd = landlordAndSystemSpendUsd,
+                NetPlatformAiProfitNgn = netPlatformProfitNgn,
+                NetPlatformAiProfitUsd = netPlatformProfitUsd,
+                VerifiedCreditPurchasesNgn = verifiedPurchasesNgn,
+                VerifiedCreditsSold = verifiedCreditsSold,
+                OutstandingTenantWalletCredits = outstandingWalletCredits
+            },
+            ProviderModelBreakdown = providerModelBreakdown,
+            DomainBreakdown = domainBreakdown,
+            TenantProfitLeaderboard = tenantProfitLeaderboard,
+            DailyProfitSeries = dailyProfitSeries,
+            RequestProfitLedger = tenantItems.Take(500).ToList()
+        }));
+    }
+
+    [Authorize]
+    [HttpGet("admin/ai-profit/export-csv")]
+    public async Task<IActionResult> ExportAdminAiProfitCsv(
+        [FromQuery] DateTime? fromUtc = null,
+        [FromQuery] DateTime? toUtc = null,
+        [FromQuery] int? days = 30,
+        [FromQuery] string? provider = null,
+        [FromQuery] string? domain = null,
+        CancellationToken ct = default)
+    {
+        RequireAdmin();
+        var (_, _, _, allItems) = await BuildEnrichedAiTelemetryAsync(
+            fromUtc, toUtc, days, audience: "Tenant", model: null, usdToNgnRate: null, ct: ct);
+
+        if (!string.IsNullOrWhiteSpace(provider) && !string.Equals(provider, "all", StringComparison.OrdinalIgnoreCase))
+            allItems = allItems.Where(x => x.Provider.Contains(provider.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+        if (!string.IsNullOrWhiteSpace(domain) && !string.Equals(domain, "all", StringComparison.OrdinalIgnoreCase))
+            allItems = allItems.Where(x => string.Equals(x.AssistantDomain, domain.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+
+        static string Csv(string? s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            string escaped = s.Replace("\"", "\"\"");
+            if (escaped.Length > 0 && (escaped[0] is '=' or '+' or '-' or '@' or '\t' or '\r'))
+                escaped = $"'{escaped}";
+            return $"\"{escaped}\"";
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine("RequestDateUtc,TimestampUtc,TenantName,TenantEmail,Feature,Provider,ModelUsed,ProviderSpendNgn,ProviderSpendUsd,ProfitMarginPercent,ChargedAmountNgn,PricePerCreditNgn,CreditsDeducted,BalanceAfterCredits,NetProfitNgn,NetProfitUsd");
+        foreach (var r in allItems)
+        {
+            sb.AppendLine($"{r.RequestDateUtc},{r.CreatedAtUtc:O},{Csv(r.RequestorName)},{Csv(r.RequestorEmail)},{Csv(r.AssistantDomain)},{Csv(r.Provider)},{Csv(r.ModelUsed)},{r.EstimatedCostNgn:0.0000},{r.EstimatedCostUsd:0.000000},{r.ProfitMarginPercent:0.00},{r.ChargedAmountNgn:0.0000},{r.PricePerCreditNgn:0.00},{r.CreditsUsed:0.0000},{r.CreditsBalanceAfter?.ToString("0.0000") ?? ""},{r.ProfitNgn:0.0000},{r.ProfitUsd:0.000000}");
+        }
+
+        return File(Encoding.UTF8.GetBytes(sb.ToString()), "text/csv", $"ogalandlord-ai-profit-{DateTime.UtcNow:yyyy-MM-dd}.csv");
+    }
+
+    [Authorize]
     [HttpGet("admin/ai-usage/export-csv")]
     public async Task<IActionResult> ExportAiUsageReportCsv(
         [FromQuery] DateTime? fromUtc = null,
@@ -3572,8 +3875,14 @@ public class SubscriptionsAndAdminController : ControllerBase
         var (_, _, _, items) = await BuildEnrichedAiTelemetryAsync(
             fromUtc, toUtc, days, audience, model, usdToNgnRate, ct);
 
-        static string Csv(string? s) =>
-            string.IsNullOrEmpty(s) ? "" : $"\"{s.Replace("\"", "\"\"")}\"";
+        static string Csv(string? s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            string escaped = s.Replace("\"", "\"\"");
+            if (escaped.Length > 0 && (escaped[0] is '=' or '+' or '-' or '@' or '\t' or '\r'))
+                escaped = $"'{escaped}";
+            return $"\"{escaped}\"";
+        }
 
         var sb = new StringBuilder();
         if (string.Equals(mode, "requests", StringComparison.OrdinalIgnoreCase))
@@ -3625,12 +3934,486 @@ public class SubscriptionsAndAdminController : ControllerBase
 
     [Authorize]
     [HttpGet("admin/audit-logs")]
-    public async Task<ActionResult<ApiEnvelope<object>>> GetAuditAndSecurityLogs(CancellationToken ct)
+    public async Task<ActionResult<ApiEnvelope<object>>> GetAuditAndSecurityLogs(
+        [FromQuery] string? module = null,
+        [FromQuery] string? user = null,
+        [FromQuery] DateTime? fromUtc = null,
+        [FromQuery] DateTime? toUtc = null,
+        [FromQuery] int limit = 500,
+        CancellationToken ct = default)
     {
         RequireAdmin();
-        var audits = await _db.AuditLogs.AsNoTracking().OrderByDescending(a => a.CreatedAtUtc).Take(100).ToListAsync(ct);
-        var security = await _db.SecurityEvents.AsNoTracking().OrderByDescending(s => s.CreatedAtUtc).Take(100).ToListAsync(ct);
-        var outbox = await _db.OutboxMessages.AsNoTracking().OrderByDescending(o => o.CreatedAtUtc).Take(50).ToListAsync(ct);
-        return Ok(new ApiEnvelope<object>(true, new { AuditLogs = audits, SecurityEvents = security, OutboxMessages = outbox }));
+        limit = Math.Clamp(limit, 25, 2000);
+
+        DateTime? normalizedFrom = fromUtc.HasValue
+            ? DateTime.SpecifyKind(fromUtc.Value, DateTimeKind.Utc)
+            : null;
+        DateTime? normalizedTo = toUtc.HasValue
+            ? (toUtc.Value.TimeOfDay == TimeSpan.Zero
+                ? DateTime.SpecifyKind(toUtc.Value.Date.AddDays(1).AddTicks(-1), DateTimeKind.Utc)
+                : DateTime.SpecifyKind(toUtc.Value, DateTimeKind.Utc))
+            : null;
+
+        var rawAuditsQuery = _db.AuditLogs.AsNoTracking().AsQueryable();
+        if (normalizedFrom.HasValue)
+            rawAuditsQuery = rawAuditsQuery.Where(a => a.CreatedAtUtc >= normalizedFrom.Value);
+        if (normalizedTo.HasValue)
+            rawAuditsQuery = rawAuditsQuery.Where(a => a.CreatedAtUtc <= normalizedTo.Value);
+
+        var rawAudits = await rawAuditsQuery
+            .OrderByDescending(a => a.CreatedAtUtc)
+            .Take(limit)
+            .ToListAsync(ct);
+
+        var allUsers = await _db.Users.AsNoTracking().ToListAsync(ct);
+        var allProfiles = await _db.UserProfiles.AsNoTracking().ToDictionaryAsync(p => p.UserId, ct);
+        var orgNames = await _db.Organisations.AsNoTracking().ToDictionaryAsync(o => o.Id, o => o.Name, ct);
+        var usersById = allUsers.ToDictionary(u => u.Id);
+
+        var enrichedAll = rawAudits.Select(a =>
+        {
+            string mod = AuditLogHumaniser.ResolveModule(a.Action, a.EntityType);
+            var (cat, summary) = AuditLogHumaniser.Humanise(a.Action, a.EntityType, a.MetadataJson);
+
+            string actorName = "System";
+            string actorEmail = string.Empty;
+            string actorKey = "system";
+
+            if (a.ActorUserId.HasValue && a.ActorUserId.Value != Guid.Empty)
+            {
+                actorKey = a.ActorUserId.Value.ToString();
+                usersById.TryGetValue(a.ActorUserId.Value, out var uObj);
+                allProfiles.TryGetValue(a.ActorUserId.Value, out var pObj);
+                actorEmail = uObj?.Email ?? string.Empty;
+                string fullName = pObj is not null ? $"{pObj.FirstName} {pObj.LastName}".Trim() : string.Empty;
+                actorName = !string.IsNullOrWhiteSpace(fullName)
+                    ? fullName
+                    : (!string.IsNullOrWhiteSpace(actorEmail) ? actorEmail : a.ActorUserId.Value.ToString()[..8]);
+            }
+
+            string actorDisplay = !string.IsNullOrWhiteSpace(actorEmail) && !string.Equals(actorName, actorEmail, StringComparison.OrdinalIgnoreCase)
+                ? $"{actorName} ({actorEmail})"
+                : actorName;
+
+            return new
+            {
+                a.Id,
+                Module = mod,
+                Category = cat,
+                Summary = summary,
+                a.Action,
+                a.EntityType,
+                EntityName = string.IsNullOrWhiteSpace(a.EntityType) ? "System" : a.EntityType,
+                a.EntityId,
+                a.ActorUserId,
+                ActorKey = actorKey,
+                ActorName = actorName,
+                ActorEmail = actorEmail,
+                ActorDisplay = actorDisplay,
+                a.OrganisationId,
+                OrganisationName = a.OrganisationId.HasValue ? orgNames.GetValueOrDefault(a.OrganisationId.Value) : null,
+                a.IpAddress,
+                a.CorrelationId,
+                a.CreatedAtUtc
+            };
+        }).ToList();
+
+        var availableModules = enrichedAll
+            .Select(x => x.Module)
+            .Concat(new[]
+            {
+                "Authentication & Users",
+                "Organisations & Team",
+                "Properties",
+                "Apartments",
+                "Tenancies",
+                "Agreements",
+                "Finance & Payments",
+                "Maintenance",
+                "Marketplace & House-Hunting",
+                "Valuation",
+                "AI & Assistant",
+                "Subscriptions",
+                "Storage & Documents",
+                "Security & Secrets",
+                "Communications",
+                "System & Governance"
+            })
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var availableUsers = allUsers
+            .Select(u =>
+            {
+                allProfiles.TryGetValue(u.Id, out var p);
+                string fullName = p is not null ? $"{p.FirstName} {p.LastName}".Trim() : string.Empty;
+                string label = !string.IsNullOrWhiteSpace(fullName) ? $"{fullName} ({u.Email})" : u.Email;
+                return new { Key = u.Id.ToString(), Name = string.IsNullOrWhiteSpace(fullName) ? u.Email : fullName, Email = u.Email, Label = label };
+            })
+            .OrderBy(x => x.Label, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        IEnumerable<dynamic> filtered = enrichedAll;
+        if (!string.IsNullOrWhiteSpace(module))
+        {
+            string mTrim = module.Trim();
+            filtered = enrichedAll.Where(x => string.Equals(x.Module, mTrim, StringComparison.OrdinalIgnoreCase)).Cast<dynamic>();
+        }
+        if (!string.IsNullOrWhiteSpace(user))
+        {
+            string uTrim = user.Trim();
+            filtered = filtered.Where(x =>
+                string.Equals((string)x.ActorKey, uTrim, StringComparison.OrdinalIgnoreCase) ||
+                ((string)x.ActorDisplay).Contains(uTrim, StringComparison.OrdinalIgnoreCase) ||
+                ((string)x.ActorEmail).Contains(uTrim, StringComparison.OrdinalIgnoreCase));
+        }
+
+        var securityQuery = _db.SecurityEvents.AsNoTracking().AsQueryable();
+        if (normalizedFrom.HasValue) securityQuery = securityQuery.Where(s => s.CreatedAtUtc >= normalizedFrom.Value);
+        if (normalizedTo.HasValue) securityQuery = securityQuery.Where(s => s.CreatedAtUtc <= normalizedTo.Value);
+
+        var security = await securityQuery.OrderByDescending(s => s.CreatedAtUtc).Take(200).ToListAsync(ct);
+        var outbox = await _db.OutboxMessages.AsNoTracking().OrderByDescending(o => o.CreatedAtUtc).Take(100).ToListAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            AuditLogs = filtered.ToList(),
+            AvailableModules = availableModules,
+            AvailableUsers = availableUsers,
+            SecurityEvents = security,
+            OutboxMessages = outbox
+        }));
+    }
+
+    /// <summary>
+    /// Platform Administrator purge: removes all Tenancies, Tenants, Tenant User accounts &amp; UserProfiles,
+    /// Agreements, TenancyDocuments, Maintenance tickets/photos, Tenancy payments/receipts/obligations,
+    /// Tenant conversations, House-Hunting records, AI credit wallets, and associated StoredFiles + GCS objects,
+    /// while strictly preserving Admin, Landlord, and Property Manager accounts, Organisations, Properties, and Apartments.
+    /// </summary>
+    [Authorize]
+    [HttpDelete("admin/system/purge-all-tenancies-and-tenants")]
+    public async Task<ActionResult<ApiEnvelope<object>>> PurgeAllTenanciesAndTenants(CancellationToken ct)
+    {
+        RequireAdmin();
+
+        // 1. Identify protected non-tenant accounts (Admins, Support, Landlords, Property Managers, Organisation Staff)
+        var adminUserIds = await _db.UserRoleAssignments.AsNoTracking()
+            .Where(r => r.Role == SystemRole.PlatformAdministrator || r.Role == SystemRole.SupportAdministrator)
+            .Select(r => r.UserId)
+            .ToListAsync(ct);
+        var orgOwnerIds = await _db.Organisations.AsNoTracking()
+            .Select(o => o.OwnerUserId)
+            .ToListAsync(ct);
+        var orgMemberIds = await _db.UserOrganisationMemberships.AsNoTracking()
+            .Select(m => m.UserId)
+            .ToListAsync(ct);
+
+        var protectedUserIds = adminUserIds
+            .Concat(orgOwnerIds)
+            .Concat(orgMemberIds)
+            .Distinct()
+            .ToHashSet();
+        if (_currentUser.UserId.HasValue)
+            protectedUserIds.Add(_currentUser.UserId.Value);
+
+        var allUsers = await _db.Users.ToListAsync(ct);
+        var tenantUsersToDelete = allUsers.Where(u => !protectedUserIds.Contains(u.Id)).ToList();
+        var tenantUserIds = tenantUsersToDelete.Select(u => u.Id).ToHashSet();
+        var tenantEmails = tenantUsersToDelete
+            .Select(u => u.Email.ToLowerInvariant())
+            .Concat(await _db.Tenants.AsNoTracking().Select(t => t.Email.ToLower()).ToListAsync(ct))
+            .Distinct()
+            .ToHashSet();
+
+        // 2. Collect all document / attachment StoredFile IDs and ObjectKeys belonging to tenancies & tenants
+        var tenancyDocs = await _db.TenancyDocuments.ToListAsync(ct);
+        var agrVersions = await _db.AgreementVersions.ToListAsync(ct);
+        var agrAcks = await _db.AgreementAcknowledgements.ToListAsync(ct);
+        var agreements = await _db.Agreements.ToListAsync(ct);
+        var mntAttachments = await _db.MaintenanceAttachments.ToListAsync(ct);
+        var mntAssignments = await _db.MaintenanceAssignments.ToListAsync(ct);
+        var mntUpdates = await _db.MaintenanceUpdates.ToListAsync(ct);
+        var mntCosts = await _db.MaintenanceCosts.ToListAsync(ct);
+        var mntRequests = await _db.MaintenanceRequests.ToListAsync(ct);
+
+        var convMembers = await _db.ConversationMembers.ToListAsync(ct);
+        var conversations = await _db.Conversations.ToListAsync(ct);
+        var convIdsToDelete = conversations
+            .Where(c =>
+                c.ConversationType == ConversationType.PrivateLandlordTenant ||
+                c.ConversationType == ConversationType.GroupChatroom ||
+                convMembers.Any(m => m.ConversationId == c.Id && tenantUserIds.Contains(m.UserId)))
+            .Select(c => c.Id)
+            .ToHashSet();
+
+        var messagesToDelete = await _db.Messages
+            .Where(m => convIdsToDelete.Contains(m.ConversationId) || tenantUserIds.Contains(m.SenderUserId))
+            .ToListAsync(ct);
+        var msgIdsToDelete = messagesToDelete.Select(m => m.Id).ToHashSet();
+        var msgAttachmentsToDelete = await _db.MessageAttachments
+            .Where(ma => msgIdsToDelete.Contains(ma.MessageId))
+            .ToListAsync(ct);
+
+        var referencedFileIds = new HashSet<Guid>();
+        var objectKeysToDelete = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var td in tenancyDocs)
+        {
+            referencedFileIds.Add(td.StoredFileId);
+            if (!string.IsNullOrWhiteSpace(td.ObjectKey)) objectKeysToDelete.Add(td.ObjectKey);
+        }
+        foreach (var av in agrVersions)
+        {
+            if (av.UploadedFileId.HasValue) referencedFileIds.Add(av.UploadedFileId.Value);
+            if (!string.IsNullOrWhiteSpace(av.DocumentUrl)) objectKeysToDelete.Add(av.DocumentUrl!);
+        }
+        foreach (var ma in mntAttachments)
+        {
+            if (ma.StorageFileId.HasValue) referencedFileIds.Add(ma.StorageFileId.Value);
+            if (!string.IsNullOrWhiteSpace(ma.FileUrl)) objectKeysToDelete.Add(ma.FileUrl);
+        }
+        foreach (var msa in msgAttachmentsToDelete)
+        {
+            if (msa.StorageFileId.HasValue) referencedFileIds.Add(msa.StorageFileId.Value);
+            if (!string.IsNullOrWhiteSpace(msa.FileUrl)) objectKeysToDelete.Add(msa.FileUrl);
+        }
+
+        // Preserve any StoredFile explicitly attached to PropertyImages, PropertyDocuments, or ListingImages
+        var propertyImgKeys = (await _db.PropertyImages.AsNoTracking().Select(x => x.Url).ToListAsync(ct)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var propertyImgFileIds = (await _db.PropertyImages.AsNoTracking().Where(x => x.StorageFileId != null).Select(x => x.StorageFileId!.Value).ToListAsync(ct)).ToHashSet();
+        var propertyDocKeys = (await _db.PropertyDocuments.AsNoTracking().Select(x => x.FileUrl).ToListAsync(ct)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var propertyDocFileIds = (await _db.PropertyDocuments.AsNoTracking().Where(x => x.StorageFileId != null).Select(x => x.StorageFileId!.Value).ToListAsync(ct)).ToHashSet();
+        var listingImgKeys = (await _db.ListingImages.AsNoTracking().Select(x => x.Url).ToListAsync(ct)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var allStoredFiles = await _db.StoredFiles.ToListAsync(ct);
+        var storedFilesToDelete = allStoredFiles.Where(f =>
+            !propertyImgFileIds.Contains(f.Id) &&
+            !propertyDocFileIds.Contains(f.Id) &&
+            !propertyImgKeys.Contains(f.ObjectKey) &&
+            !propertyDocKeys.Contains(f.ObjectKey) &&
+            !listingImgKeys.Contains(f.ObjectKey) &&
+            (referencedFileIds.Contains(f.Id) ||
+             tenantUserIds.Contains(f.UploadedByUserId) ||
+             f.ObjectKey.StartsWith("personal/", StringComparison.OrdinalIgnoreCase) ||
+             f.ObjectKey.Contains("/agreements/generated/", StringComparison.OrdinalIgnoreCase) ||
+             f.ObjectKey.Contains("/tenancy-agreements/", StringComparison.OrdinalIgnoreCase) ||
+             f.ObjectKey.Contains("/payment-receipts/", StringComparison.OrdinalIgnoreCase) ||
+             f.ObjectKey.Contains("/maintenance-evidence/", StringComparison.OrdinalIgnoreCase) ||
+             f.ObjectKey.Contains("/apartments/inspections/", StringComparison.OrdinalIgnoreCase))).ToList();
+
+        var storedFileIdsToDelete = storedFilesToDelete.Select(f => f.Id).ToHashSet();
+        foreach (var sf in storedFilesToDelete)
+        {
+            if (!string.IsNullOrWhiteSpace(sf.ObjectKey))
+                objectKeysToDelete.Add(sf.ObjectKey);
+        }
+
+        // Delete physical objects in Google Cloud Storage bucket (if connected)
+        int gcsObjectsDeleted = 0;
+        if (_fileStorage is not null)
+        {
+            gcsObjectsDeleted = await _fileStorage.DeleteObjectsAsync(objectKeysToDelete, tenantUserIds, ct);
+        }
+
+        // 3. Remove dependent DB records in strict child-to-parent order
+        var fileAccessToDelete = await _db.FileAccessRecords
+            .Where(fa => storedFileIdsToDelete.Contains(fa.StoredFileId) || tenantUserIds.Contains(fa.AccessedByUserId))
+            .ToListAsync(ct);
+        var fileJobsToDelete = await _db.FileProcessingJobs
+            .Where(fj => storedFileIdsToDelete.Contains(fj.StoredFileId))
+            .ToListAsync(ct);
+        _db.FileAccessRecords.RemoveRange(fileAccessToDelete);
+        _db.FileProcessingJobs.RemoveRange(fileJobsToDelete);
+        _db.StoredFiles.RemoveRange(storedFilesToDelete);
+
+        // Unlink any landlord Expenses pointing to deleted MaintenanceRequests
+        var linkedExpenses = await _db.Expenses.Where(e => e.MaintenanceRequestId != null).ToListAsync(ct);
+        foreach (var exp in linkedExpenses) exp.MaintenanceRequestId = null;
+
+        _db.TenancyDocuments.RemoveRange(tenancyDocs);
+        _db.AgreementAcknowledgements.RemoveRange(agrAcks);
+        _db.AgreementVersions.RemoveRange(agrVersions);
+        _db.Agreements.RemoveRange(agreements);
+
+        _db.MaintenanceAttachments.RemoveRange(mntAttachments);
+        _db.MaintenanceAssignments.RemoveRange(mntAssignments);
+        _db.MaintenanceUpdates.RemoveRange(mntUpdates);
+        _db.MaintenanceCosts.RemoveRange(mntCosts);
+        _db.MaintenanceRequests.RemoveRange(mntRequests);
+
+        _db.MessageAttachments.RemoveRange(msgAttachmentsToDelete);
+        _db.Messages.RemoveRange(messagesToDelete);
+        _db.ConversationMembers.RemoveRange(convMembers.Where(cm => convIdsToDelete.Contains(cm.ConversationId) || tenantUserIds.Contains(cm.UserId)));
+        _db.Conversations.RemoveRange(conversations.Where(c => convIdsToDelete.Contains(c.Id)));
+
+        // Finance (Tenancies & Tenants only — keep LandlordSubscription records intact)
+        var paymentsToDelete = await _db.Payments
+            .Where(p => p.TenancyId != null || p.TenantId != null || tenantUserIds.Contains(p.PayerUserId) || p.Purpose != PaymentPurpose.LandlordSubscription)
+            .ToListAsync(ct);
+        var paymentIdsToDelete = paymentsToDelete.Select(p => p.Id).ToHashSet();
+
+        var refundsToDelete = await _db.Refunds.ToListAsync(ct);
+        var depositsToDelete = await _db.Deposits.ToListAsync(ct);
+        var receiptsToDelete = await _db.Receipts.ToListAsync(ct);
+        var allocationsToDelete = await _db.PaymentAllocations.ToListAsync(ct);
+        var finTxIdsToDelete = await _db.FinancialTransactions.AsNoTracking()
+            .Where(ft => ft.TenancyId != null ||
+                         (ft.PaymentId != null && paymentIdsToDelete.Contains(ft.PaymentId.Value)) ||
+                         ft.Purpose != PaymentPurpose.LandlordSubscription ||
+                         tenantUserIds.Contains(ft.ActorUserId))
+            .Select(ft => ft.Id)
+            .ToListAsync(ct);
+        var obligationsToDelete = await _db.RentObligations.ToListAsync(ct);
+        var schedulesToDelete = await _db.RentSchedules.ToListAsync(ct);
+
+        if (finTxIdsToDelete.Count > 0 && _db is DbContext efCtx && efCtx.Database.IsRelational())
+        {
+            await _db.FinancialTransactions
+                .Where(ft => finTxIdsToDelete.Contains(ft.Id))
+                .ExecuteDeleteAsync(ct);
+        }
+
+        _db.Refunds.RemoveRange(refundsToDelete);
+        _db.Deposits.RemoveRange(depositsToDelete);
+        _db.Receipts.RemoveRange(receiptsToDelete);
+        _db.PaymentAllocations.RemoveRange(allocationsToDelete);
+        _db.Payments.RemoveRange(paymentsToDelete);
+        _db.RentObligations.RemoveRange(obligationsToDelete);
+        _db.RentSchedules.RemoveRange(schedulesToDelete);
+
+        // Valuation comparables derived from verified tenancies
+        var verifiedComps = await _db.ValuationComparables
+            .Where(vc => vc.PriceBasis == DataPriceBasis.VerifiedTransactionRent)
+            .ToListAsync(ct);
+        _db.ValuationComparables.RemoveRange(verifiedComps);
+
+        // Tenancies & Tenants core
+        var renewalsToDelete = await _db.TenancyRenewals.ToListAsync(ct);
+        var termsToDelete = await _db.TenancyTerms.ToListAsync(ct);
+        var invitesToDelete = await _db.TenantInvitations.ToListAsync(ct);
+        var tenanciesToDelete = await _db.Tenancies.ToListAsync(ct);
+        var tenantsToDelete = await _db.Tenants.ToListAsync(ct);
+
+        _db.TenancyRenewals.RemoveRange(renewalsToDelete);
+        _db.TenancyTerms.RemoveRange(termsToDelete);
+        _db.TenantInvitations.RemoveRange(invitesToDelete);
+        _db.Tenancies.RemoveRange(tenanciesToDelete);
+        _db.Tenants.RemoveRange(tenantsToDelete);
+
+        // House-hunting, Marketplace enquiries/reports, and Tenant AI Credit wallets
+        _db.HouseHuntingShortlists.RemoveRange(await _db.HouseHuntingShortlists.ToListAsync(ct));
+        _db.HouseHuntingActions.RemoveRange(await _db.HouseHuntingActions.ToListAsync(ct));
+        _db.HouseHuntingMatches.RemoveRange(await _db.HouseHuntingMatches.ToListAsync(ct));
+        _db.HouseHuntingAmenities.RemoveRange(await _db.HouseHuntingAmenities.ToListAsync(ct));
+        _db.HouseHuntingLocations.RemoveRange(await _db.HouseHuntingLocations.ToListAsync(ct));
+        _db.HouseHuntingCriteria.RemoveRange(await _db.HouseHuntingCriteria.ToListAsync(ct));
+        _db.HouseHuntingRequests.RemoveRange(await _db.HouseHuntingRequests.ToListAsync(ct));
+        _db.HouseHuntingEntitlements.RemoveRange(await _db.HouseHuntingEntitlements.ToListAsync(ct));
+        _db.HouseHuntingPurchases.RemoveRange(await _db.HouseHuntingPurchases.ToListAsync(ct));
+
+        _db.TenantAiCreditTransactions.RemoveRange(await _db.TenantAiCreditTransactions.ToListAsync(ct));
+        _db.TenantAiCreditPurchases.RemoveRange(await _db.TenantAiCreditPurchases.ToListAsync(ct));
+        _db.TenantAiCreditWallets.RemoveRange(await _db.TenantAiCreditWallets.ToListAsync(ct));
+
+        var tenantAiReqIds = (await _db.AIRequests
+            .Where(r => tenantUserIds.Contains(r.UserId))
+            .Select(r => r.Id)
+            .ToListAsync(ct)).ToHashSet();
+        if (tenantAiReqIds.Count > 0)
+        {
+            _db.AIToolExecutions.RemoveRange(await _db.AIToolExecutions.Where(t => tenantAiReqIds.Contains(t.AIRequestId)).ToListAsync(ct));
+            _db.AIUsageRecords.RemoveRange(await _db.AIUsageRecords.Where(u => tenantAiReqIds.Contains(u.AIRequestId)).ToListAsync(ct));
+            _db.AIRequests.RemoveRange(await _db.AIRequests.Where(r => tenantAiReqIds.Contains(r.Id)).ToListAsync(ct));
+        }
+
+        _db.ListingEnquiries.RemoveRange(await _db.ListingEnquiries.ToListAsync(ct));
+        _db.ListingReports.RemoveRange(await _db.ListingReports.ToListAsync(ct));
+
+        // Notifications for deleted tenant users or tenancy events
+        var notifsToDelete = await _db.Notifications
+            .Where(n => tenantUserIds.Contains(n.UserId) ||
+                        n.EventType.Contains("Tenancy") ||
+                        n.EventType.Contains("Invitation") ||
+                        n.EventType.Contains("Agreement"))
+            .ToListAsync(ct);
+        var notifIds = notifsToDelete.Select(n => n.Id).ToHashSet();
+        if (notifIds.Count > 0)
+        {
+            _db.NotificationDeliveries.RemoveRange(await _db.NotificationDeliveries.Where(d => notifIds.Contains(d.NotificationId)).ToListAsync(ct));
+            _db.Notifications.RemoveRange(notifsToDelete);
+        }
+        _db.NotificationPreferences.RemoveRange(await _db.NotificationPreferences.Where(np => tenantUserIds.Contains(np.UserId)).ToListAsync(ct));
+        _db.PushSubscriptions.RemoveRange(await _db.PushSubscriptions.Where(ps => tenantUserIds.Contains(ps.UserId)).ToListAsync(ct));
+
+        // Tenant Identity Users, UserProfiles, Sessions, Devices, Role Assignments & OTP Challenges
+        var profilesToDelete = await _db.UserProfiles
+            .Where(up => tenantUserIds.Contains(up.UserId))
+            .ToListAsync(ct);
+        var sessionsToDelete = await _db.UserSessions
+            .Where(us => tenantUserIds.Contains(us.UserId))
+            .ToListAsync(ct);
+        var devicesToDelete = await _db.UserDevices
+            .Where(ud => tenantUserIds.Contains(ud.UserId))
+            .ToListAsync(ct);
+        var roleAssignmentsToDelete = await _db.UserRoleAssignments
+            .Where(ra => tenantUserIds.Contains(ra.UserId) ||
+                         ra.Role == SystemRole.Tenant ||
+                         ra.Role == SystemRole.ProspectiveTenant)
+            .ToListAsync(ct);
+        var otpChallengesToDelete = await _db.RegistrationOtpChallenges
+            .Where(c => tenantEmails.Contains(c.Email.ToLower()))
+            .ToListAsync(ct);
+
+        _db.RegistrationOtpChallenges.RemoveRange(otpChallengesToDelete);
+        _db.UserSessions.RemoveRange(sessionsToDelete);
+        _db.UserDevices.RemoveRange(devicesToDelete);
+        _db.UserRoleAssignments.RemoveRange(roleAssignmentsToDelete);
+        _db.UserProfiles.RemoveRange(profilesToDelete);
+        _db.Users.RemoveRange(tenantUsersToDelete);
+
+        // 4. Mark all non-deleted Landlord apartment Units back to Vacant since 0 tenancies remain
+        var nowDate = DateTime.UtcNow.Date;
+        var unitsToFree = await _db.Units.Where(u => !u.IsDeleted && !u.IsMarkedVacant).ToListAsync(ct);
+        foreach (var u in unitsToFree)
+        {
+            u.IsMarkedVacant = true;
+            u.VacantDateUtc ??= nowDate;
+            u.IsAvailableForListing = true;
+        }
+
+        _audit.EnqueueAudit(
+            "Platform.PurgedTenanciesAndTenants",
+            "System",
+            "AllTenanciesAndTenants",
+            null,
+            _currentUser.UserId,
+            new
+            {
+                summary = $"Purged {tenanciesToDelete.Count} tenancies, {tenantsToDelete.Count} tenant records, {tenantUsersToDelete.Count} tenant user logins, {profilesToDelete.Count} user profiles, {agreements.Count} agreements, {tenancyDocs.Count} tenancy documents, and {storedFilesToDelete.Count} stored files."
+            });
+
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            DeletedTenancies = tenanciesToDelete.Count,
+            DeletedTenants = tenantsToDelete.Count,
+            DeletedTenantInvitations = invitesToDelete.Count,
+            DeletedTenantUsers = tenantUsersToDelete.Count,
+            DeletedTenantUserProfiles = profilesToDelete.Count,
+            DeletedAgreements = agreements.Count,
+            DeletedAgreementVersions = agrVersions.Count,
+            DeletedTenancyDocuments = tenancyDocs.Count,
+            DeletedMaintenanceRequests = mntRequests.Count,
+            DeletedStoredFiles = storedFilesToDelete.Count,
+            DeletedGcsObjects = gcsObjectsDeleted,
+            ResetVacantUnits = unitsToFree.Count,
+            RemainingTenancies = await _db.Tenancies.CountAsync(ct),
+            RemainingTenants = await _db.Tenants.CountAsync(ct),
+            RemainingAgreements = await _db.Agreements.CountAsync(ct),
+            RemainingTenancyDocuments = await _db.TenancyDocuments.CountAsync(ct)
+        }, "Deleted all tenancies, tenants, tenant profiles, agreements, and tenant/tenancy documents from the system."));
     }
 }

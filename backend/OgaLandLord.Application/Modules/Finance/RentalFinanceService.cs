@@ -222,7 +222,7 @@ public class RentalFinanceService
                         ["PropertyAndUnit"] = propSummary,
                         ["PaymentMethod"] = payment.PaymentMethod,
                         ["PaymentReference"] = payment.PaymentReference,
-                        ["ActionUrl"] = payment.Purpose == PaymentPurpose.HouseHuntingFee ? "http://127.0.0.1:5173/house-hunting" : "http://127.0.0.1:5173/tenant"
+                        ["ActionUrl"] = "http://127.0.0.1:5173/tenant"
                     }, ct);
             }
         }

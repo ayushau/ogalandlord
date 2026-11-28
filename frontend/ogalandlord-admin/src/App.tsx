@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   Users,
@@ -36,18 +36,81 @@ import {
   Sparkles,
   Settings,
   Briefcase,
+  Smartphone,
 } from 'lucide-react';
 import { BrandLogo } from '@shared-ui/BrandLogo';
 import { ActionButton, GlobalButtonProgressEnhancer } from '@shared-ui/ActionButton';
 import { PaginationBar } from '@shared-ui/PaginationBar';
+import { ModalErrorAlert, StatusBanner, formatErrorMessage, parseApiErrorResponse } from '@shared-ui/StatusBanner';
 import { formatCompactNaira, formatNaira } from '@shared-ui/tokens';
-import { LookupAndLocationsSetup } from './components/LookupAndLocationsSetup';
-import { EnvironmentAndLivePaymentsSetup } from './components/EnvironmentAndLivePaymentsSetup';
-import { DataConnectorsSetup } from './components/DataConnectorsSetup';
-import { AiTestGroundSetup } from './components/AiTestGroundSetup';
-import { AiSetupView } from './components/AiSetupView';
-import { AiUsageReportSetup } from './components/AiUsageReportSetup';
 import { AdminDataTable, Select2Single } from './components/AdminDataTable';
+
+function withAdminSuspense<P extends object>(
+  LazyComp: React.LazyExoticComponent<React.ComponentType<P>>
+): React.FC<P> {
+  const Wrapped: React.FC<P> = (props) => (
+    <Suspense
+      fallback={
+        <div className="py-16 flex items-center justify-center text-sm text-[#65716B]">
+          <RefreshCw className="w-4 h-4 mr-2 animate-spin text-[#16845B]" />
+          Loading module...
+        </div>
+      }
+    >
+      <LazyComp {...props} />
+    </Suspense>
+  );
+  return Wrapped;
+}
+
+const LookupAndLocationsSetup = withAdminSuspense(
+  lazy(() =>
+    import('./components/LookupAndLocationsSetup').then((m) => ({
+      default: m.LookupAndLocationsSetup,
+    }))
+  )
+);
+const EnvironmentAndLivePaymentsSetup = withAdminSuspense(
+  lazy(() =>
+    import('./components/EnvironmentAndLivePaymentsSetup').then((m) => ({
+      default: m.EnvironmentAndLivePaymentsSetup,
+    }))
+  )
+);
+const MobileAppLinksSetup = withAdminSuspense(
+  lazy(() =>
+    import('./components/MobileAppLinksSetup').then((m) => ({
+      default: m.MobileAppLinksSetup,
+    }))
+  )
+);
+const DataConnectorsSetup = withAdminSuspense(
+  lazy(() =>
+    import('./components/DataConnectorsSetup').then((m) => ({
+      default: m.DataConnectorsSetup,
+    }))
+  )
+);
+const AiTestGroundSetup = withAdminSuspense(
+  lazy(() =>
+    import('./components/AiTestGroundSetup').then((m) => ({
+      default: m.AiTestGroundSetup,
+    }))
+  )
+);
+const AiSetupView = withAdminSuspense(
+  lazy(() => import('./components/AiSetupView').then((m) => ({ default: m.AiSetupView })))
+);
+const AiProfitModule = withAdminSuspense(
+  lazy(() => import('./components/AiProfitModule').then((m) => ({ default: m.AiProfitModule })))
+);
+const AiUsageReportSetup = withAdminSuspense(
+  lazy(() =>
+    import('./components/AiUsageReportSetup').then((m) => ({
+      default: m.AiUsageReportSetup,
+    }))
+  )
+);
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5088/api/v1';
 
@@ -59,10 +122,16 @@ async function adminFetch<T = any>(path: string, options: RequestInit = {}): Pro
   };
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
-  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  } catch (networkErr) {
+    throw new Error(formatErrorMessage(networkErr));
+  }
+
   const json = await res.json().catch(() => null);
   if (!res.ok || (json && json.success === false)) {
-    throw new Error(json?.message || `Admin request failed (${res.status})`);
+    throw new Error(parseApiErrorResponse(json, res.status, 'Admin console request failed.'));
   }
   return json?.data !== undefined ? json.data : json;
 }
@@ -70,6 +139,7 @@ async function adminFetch<T = any>(path: string, options: RequestInit = {}): Pro
 type AdminSection =
   | 'analytics'
   | 'environment-payments'
+  | 'mobile-app-links'
   | 'fees-subscriptions'
   | 'landlords'
   | 'tenants'
@@ -80,6 +150,7 @@ type AdminSection =
   | 'moderation'
   | 'connectors'
   | 'ai-setup'
+  | 'ai-profit'
   | 'ai-test-ground'
   | 'valuation-rules'
   | 'users'
@@ -172,7 +243,13 @@ const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
         id: 'ai-setup',
         icon: Settings,
         label: 'AI Setup',
-        pageTitle: 'AI Setup (LLM Engines, Credit Pricing & OANDA FX)',
+        pageTitle: 'AI Setup (LLM Engines, Profit Margin %, Credit Pricing & OANDA FX)',
+      },
+      {
+        id: 'ai-profit',
+        icon: TrendingUp,
+        label: 'AI Profit',
+        pageTitle: 'AI Profit & Provider Margin Ledger',
       },
       {
         id: 'connectors',
@@ -216,6 +293,12 @@ const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
         icon: Zap,
         label: 'Dev / Live & Payments',
         pageTitle: 'Dev / Live & Payments',
+      },
+      {
+        id: 'mobile-app-links',
+        icon: Smartphone,
+        label: 'Mobile App Store Links',
+        pageTitle: 'Mobile App Store Links (Google Play & Apple App Store)',
       },
     ],
   },
@@ -314,9 +397,16 @@ export const App: React.FC = () => {
   const [aiUsage, setAiUsage] = useState<any>({ requests: [], usage: [], toolExecutions: [] });
   const [auditData, setAuditData] = useState<any>({
     auditLogs: [],
+    availableModules: [],
+    availableUsers: [],
     securityEvents: [],
     outboxMessages: [],
   });
+  const [auditModuleFilter, setAuditModuleFilter] = useState<string>('');
+  const [auditUserFilter, setAuditUserFilter] = useState<string>('');
+  const [auditFromDate, setAuditFromDate] = useState<string>('');
+  const [auditToDate, setAuditToDate] = useState<string>('');
+  const [auditLoading, setAuditLoading] = useState<boolean>(false);
 
   // Subscription Packages & Tenant AI Credit Pricing State
   const [plans, setPlans] = useState<any[]>([]);
@@ -469,6 +559,40 @@ export const App: React.FC = () => {
     setOrgSubs(res);
   };
 
+  const loadAuditLogs = async (overrides?: {
+    module?: string;
+    user?: string;
+    fromDate?: string;
+    toDate?: string;
+  }) => {
+    const mod = overrides?.module !== undefined ? overrides.module : auditModuleFilter;
+    const usr = overrides?.user !== undefined ? overrides.user : auditUserFilter;
+    const from = overrides?.fromDate !== undefined ? overrides.fromDate : auditFromDate;
+    const to = overrides?.toDate !== undefined ? overrides.toDate : auditToDate;
+
+    const q = new URLSearchParams({ limit: '1000' });
+    if (mod) q.set('module', mod);
+    if (usr) q.set('user', usr);
+    if (from) q.set('fromUtc', from);
+    if (to) q.set('toUtc', to);
+
+    setAuditLoading(true);
+    try {
+      const aud = await adminFetch(`/admin/audit-logs?${q.toString()}`);
+      setAuditData(
+        aud || {
+          auditLogs: [],
+          availableModules: [],
+          availableUsers: [],
+          securityEvents: [],
+          outboxMessages: [],
+        }
+      );
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
   const loadAllConsoleData = async () => {
     try {
       const [an, us, conn, vr, pl, featCat, stList, ai, aud, creditCfg, me] = await Promise.all([
@@ -480,7 +604,7 @@ export const App: React.FC = () => {
         adminFetch<any>('/subscriptions/feature-catalog').catch(() => ({ landlord: [], tenant: [] })),
         adminFetch<any[]>('/lookups/states').catch(() => []),
         adminFetch('/admin/ai-usage'),
-        adminFetch('/admin/audit-logs'),
+        adminFetch('/admin/audit-logs?limit=1000'),
         adminFetch<any>('/ai-credits/config').catch(() => ({ pricePerCreditNgn: 50, minCreditPurchase: 10 })),
         adminFetch<any>('/auth/me').catch(() => null),
       ]);
@@ -548,7 +672,14 @@ export const App: React.FC = () => {
     }
   };
 
+  const [modalError, setModalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setModalError(null);
+  }, [planModalOpen, assignSubOrg]);
+
   const openCreatePlanModal = (defaultAudience: 'Landlord' | 'Tenant' = 'Landlord') => {
+    setModalError(null);
     setEditingPlan(null);
     const defaultFeatures =
       defaultAudience === 'Tenant'
@@ -578,6 +709,7 @@ export const App: React.FC = () => {
   };
 
   const openEditPlanModal = (p: any) => {
+    setModalError(null);
     setEditingPlan(p);
     const aud: 'Landlord' | 'Tenant' = p.audience === 'Tenant' ? 'Tenant' : 'Landlord';
     setPlanForm({
@@ -1119,14 +1251,7 @@ export const App: React.FC = () => {
           </div>
         </div>
 
-        {banner && (
-          <div className="rounded-xl bg-[#E9F6EE] border border-[#16845B] px-4 py-3 text-xs font-semibold text-[#123D32] flex justify-between items-center">
-            <span>{banner}</span>
-            <button onClick={() => setBanner(null)} className="underline ml-4 cursor-pointer">
-              Dismiss
-            </button>
-          </div>
-        )}
+        <StatusBanner message={banner} onDismiss={() => setBanner(null)} />
 
         {/* =================================================================== */}
         {/* 1. ROBUST ANALYTICS DASHBOARD (ALL BUSINESS, PORTFOLIO & AI METRICS) */}
@@ -2964,6 +3089,16 @@ export const App: React.FC = () => {
             onBanner={(msg) => setBanner(msg)}
             onSaved={loadAllConsoleData}
             onOpenUsage={() => setSection('ai')}
+            onOpenProfit={() => setSection('ai-profit')}
+          />
+        )}
+
+        {section === 'ai-profit' && (
+          <AiProfitModule
+            adminFetch={adminFetch}
+            onBanner={(msg) => setBanner(msg)}
+            onOpenAiSetup={() => setSection('ai-setup')}
+            onOpenAiUsage={() => setSection('ai')}
           />
         )}
 
@@ -2976,66 +3111,307 @@ export const App: React.FC = () => {
           />
         )}
 
-        {section === 'audit' && (
-          <div className="space-y-6">
-            <AdminDataTable
-              title="Immutable Platform Audit Logs"
-              subtitle="Filter privileged governance & operational events by Action or Entity Type with Select2."
-              data={auditData.auditLogs || []}
-              rowKey={(a: any) => a.id}
-              defaultPageSize={10}
-              exportFilename="ogalandlord-audit-logs"
-              searchPlaceholder="Search audit action, entity type, or entity ID…"
-              select2Filters={[
-                {
-                  key: 'action',
-                  label: 'Audit Action',
-                  placeholder: 'All Audit Actions',
-                  getValue: (a: any) => a.action,
-                },
-                {
-                  key: 'entityName',
-                  label: 'Entity Type',
-                  placeholder: 'All Entities',
-                  getValue: (a: any) => a.entityName || 'System',
-                },
-              ]}
-              columns={[
-                {
-                  key: 'createdAtUtc',
-                  header: 'Timestamp',
-                  accessor: (a: any) => a.createdAtUtc,
-                  render: (a: any) => (
-                    <span className="text-[#65716B]">
-                      {new Date(a.createdAtUtc).toLocaleString()}
-                    </span>
-                  ),
-                },
-                {
-                  key: 'action',
-                  header: 'Action',
-                  cellClassName: 'font-bold text-[#123D32]',
-                  accessor: (a: any) => a.action,
-                  render: (a: any) => a.action,
-                },
-                {
-                  key: 'entityName',
-                  header: 'Entity Type',
-                  accessor: (a: any) => a.entityName || 'System',
-                  render: (a: any) => a.entityName || 'System',
-                },
-                {
-                  key: 'entityId',
-                  header: 'Target ID',
-                  cellClassName: 'font-mono text-[11px] text-[#65716B]',
-                  accessor: (a: any) => a.entityId || '',
-                  render: (a: any) => a.entityId || '—',
-                },
-              ]}
-            />
+        {section === 'audit' && (() => {
+          const rawLogs: any[] = Array.isArray(auditData.auditLogs) ? auditData.auditLogs : [];
+          const moduleOptions: string[] =
+            Array.isArray(auditData.availableModules) && auditData.availableModules.length > 0
+              ? auditData.availableModules
+              : Array.from(
+                  new Set(rawLogs.map((a) => a.module || 'System & Governance'))
+                ).sort();
 
-            <AdminDataTable
-              title="Transactional Outbox Relay Status (RabbitMQ)"
+          const userOptions: { key: string; label: string }[] = (() => {
+            const base: { key: string; label: string }[] = [{ key: 'system', label: 'System (Automated)' }];
+            const seen = new Set<string>(['system']);
+            const srvUsers: any[] = Array.isArray(auditData.availableUsers) ? auditData.availableUsers : [];
+            srvUsers.forEach((u) => {
+              if (u?.key && !seen.has(u.key)) {
+                seen.add(u.key);
+                base.push({ key: u.key, label: u.label || u.email || u.name });
+              }
+            });
+            rawLogs.forEach((a) => {
+              const k = a.actorKey || (a.actorUserId ? String(a.actorUserId) : 'system');
+              if (!seen.has(k)) {
+                seen.add(k);
+                base.push({ key: k, label: a.actorDisplay || a.actorName || k });
+              }
+            });
+            return base;
+          })();
+
+          const filteredLogs = rawLogs.filter((a) => {
+            if (auditModuleFilter && (a.module || 'System & Governance') !== auditModuleFilter) {
+              return false;
+            }
+            if (auditUserFilter) {
+              const rowKey = a.actorKey || (a.actorUserId ? String(a.actorUserId) : 'system');
+              if (rowKey !== auditUserFilter) return false;
+            }
+            if (auditFromDate && a.createdAtUtc) {
+              const rowTime = new Date(a.createdAtUtc).getTime();
+              const startTime = new Date(`${auditFromDate}T00:00:00Z`).getTime();
+              if (!Number.isNaN(startTime) && rowTime < startTime) return false;
+            }
+            if (auditToDate && a.createdAtUtc) {
+              const rowTime = new Date(a.createdAtUtc).getTime();
+              const endTime = new Date(`${auditToDate}T23:59:59.999Z`).getTime();
+              if (!Number.isNaN(endTime) && rowTime > endTime) return false;
+            }
+            return true;
+          });
+
+          const hasActiveAuditFilters = Boolean(
+            auditModuleFilter || auditUserFilter || auditFromDate || auditToDate
+          );
+
+          const applyQuickDatePreset = (days: number | null) => {
+            if (days === null) {
+              setAuditFromDate('');
+              setAuditToDate('');
+              loadAuditLogs({ fromDate: '', toDate: '' });
+              return;
+            }
+            const now = new Date();
+            const endStr = now.toISOString().split('T')[0];
+            const start = new Date(now);
+            start.setUTCDate(start.getUTCDate() - (days - 1));
+            const startStr = start.toISOString().split('T')[0];
+            setAuditFromDate(startStr);
+            setAuditToDate(endStr);
+            loadAuditLogs({ fromDate: startStr, toDate: endStr });
+          };
+
+          return (
+            <div className="space-y-6">
+              {/* Audit Trail Report Filter Bar: Module, Date Range & User */}
+              <div className="bg-white rounded-2xl border border-[#E2E7E4] p-5 space-y-4 text-xs shadow-2xs">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-bold text-sm text-[#17211D]">
+                      Audit Trail Report Filters (Module, Date &amp; Users)
+                    </h3>
+                    <p className="text-[#65716B] mt-0.5">
+                      Narrow platform audit records by functional module, actor user account, and
+                      exact date window.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => applyQuickDatePreset(1)}
+                      className="px-2.5 py-1 rounded-lg border border-[#D8DFDC] bg-[#F6F7F3] hover:bg-[#EAF6EE] font-semibold text-[#123D32] cursor-pointer"
+                    >
+                      Today
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyQuickDatePreset(7)}
+                      className="px-2.5 py-1 rounded-lg border border-[#D8DFDC] bg-[#F6F7F3] hover:bg-[#EAF6EE] font-semibold text-[#123D32] cursor-pointer"
+                    >
+                      Last 7 Days
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyQuickDatePreset(30)}
+                      className="px-2.5 py-1 rounded-lg border border-[#D8DFDC] bg-[#F6F7F3] hover:bg-[#EAF6EE] font-semibold text-[#123D32] cursor-pointer"
+                    >
+                      Last 30 Days
+                    </button>
+                    {hasActiveAuditFilters && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAuditModuleFilter('');
+                          setAuditUserFilter('');
+                          setAuditFromDate('');
+                          setAuditToDate('');
+                          loadAuditLogs({ module: '', user: '', fromDate: '', toDate: '' });
+                        }}
+                        className="px-3 py-1 rounded-lg bg-red-50 border border-red-200 text-[#C94B4B] font-bold cursor-pointer"
+                      >
+                        Reset All Filters
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                  <div>
+                    <label className="block text-[10.5px] font-bold uppercase tracking-wider text-[#4A5550] mb-1">
+                      Module
+                    </label>
+                    <select
+                      value={auditModuleFilter}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setAuditModuleFilter(val);
+                        loadAuditLogs({ module: val });
+                      }}
+                      className="w-full rounded-xl border border-[#D8DFDC] bg-white px-3 py-2 text-xs font-semibold text-[#17211D]"
+                    >
+                      <option value="">All Modules ({moduleOptions.length})</option>
+                      {moduleOptions.map((mod) => (
+                        <option key={mod} value={mod}>
+                          {mod}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10.5px] font-bold uppercase tracking-wider text-[#4A5550] mb-1">
+                      User
+                    </label>
+                    <select
+                      value={auditUserFilter}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setAuditUserFilter(val);
+                        loadAuditLogs({ user: val });
+                      }}
+                      className="w-full rounded-xl border border-[#D8DFDC] bg-white px-3 py-2 text-xs font-semibold text-[#17211D]"
+                    >
+                      <option value="">All Users ({userOptions.length})</option>
+                      {userOptions.map((u) => (
+                        <option key={u.key} value={u.key}>
+                          {u.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10.5px] font-bold uppercase tracking-wider text-[#4A5550] mb-1">
+                      From Date
+                    </label>
+                    <input
+                      type="date"
+                      value={auditFromDate}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setAuditFromDate(val);
+                        loadAuditLogs({ fromDate: val });
+                      }}
+                      className="w-full rounded-xl border border-[#D8DFDC] bg-white px-3 py-2 text-xs font-semibold text-[#17211D]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[10.5px] font-bold uppercase tracking-wider text-[#4A5550] mb-1">
+                      To Date
+                    </label>
+                    <input
+                      type="date"
+                      value={auditToDate}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setAuditToDate(val);
+                        loadAuditLogs({ toDate: val });
+                      }}
+                      className="w-full rounded-xl border border-[#D8DFDC] bg-white px-3 py-2 text-xs font-semibold text-[#17211D]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <AdminDataTable
+                title="Immutable Platform Audit Trail Report"
+                subtitle="Filter privileged governance & operational events by Module, Date, User, or Action and export to CSV."
+                data={filteredLogs}
+                loading={auditLoading}
+                rowKey={(a: any) => a.id}
+                defaultPageSize={25}
+                exportFilename="ogalandlord-audit-trail-report"
+                searchPlaceholder="Search module, user, summary, action, or target ID…"
+                select2Filters={[
+                  {
+                    key: 'module',
+                    label: 'Module',
+                    placeholder: 'All Modules',
+                    getValue: (a: any) => a.module || 'System & Governance',
+                  },
+                  {
+                    key: 'user',
+                    label: 'User',
+                    placeholder: 'All Users',
+                    getValue: (a: any) => a.actorDisplay || a.actorName || 'System',
+                  },
+                  {
+                    key: 'action',
+                    label: 'Audit Action',
+                    placeholder: 'All Audit Actions',
+                    getValue: (a: any) => a.action,
+                  },
+                ]}
+                columns={[
+                  {
+                    key: 'createdAtUtc',
+                    header: 'Date & Time',
+                    accessor: (a: any) => a.createdAtUtc,
+                    render: (a: any) => (
+                      <span className="text-[#65716B] tabular-nums whitespace-nowrap">
+                        {new Date(a.createdAtUtc).toLocaleString()}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'module',
+                    header: 'Module',
+                    accessor: (a: any) => a.module || 'System & Governance',
+                    render: (a: any) => (
+                      <span className="inline-block px-2.5 py-0.5 rounded-full bg-[#EAF6EE] text-[#123D32] font-bold text-[11px]">
+                        {a.module || 'System & Governance'}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'actorDisplay',
+                    header: 'User',
+                    accessor: (a: any) => a.actorDisplay || a.actorName || 'System',
+                    render: (a: any) => (
+                      <div>
+                        <div className="font-semibold text-[#17211D]">
+                          {a.actorName || 'System'}
+                        </div>
+                        {a.actorEmail && (
+                          <div className="text-[10.5px] text-[#65716B]">{a.actorEmail}</div>
+                        )}
+                      </div>
+                    ),
+                  },
+                  {
+                    key: 'summary',
+                    header: 'Activity & Action',
+                    accessor: (a: any) => a.summary || a.action,
+                    searchText: (a: any) => `${a.summary || ''} ${a.action || ''}`,
+                    render: (a: any) => (
+                      <div>
+                        <div className="font-semibold text-[#17211D]">
+                          {a.summary || a.action}
+                        </div>
+                        <div className="font-mono text-[10.5px] text-[#16845B]">{a.action}</div>
+                      </div>
+                    ),
+                  },
+                  {
+                    key: 'entityType',
+                    header: 'Entity Type',
+                    accessor: (a: any) => a.entityType || a.entityName || 'System',
+                    render: (a: any) => a.entityType || a.entityName || 'System',
+                  },
+                  {
+                    key: 'entityId',
+                    header: 'Target ID',
+                    cellClassName: 'font-mono text-[11px] text-[#65716B]',
+                    accessor: (a: any) => a.entityId || '',
+                    render: (a: any) => a.entityId || '—',
+                  },
+                ]}
+              />
+
+              <AdminDataTable
+                title="Transactional Outbox Relay Status (RabbitMQ)"
               subtitle="Inspect domain integration events and filter by Routing Key or Broker Delivery Status."
               data={auditData.outboxMessages || []}
               rowKey={(o: any) => o.id}
@@ -3095,7 +3471,8 @@ export const App: React.FC = () => {
               ]}
             />
           </div>
-        )}
+          );
+        })()}
 
         {section === 'lookup-setup' && (
           <LookupAndLocationsSetup
@@ -3109,6 +3486,13 @@ export const App: React.FC = () => {
             adminFetch={adminFetch}
             onBanner={(msg) => setBanner(msg)}
             onModeChanged={(m) => setRuntimeMode(m)}
+          />
+        )}
+
+        {section === 'mobile-app-links' && (
+          <MobileAppLinksSetup
+            adminFetch={adminFetch}
+            onBanner={(msg) => setBanner(msg)}
           />
         )}
       </main>
@@ -3130,30 +3514,40 @@ export const App: React.FC = () => {
                 </p>
               </div>
               <button
-                onClick={() => setPlanModalOpen(false)}
+                onClick={() => {
+                  setModalError(null);
+                  setPlanModalOpen(false);
+                }}
                 className="p-1.5 rounded-lg hover:bg-[#F6F7F3] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+            <ModalErrorAlert error={modalError} onDismiss={() => setModalError(null)} />
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                if (editingPlan) {
-                  await adminFetch(`/admin/subscriptions/plans/${editingPlan.id}`, {
-                    method: 'PUT',
-                    body: JSON.stringify(planForm),
-                  });
-                  setBanner(`Updated package '${planForm.name}' and synced permissions.`);
-                } else {
-                  await adminFetch('/admin/subscriptions/plans', {
-                    method: 'POST',
-                    body: JSON.stringify(planForm),
-                  });
-                  setBanner(`Created ${planForm.audience} package '${planForm.name}'.`);
+                setModalError(null);
+                try {
+                  if (editingPlan) {
+                    await adminFetch(`/admin/subscriptions/plans/${editingPlan.id}`, {
+                      method: 'PUT',
+                      body: JSON.stringify(planForm),
+                    });
+                    setBanner(`Updated package '${planForm.name}' and synced permissions.`);
+                  } else {
+                    await adminFetch('/admin/subscriptions/plans', {
+                      method: 'POST',
+                      body: JSON.stringify(planForm),
+                    });
+                    setBanner(`Created ${planForm.audience} package '${planForm.name}'.`);
+                  }
+                  setModalError(null);
+                  setPlanModalOpen(false);
+                  await loadAllConsoleData();
+                } catch (err: any) {
+                  setModalError(formatErrorMessage(err, 'Unable to save subscription package.'));
                 }
-                setPlanModalOpen(false);
-                await loadAllConsoleData();
               }}
               className="space-y-4 text-xs"
             >
@@ -3488,31 +3882,43 @@ export const App: React.FC = () => {
                 Assign Annual Subscription — {assignSubOrg.organisationName}
               </h3>
               <button
-                onClick={() => setAssignSubOrg(null)}
+                onClick={() => {
+                  setModalError(null);
+                  setAssignSubOrg(null);
+                }}
                 className="p-1.5 rounded-lg hover:bg-[#F6F7F3] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+            <ModalErrorAlert error={modalError} onDismiss={() => setModalError(null)} />
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                await adminFetch(
-                  `/admin/subscriptions/organisations/${assignSubOrg.organisationId}/assign`,
-                  {
-                    method: 'POST',
-                    body: JSON.stringify({
-                      subscriptionPlanId: assignPlanId,
-                      billingCycle: 'Annual',
-                      status: 'Active',
-                      durationYears: assignYears,
-                      durationMonths: assignYears * 12,
-                    }),
-                  }
-                );
-                setBanner(`Annual subscription updated for ${assignSubOrg.organisationName}.`);
-                setAssignSubOrg(null);
-                await loadOrgSubscriptions(orgSubs.page, orgSubs.pageSize);
+                setModalError(null);
+                try {
+                  await adminFetch(
+                    `/admin/subscriptions/organisations/${assignSubOrg.organisationId}/assign`,
+                    {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        subscriptionPlanId: assignPlanId,
+                        billingCycle: 'Annual',
+                        status: 'Active',
+                        durationYears: assignYears,
+                        durationMonths: assignYears * 12,
+                      }),
+                    }
+                  );
+                  setBanner(`Annual subscription updated for ${assignSubOrg.organisationName}.`);
+                  setModalError(null);
+                  setAssignSubOrg(null);
+                  await loadOrgSubscriptions(orgSubs.page, orgSubs.pageSize);
+                } catch (err: any) {
+                  setModalError(
+                    formatErrorMessage(err, 'Unable to assign annual subscription package.')
+                  );
+                }
               }}
               className="space-y-3"
             >

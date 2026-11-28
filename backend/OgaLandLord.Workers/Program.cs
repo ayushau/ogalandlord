@@ -1,14 +1,18 @@
+using Hangfire;
 using OgaLandLord.Application.Common;
 using OgaLandLord.Domain.Common;
 using OgaLandLord.Infrastructure;
 using OgaLandLord.Infrastructure.Jobs;
+using OgaLandLord.Infrastructure.Secrets;
 
 var builder = Host.CreateApplicationBuilder(args);
+builder.Configuration.AddGoogleSecretManager(builder.Environment.EnvironmentName);
 
 builder.Services.AddSingleton<ICurrentUserContext>(new WorkerSystemUserContext());
 builder.Services.AddSingleton<IRealtimeMessenger, NoOpWorkerRealtimeMessenger>();
 builder.Services.AddOgaLandLordInfrastructure(builder.Configuration, includeHangfireAndBus: true);
 builder.Services.AddScoped<ScheduledPlatformJobs>();
+builder.Services.AddHangfireServer();
 
 var host = builder.Build();
 host.Run();

@@ -204,7 +204,8 @@ public enum ConversationType
     PropertySpecific = 2,
     GroupChatroom = 3,
     StaffCommunication = 4,
-    MarketplaceEnquiry = 5
+    MarketplaceEnquiry = 5,
+    PeerTenantChat = 6
 }
 
 public enum AnnouncementTargetType

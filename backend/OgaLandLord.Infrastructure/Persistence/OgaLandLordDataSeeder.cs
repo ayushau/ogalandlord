@@ -101,6 +101,14 @@ public static class OgaLandLordDataSeeder
                 ALTER TABLE property.""Properties"" ADD COLUMN IF NOT EXISTS ""PropertyTypeLabel"" text NULL;
                 ALTER TABLE property.""Properties"" ADD COLUMN IF NOT EXISTS ""ConditionLabel"" text NULL;
 
+                ALTER TABLE identity.""Users"" ADD COLUMN IF NOT EXISTS ""FailedLoginAttempts"" integer NOT NULL DEFAULT 0;
+                ALTER TABLE identity.""Users"" ADD COLUMN IF NOT EXISTS ""LockedOutUntilUtc"" timestamp with time zone NULL;
+                ALTER TABLE identity.""Users"" ADD COLUMN IF NOT EXISTS ""PasswordResetFailedAttempts"" integer NOT NULL DEFAULT 0;
+                CREATE INDEX IF NOT EXISTS ""IX_Users_Email_Lower"" ON identity.""Users"" (LOWER(""Email""));
+                CREATE INDEX IF NOT EXISTS ""IX_OrganisationSubscriptions_Org_Status_Expires"" ON organisation.""OrganisationSubscriptions"" (""OrganisationId"", ""Status"", ""ExpiresAtUtc"" DESC);
+                CREATE INDEX IF NOT EXISTS ""IX_PropertyListings_Status_PublishedAt"" ON marketplace.""PropertyListings"" (""Status"", ""PublishedAtUtc"" DESC);
+                CREATE INDEX IF NOT EXISTS ""IX_HouseHuntingEntitlements_User_Active_Expires"" ON house_hunting.""HouseHuntingEntitlements"" (""UserId"", ""IsActive"", ""ExpiresAtUtc"" DESC);
+
                 ALTER TABLE subscription.""SubscriptionPlans"" ADD COLUMN IF NOT EXISTS ""Audience"" text NOT NULL DEFAULT 'Landlord';
                 ALTER TABLE subscription.""SubscriptionPlans"" ADD COLUMN IF NOT EXISTS ""IsFreemium"" boolean NOT NULL DEFAULT false;
                 ALTER TABLE subscription.""SubscriptionPlans"" ADD COLUMN IF NOT EXISTS ""FeaturesJson"" text NOT NULL DEFAULT '[]';
@@ -158,6 +166,7 @@ public static class OgaLandLordDataSeeder
                 ALTER TABLE ai.""AIUsageRecords"" ADD COLUMN IF NOT EXISTS ""CreditsUsed"" numeric(18,4) NOT NULL DEFAULT 0;
                 ALTER TABLE ai.""AIUsageRecords"" ADD COLUMN IF NOT EXISTS ""CreditsBalanceAfter"" numeric(18,4) NULL;
                 ALTER TABLE ai.""AIUsageRecords"" ADD COLUMN IF NOT EXISTS ""PricePerCreditNgn"" numeric(18,2) NOT NULL DEFAULT 0;
+                ALTER TABLE ai.""AIUsageRecords"" ADD COLUMN IF NOT EXISTS ""ProfitMarginPercent"" numeric(18,2) NOT NULL DEFAULT 500.00;
                 ALTER TABLE ai.""AIUsageRecords"" ADD COLUMN IF NOT EXISTS ""ChargedAmountNgn"" numeric(18,4) NOT NULL DEFAULT 0;
                 ALTER TABLE ai.""AIUsageRecords"" ADD COLUMN IF NOT EXISTS ""ChargedAmountUsd"" numeric(18,6) NOT NULL DEFAULT 0;
                 ALTER TABLE ai.""AIUsageRecords"" ADD COLUMN IF NOT EXISTS ""InputCostPer1kTokensUsd"" numeric(18,6) NOT NULL DEFAULT 0;
@@ -309,8 +318,10 @@ public static class OgaLandLordDataSeeder
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""OandaDailyAsk"" numeric(18,4) NULL;
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""OandaRateDate"" text NULL;
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""ExchangeRateLastSyncedAtUtc"" timestamp with time zone NULL;
+                ALTER TABLE ai.""TenantAiCreditTransactions"" ADD COLUMN IF NOT EXISTS ""ProfitMarginPercent"" numeric(18,2) NOT NULL DEFAULT 500.00;
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""TenantPricePerCreditNgn"" numeric(18,2) NOT NULL DEFAULT 50.00;
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""TenantMinCreditPurchase"" numeric(18,2) NOT NULL DEFAULT 10.00;
+                ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""TenantAiProfitMarginPercent"" numeric(18,2) NOT NULL DEFAULT 500.00;
                 ALTER TABLE property.""Units"" ADD COLUMN IF NOT EXISTS ""AgencyFeeAmount"" numeric(18,2) NOT NULL DEFAULT 0;
                 ALTER TABLE property.""Units"" ADD COLUMN IF NOT EXISTS ""IsEnabled"" boolean NOT NULL DEFAULT true;
                 ALTER TABLE property.""Units"" ADD COLUMN IF NOT EXISTS ""IsMarkedVacant"" boolean NOT NULL DEFAULT false;
@@ -417,6 +428,13 @@ public static class OgaLandLordDataSeeder
 
                 ALTER TABLE discovery.""ExternalListings"" ADD COLUMN IF NOT EXISTS ""CoverImageUrl"" text NULL;
                 ALTER TABLE discovery.""ExternalListings"" ADD COLUMN IF NOT EXISTS ""MediaUrlsJson"" text NULL;
+
+                ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""GooglePlayStoreUrl"" text NOT NULL DEFAULT 'https://play.google.com/store/apps/details?id=ng.ogalandlord.app';
+                ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""AppleAppStoreUrl"" text NOT NULL DEFAULT 'https://apps.apple.com/app/ogalandlord/id6730000000';
+
+                ALTER TABLE tenancy.""TenantInvitations"" ADD COLUMN IF NOT EXISTS ""IsDeactivated"" boolean NOT NULL DEFAULT false;
+                ALTER TABLE tenancy.""TenantInvitations"" ADD COLUMN IF NOT EXISTS ""DeactivatedAtUtc"" timestamp with time zone NULL;
+                ALTER TABLE tenancy.""TenantInvitations"" ADD COLUMN IF NOT EXISTS ""DeactivatedByUserId"" uuid NULL;
             ", ct);
         }
 
@@ -426,7 +444,6 @@ public static class OgaLandLordDataSeeder
         {
             await EnsureAnnualSubscriptionPlansAsync(db, ct);
             await EnsureSeededUnitChargesAndBillsAsync(db, ct);
-            await EnsureTenancyLifecycleSamplesAsync(db, ct);
             await EnsureListingNpcMetadataAndDiverseCatalogAsync(db, valuationEngine, ct);
             await PublicRentalConnectorsSeeder.EnsureSeededAsync(db, ct);
             return;

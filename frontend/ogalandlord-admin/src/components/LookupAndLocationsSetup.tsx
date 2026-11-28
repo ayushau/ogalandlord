@@ -13,6 +13,8 @@ import {
   X,
 } from 'lucide-react';
 import { ActionButton } from '@shared-ui/ActionButton';
+import { ModalErrorAlert, formatErrorMessage } from '@shared-ui/StatusBanner';
+import { WarningConfirmDialog } from '@shared-ui/WarningConfirmDialog';
 import { AdminDataTable, Select2Single } from './AdminDataTable';
 
 interface LookupAndLocationsSetupProps {
@@ -50,6 +52,7 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
   const [loadingLookups, setLoadingLookups] = useState<boolean>(false);
 
   // Add / Edit Lookup Modal
+  const [modalError, setModalError] = useState<string | null>(null);
   const [lookupModalOpen, setLookupModalOpen] = useState<boolean>(false);
   const [editingLookup, setEditingLookup] = useState<any | null>(null);
   const [lkCategory, setLkCategory] = useState<string>('PropertyType');
@@ -216,6 +219,7 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
 
   // --- Lookup Handlers ---
   const openCreateLookupModal = () => {
+    setModalError(null);
     setEditingLookup(null);
     const defaultCat =
       selectedCategory === 'ALL' || selectedCategory === 'HouseHuntingArea'
@@ -231,6 +235,7 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
   };
 
   const openEditLookupModal = (item: any) => {
+    setModalError(null);
     setEditingLookup(item);
     setLkCategory(item.category);
     setLkLabel(item.label || '');
@@ -243,43 +248,53 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
 
   const handleSaveLookup = async (e: React.FormEvent) => {
     e.preventDefault();
-    const payload = {
-      category: lkCategory,
-      label: lkLabel,
-      code: lkCode.trim() || null,
-      description: lkDescription.trim() || null,
-      sortOrder: Number(lkSortOrder),
-      isActive: lkActive,
-    };
+    setModalError(null);
+    try {
+      const payload = {
+        category: lkCategory,
+        label: lkLabel,
+        code: lkCode.trim() || null,
+        description: lkDescription.trim() || null,
+        sortOrder: Number(lkSortOrder),
+        isActive: lkActive,
+      };
 
-    if (editingLookup) {
-      await adminFetch(`/admin/lookups/${editingLookup.id}`, {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      });
-      onBanner(`Updated lookup option "${lkLabel}".`);
-    } else {
-      await adminFetch('/admin/lookups', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-      onBanner(`Added "${lkLabel}" to ${lkCategory}.`);
+      if (editingLookup) {
+        await adminFetch(`/admin/lookups/${editingLookup.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        onBanner(`Updated lookup option "${lkLabel}".`);
+      } else {
+        await adminFetch('/admin/lookups', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        onBanner(`Added "${lkLabel}" to ${lkCategory}.`);
+      }
+      setLookupModalOpen(false);
+      await loadLookups();
+    } catch (err: any) {
+      setModalError(formatErrorMessage(err, 'Unable to save lookup option.'));
     }
-    setLookupModalOpen(false);
-    await loadLookups();
   };
 
   const handleToggleLookup = async (item: any) => {
-    await adminFetch(`/admin/lookups/${item.id}/toggle`, {
-      method: 'PATCH',
-      body: JSON.stringify({ isActive: !item.isActive }),
-    });
-    onBanner(`"${item.label}" is now ${!item.isActive ? 'Active' : 'Disabled'}.`);
-    await loadLookups();
+    try {
+      await adminFetch(`/admin/lookups/${item.id}/toggle`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: !item.isActive }),
+      });
+      onBanner(`"${item.label}" is now ${!item.isActive ? 'Active' : 'Disabled'}.`);
+      await loadLookups();
+    } catch (err: any) {
+      onBanner(formatErrorMessage(err, 'Unable to update lookup option status.'));
+    }
   };
 
   // --- State-Mapped Neighbourhood Handlers ---
   const openAddNeighbourhoodModal = (preselectedStateId?: string) => {
+    setModalError(null);
     const defaultState =
       preselectedStateId ||
       selectedNbStateId ||
@@ -297,12 +312,13 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
 
   const handleCreateNeighbourhoods = async (e: React.FormEvent) => {
     e.preventDefault();
+    setModalError(null);
     if (!nbStateId) {
-      onBanner('Please select a parent State.');
+      setModalError('Please select a parent State before saving.');
       return;
     }
     if (parsedCsvPreview.length === 0) {
-      onBanner('Please enter at least one neighbourhood name.');
+      setModalError('Please enter at least one neighbourhood name.');
       return;
     }
 
@@ -329,11 +345,12 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
       setNbCreateModalOpen(false);
       await Promise.all([loadNeighbourhoods(), loadLocations(), loadLookups()]);
     } catch (err: any) {
-      onBanner(err.message || 'Unable to add neighbourhood(s) to state.');
+      setModalError(formatErrorMessage(err, 'Unable to add neighbourhood(s) to state.'));
     }
   };
 
   const openEditNeighbourhoodModal = (nb: any) => {
+    setModalError(null);
     setEditingNb(nb);
     setNbStateId(nb.stateId);
     setEditNbName(nb.name || '');
@@ -346,6 +363,7 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
   const handleUpdateNeighbourhood = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingNb) return;
+    setModalError(null);
     try {
       await adminFetch(`/admin/locations/neighbourhoods/${editingNb.id}`, {
         method: 'PUT',
@@ -362,7 +380,7 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
       setEditingNb(null);
       await Promise.all([loadNeighbourhoods(), loadLocations(), loadLookups()]);
     } catch (err: any) {
-      onBanner(err.message || 'Unable to update neighbourhood.');
+      setModalError(formatErrorMessage(err, 'Unable to update neighbourhood.'));
     }
   };
 
@@ -376,23 +394,28 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
       setDeletingNb(null);
       await Promise.all([loadNeighbourhoods(), loadLocations(), loadLookups()]);
     } catch (err: any) {
-      onBanner(err.message || 'Unable to remove neighbourhood from state.');
+      onBanner(formatErrorMessage(err, 'Unable to remove neighbourhood from state.'));
     }
   };
 
   const handleToggleNeighbourhood = async (nb: any) => {
-    await adminFetch(`/admin/locations/neighbourhoods/${nb.id}/toggle`, {
-      method: 'PATCH',
-      body: JSON.stringify({ isActive: !nb.isActive }),
-    });
-    onBanner(
-      `Neighbourhood "${nb.name}" (${nb.stateName}) ${!nb.isActive ? 'enabled' : 'disabled'}.`
-    );
-    await Promise.all([loadNeighbourhoods(), loadLocations(), loadLookups()]);
+    try {
+      await adminFetch(`/admin/locations/neighbourhoods/${nb.id}/toggle`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: !nb.isActive }),
+      });
+      onBanner(
+        `Neighbourhood "${nb.name}" (${nb.stateName}) ${!nb.isActive ? 'enabled' : 'disabled'}.`
+      );
+      await Promise.all([loadNeighbourhoods(), loadLocations(), loadLookups()]);
+    } catch (err: any) {
+      onBanner(formatErrorMessage(err, 'Unable to update neighbourhood status.'));
+    }
   };
 
   // --- State & LGA Handlers ---
   const openCreateStateModal = () => {
+    setModalError(null);
     setEditingState(null);
     setStName('');
     setStCode('');
@@ -404,6 +427,7 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
   };
 
   const openEditStateModal = (s: any) => {
+    setModalError(null);
     setEditingState(s);
     setStName(s.name || '');
     setStCode(s.code || '');
@@ -416,41 +440,51 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
 
   const handleSaveState = async (e: React.FormEvent) => {
     e.preventDefault();
-    const payload = {
-      name: stName,
-      code: stCode,
-      capitalCity: stCapital,
-      geopoliticalZone: stZone,
-      sortOrder: Number(stSortOrder),
-      isActive: stActive,
-    };
-    if (editingState) {
-      await adminFetch(`/admin/locations/states/${editingState.id}`, {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      });
-      onBanner(`Updated state "${stName}".`);
-    } else {
-      await adminFetch('/admin/locations/states', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-      onBanner(`Created state "${stName}".`);
+    setModalError(null);
+    try {
+      const payload = {
+        name: stName,
+        code: stCode,
+        capitalCity: stCapital,
+        geopoliticalZone: stZone,
+        sortOrder: Number(stSortOrder),
+        isActive: stActive,
+      };
+      if (editingState) {
+        await adminFetch(`/admin/locations/states/${editingState.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        onBanner(`Updated state "${stName}".`);
+      } else {
+        await adminFetch('/admin/locations/states', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        onBanner(`Created state "${stName}".`);
+      }
+      setStateModalOpen(false);
+      await Promise.all([loadLocations(), loadNeighbourhoods()]);
+    } catch (err: any) {
+      setModalError(formatErrorMessage(err, 'Unable to save State record.'));
     }
-    setStateModalOpen(false);
-    await Promise.all([loadLocations(), loadNeighbourhoods()]);
   };
 
   const handleToggleState = async (s: any) => {
-    await adminFetch(`/admin/locations/states/${s.id}/toggle`, {
-      method: 'PATCH',
-      body: JSON.stringify({ isActive: !s.isActive }),
-    });
-    onBanner(`State "${s.name}" ${!s.isActive ? 'enabled' : 'disabled'}.`);
-    await loadLocations();
+    try {
+      await adminFetch(`/admin/locations/states/${s.id}/toggle`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: !s.isActive }),
+      });
+      onBanner(`State "${s.name}" ${!s.isActive ? 'enabled' : 'disabled'}.`);
+      await loadLocations();
+    } catch (err: any) {
+      onBanner(formatErrorMessage(err, 'Unable to update State status.'));
+    }
   };
 
   const openCreateLgaModal = () => {
+    setModalError(null);
     setEditingLga(null);
     const defaultSt = states.find((s) => s.name === 'Lagos')?.id || states[0]?.id || '';
     setLgaStateId(defaultSt);
@@ -461,6 +495,7 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
   };
 
   const openEditLgaModal = (lga: any) => {
+    setModalError(null);
     setEditingLga(lga);
     setLgaStateId(lga.stateId);
     setLgaName(lga.name || '');
@@ -471,36 +506,45 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
 
   const handleSaveLga = async (e: React.FormEvent) => {
     e.preventDefault();
-    const payload = {
-      stateId: lgaStateId,
-      name: lgaName,
-      sortOrder: Number(lgaSortOrder),
-      isActive: lgaActive,
-    };
-    if (editingLga) {
-      await adminFetch(`/admin/locations/lgas/${editingLga.id}`, {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      });
-      onBanner(`Updated LGA "${lgaName}".`);
-    } else {
-      await adminFetch('/admin/locations/lgas', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-      onBanner(`Mapped new LGA "${lgaName}".`);
+    setModalError(null);
+    try {
+      const payload = {
+        stateId: lgaStateId,
+        name: lgaName,
+        sortOrder: Number(lgaSortOrder),
+        isActive: lgaActive,
+      };
+      if (editingLga) {
+        await adminFetch(`/admin/locations/lgas/${editingLga.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        onBanner(`Updated LGA "${lgaName}".`);
+      } else {
+        await adminFetch('/admin/locations/lgas', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        onBanner(`Mapped new LGA "${lgaName}".`);
+      }
+      setLgaModalOpen(false);
+      await loadLocations();
+    } catch (err: any) {
+      setModalError(formatErrorMessage(err, 'Unable to save Local Government Area.'));
     }
-    setLgaModalOpen(false);
-    await loadLocations();
   };
 
   const handleToggleLga = async (lga: any) => {
-    await adminFetch(`/admin/locations/lgas/${lga.id}/toggle`, {
-      method: 'PATCH',
-      body: JSON.stringify({ isActive: !lga.isActive }),
-    });
-    onBanner(`LGA "${lga.name}" (${lga.stateName}) ${!lga.isActive ? 'enabled' : 'disabled'}.`);
-    await loadLocations();
+    try {
+      await adminFetch(`/admin/locations/lgas/${lga.id}/toggle`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: !lga.isActive }),
+      });
+      onBanner(`LGA "${lga.name}" (${lga.stateName}) ${!lga.isActive ? 'enabled' : 'disabled'}.`);
+      await loadLocations();
+    } catch (err: any) {
+      onBanner(formatErrorMessage(err, 'Unable to update LGA status.'));
+    }
   };
 
   const selectedStateObj = states.find((s) => s.id === selectedNbStateId);
@@ -1290,12 +1334,17 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
               </h3>
               <button
                 type="button"
-                onClick={() => setNbCreateModalOpen(false)}
+                onClick={() => {
+                  setModalError(null);
+                  setNbCreateModalOpen(false);
+                }}
                 className="p-1.5 rounded-lg hover:bg-[#F6F7F3] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            <ModalErrorAlert error={modalError} onDismiss={() => setModalError(null)} />
 
             <form onSubmit={handleCreateNeighbourhoods} className="space-y-3.5">
               <div>
@@ -1420,12 +1469,17 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
               </h3>
               <button
                 type="button"
-                onClick={() => setEditingNb(null)}
+                onClick={() => {
+                  setModalError(null);
+                  setEditingNb(null);
+                }}
                 className="p-1.5 rounded-lg hover:bg-[#F6F7F3] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            <ModalErrorAlert error={modalError} onDismiss={() => setModalError(null)} />
 
             <form onSubmit={handleUpdateNeighbourhood} className="space-y-3.5">
               <div>
@@ -1507,44 +1561,22 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
       )}
 
       {/* ===================================================================== */}
-      {/* MODAL C: REMOVE NEIGHBOURHOOD CONFIRMATION                            */}
+      {/* MODAL C: STYLED WARNING DIALOG FOR NEIGHBOURHOOD REMOVAL              */}
       {/* ===================================================================== */}
-      {deletingNb && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl text-xs">
-            <div className="flex items-center justify-between">
-              <h3 className="font-bold text-base text-[#17211D]">Remove Neighbourhood</h3>
-              <button
-                type="button"
-                onClick={() => setDeletingNb(null)}
-                className="p-1.5 rounded-lg hover:bg-[#F6F7F3] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <p className="text-sm text-[#4A5550] leading-relaxed">
-              Are you sure you want to remove{' '}
-              <strong className="text-[#17211D]">{deletingNb.name}</strong> from{' '}
-              <strong className="text-[#123D32]">{deletingNb.stateName}</strong>? This immediately
-              updates the House-Hunting neighbourhood token cache.
-            </p>
-
-            <div className="flex justify-end gap-2 pt-3 border-t border-[#E2E7E4]">
-              <ActionButton variant="outline" onClick={() => setDeletingNb(null)}>
-                Cancel
-              </ActionButton>
-              <ActionButton
-                variant="danger"
-                loadingText="Removing…"
-                onClick={handleConfirmDeleteNeighbourhood}
-              >
-                <Trash2 className="w-3.5 h-3.5" /> Remove from {deletingNb.stateName}
-              </ActionButton>
-            </div>
-          </div>
-        </div>
-      )}
+      <WarningConfirmDialog
+        open={Boolean(deletingNb)}
+        title="Remove Neighbourhood from State"
+        itemLabel={deletingNb ? `${deletingNb.name} (${deletingNb.stateName})` : undefined}
+        description={
+          deletingNb
+            ? `Are you sure you want to remove "${deletingNb.name}" from ${deletingNb.stateName}?`
+            : ''
+        }
+        warningNote="Removing this neighbourhood immediately updates State location dropdowns and refreshes the House-Hunting neighbourhood token cache."
+        confirmText={deletingNb ? `Remove from ${deletingNb.stateName}` : 'Remove Neighbourhood'}
+        onCancel={() => setDeletingNb(null)}
+        onConfirm={handleConfirmDeleteNeighbourhood}
+      />
 
       {/* ===================================================================== */}
       {/* MODAL 1: ADD / EDIT LOOKUP ITEM                                       */}
@@ -1560,12 +1592,17 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
               </h3>
               <button
                 type="button"
-                onClick={() => setLookupModalOpen(false)}
+                onClick={() => {
+                  setModalError(null);
+                  setLookupModalOpen(false);
+                }}
                 className="p-1.5 rounded-lg hover:bg-[#F6F7F3] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            <ModalErrorAlert error={modalError} onDismiss={() => setModalError(null)} />
 
             <form onSubmit={handleSaveLookup} className="space-y-3">
               <div>
@@ -1673,12 +1710,17 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
               </h3>
               <button
                 type="button"
-                onClick={() => setStateModalOpen(false)}
+                onClick={() => {
+                  setModalError(null);
+                  setStateModalOpen(false);
+                }}
                 className="p-1.5 rounded-lg hover:bg-[#F6F7F3] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            <ModalErrorAlert error={modalError} onDismiss={() => setModalError(null)} />
 
             <form onSubmit={handleSaveState} className="space-y-3">
               <div className="grid grid-cols-3 gap-3">
@@ -1761,12 +1803,17 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
               </h3>
               <button
                 type="button"
-                onClick={() => setLgaModalOpen(false)}
+                onClick={() => {
+                  setModalError(null);
+                  setLgaModalOpen(false);
+                }}
                 className="p-1.5 rounded-lg hover:bg-[#F6F7F3] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            <ModalErrorAlert error={modalError} onDismiss={() => setModalError(null)} />
 
             <form onSubmit={handleSaveLga} className="space-y-3">
               <div>

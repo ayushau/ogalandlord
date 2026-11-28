@@ -16,6 +16,7 @@ using OgaLandLord.Domain.Modules.Identity;
 using OgaLandLord.Domain.Modules.Lookups;
 using OgaLandLord.Domain.Modules.Notifications;
 using OgaLandLord.Domain.Modules.Storage;
+using OgaLandLord.Infrastructure.Secrets;
 
 namespace OgaLandLord.Infrastructure.Services;
 
@@ -33,9 +34,15 @@ public class JwtAndPkceTokenService : ITokenService
         IEnumerable<SystemRole> roles,
         IEnumerable<Guid> orgIds)
     {
-        var secret = _config["Jwt:SecretKey"] ?? "OgaLandLord-Super-Secure-JWT-Signing-Key-2026-Nigeria-PropTech!";
-        var issuer = _config["Jwt:Issuer"] ?? "https://api.ogalandlord.ng";
-        var audience = _config["Jwt:Audience"] ?? "ogalandlord-clients";
+        var secret = !string.IsNullOrWhiteSpace(_config["Jwt:SecretKey"])
+            ? _config["Jwt:SecretKey"]!
+            : "OgaLandLord-Super-Secure-JWT-Signing-Key-2026-Nigeria-PropTech!";
+        var issuer = !string.IsNullOrWhiteSpace(_config["Jwt:Issuer"])
+            ? _config["Jwt:Issuer"]!
+            : "https://api.ogalandlord.ng";
+        var audience = !string.IsNullOrWhiteSpace(_config["Jwt:Audience"])
+            ? _config["Jwt:Audience"]!
+            : "ogalandlord-clients";
         int expiryMinutes = int.TryParse(_config["Jwt:AccessTokenMinutes"], out int m) ? m : 30;
 
         var expiresAt = DateTime.UtcNow.AddMinutes(expiryMinutes);
@@ -185,7 +192,8 @@ public class NotificationDispatchService : INotificationService
         string safePushPreviewText,
         string? actionRoute = null,
         string? deduplicationKey = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool sendEmail = true)
     {
         if (!string.IsNullOrWhiteSpace(deduplicationKey))
         {
@@ -220,7 +228,7 @@ public class NotificationDispatchService : INotificationService
                 DeliveredAtUtc = DateTime.UtcNow
             });
         }
-        if (pref.EmailEnabled)
+        if (sendEmail && pref.EmailEnabled)
         {
             string emailStatus = "Delivered";
             string providerResp = "Local render";
@@ -301,21 +309,29 @@ public class NotificationDispatchService : INotificationService
 
 public class PaystackFlutterwaveGatewayService : IPaymentGatewayService
 {
+    private static readonly HttpClient SharedFallbackHttpClient = new() { Timeout = TimeSpan.FromSeconds(30) };
+
     private readonly IConfiguration _config;
     private readonly IAppDbContext? _db;
+    private readonly ISecretVaultService? _secretVault;
     private readonly HttpClient _http;
 
     public PaystackFlutterwaveGatewayService(IConfiguration config)
     {
         _config = config;
-        _http = new HttpClient();
+        _http = SharedFallbackHttpClient;
     }
 
-    public PaystackFlutterwaveGatewayService(HttpClient httpClient, IConfiguration config, IAppDbContext db)
+    public PaystackFlutterwaveGatewayService(
+        HttpClient httpClient,
+        IConfiguration config,
+        IAppDbContext db,
+        ISecretVaultService? secretVault = null)
     {
         _http = httpClient;
         _config = config;
         _db = db;
+        _secretVault = secretVault;
     }
 
     private async Task<PlatformRuntimeSettings?> GetRuntimeSettingsAsync(CancellationToken ct = default)
@@ -329,23 +345,63 @@ public class PaystackFlutterwaveGatewayService : IPaymentGatewayService
     private string? ResolveLivePaystackSecret(PlatformRuntimeSettings? settings)
     {
         if (!string.IsNullOrWhiteSpace(settings?.PaystackLiveSecretKey))
-            return settings!.PaystackLiveSecretKey!.Trim();
+        {
+            if (GoogleSecretManagerVaultService.IsVaultReference(settings.PaystackLiveSecretKey))
+            {
+                string secretId = GoogleSecretManagerVaultService.ExtractSecretIdFromReference(settings.PaystackLiveSecretKey)
+                                  ?? GoogleSecretCatalog.PaystackLiveSecretKey;
+                var vaulted = _secretVault?.GetCachedOrConfiguredSecret(secretId, "Payments:PaystackLiveSecretKey");
+                if (!string.IsNullOrWhiteSpace(vaulted))
+                    return vaulted.Trim();
+            }
+            else
+            {
+                return settings.PaystackLiveSecretKey.Trim();
+            }
+        }
+
+        var vaultLive = _secretVault?.GetCachedOrConfiguredSecret(GoogleSecretCatalog.PaystackLiveSecretKey, "Payments:PaystackLiveSecretKey");
+        if (!string.IsNullOrWhiteSpace(vaultLive))
+            return vaultLive.Trim();
+
         var cfgLive = _config["Payments:PaystackLiveSecretKey"];
-        if (!string.IsNullOrWhiteSpace(cfgLive))
+        if (!string.IsNullOrWhiteSpace(cfgLive) && !GoogleSecretManagerVaultService.IsVaultReference(cfgLive))
             return cfgLive.Trim();
-        var cfgKey = _config["Payments:PaystackSecretKey"];
+
+        var cfgKey = _secretVault?.GetCachedOrConfiguredSecret(GoogleSecretCatalog.PaystackSecretKey, "Payments:PaystackSecretKey")
+                     ?? _config["Payments:PaystackSecretKey"];
         if (!string.IsNullOrWhiteSpace(cfgKey) && cfgKey.StartsWith("sk_live_", StringComparison.OrdinalIgnoreCase))
             return cfgKey.Trim();
+
         return null;
     }
 
     private string? ResolveLiveFlutterwaveSecret(PlatformRuntimeSettings? settings)
     {
         if (!string.IsNullOrWhiteSpace(settings?.FlutterwaveLiveSecretKey))
-            return settings!.FlutterwaveLiveSecretKey!.Trim();
+        {
+            if (GoogleSecretManagerVaultService.IsVaultReference(settings.FlutterwaveLiveSecretKey))
+            {
+                string secretId = GoogleSecretManagerVaultService.ExtractSecretIdFromReference(settings.FlutterwaveLiveSecretKey)
+                                  ?? GoogleSecretCatalog.FlutterwaveLiveSecretKey;
+                var vaulted = _secretVault?.GetCachedOrConfiguredSecret(secretId, "Payments:FlutterwaveLiveSecretKey");
+                if (!string.IsNullOrWhiteSpace(vaulted))
+                    return vaulted.Trim();
+            }
+            else
+            {
+                return settings.FlutterwaveLiveSecretKey.Trim();
+            }
+        }
+
+        var vaultLive = _secretVault?.GetCachedOrConfiguredSecret(GoogleSecretCatalog.FlutterwaveLiveSecretKey, "Payments:FlutterwaveLiveSecretKey");
+        if (!string.IsNullOrWhiteSpace(vaultLive))
+            return vaultLive.Trim();
+
         var cfgLive = _config["Payments:FlutterwaveLiveSecretKey"];
-        if (!string.IsNullOrWhiteSpace(cfgLive))
+        if (!string.IsNullOrWhiteSpace(cfgLive) && !GoogleSecretManagerVaultService.IsVaultReference(cfgLive))
             return cfgLive.Trim();
+
         return null;
     }
 
@@ -483,18 +539,32 @@ public class PaystackFlutterwaveGatewayService : IPaymentGatewayService
 
         if (string.Equals(provider, "Flutterwave", StringComparison.OrdinalIgnoreCase))
         {
-            string flwSecretHash = (isLive && !string.IsNullOrWhiteSpace(runtime?.FlutterwaveLiveWebhookHash))
-                ? runtime!.FlutterwaveLiveWebhookHash!.Trim()
-                : (_config["Payments:FlutterwaveWebhookSecretHash"] ?? "ogl_flw_webhook_secret_2026");
+            string? liveHash = null;
+            if (isLive && !string.IsNullOrWhiteSpace(runtime?.FlutterwaveLiveWebhookHash))
+            {
+                liveHash = GoogleSecretManagerVaultService.IsVaultReference(runtime.FlutterwaveLiveWebhookHash)
+                    ? _secretVault?.GetCachedOrConfiguredSecret(
+                        GoogleSecretManagerVaultService.ExtractSecretIdFromReference(runtime.FlutterwaveLiveWebhookHash) ?? GoogleSecretCatalog.FlutterwaveLiveWebhookHash,
+                        "Payments:FlutterwaveLiveWebhookHash")
+                    : runtime.FlutterwaveLiveWebhookHash.Trim();
+            }
+
+            string? defaultFlwHash = _secretVault?.GetCachedOrConfiguredSecret(GoogleSecretCatalog.FlutterwaveWebhookHash, "Payments:FlutterwaveWebhookSecretHash")
+                                     ?? _config["Payments:FlutterwaveWebhookSecretHash"];
+            string flwSecretHash = !string.IsNullOrWhiteSpace(liveHash)
+                ? liveHash
+                : (!string.IsNullOrWhiteSpace(defaultFlwHash) ? defaultFlwHash : "ogl_flw_webhook_secret_2026");
+
             return CryptographicOperations.FixedTimeEquals(
                 Encoding.UTF8.GetBytes(signatureHeader),
                 Encoding.UTF8.GetBytes(flwSecretHash));
         }
 
         // Paystack uses HMAC-SHA512 over raw request body with secret key
+        string? defaultPskKey = _secretVault?.GetCachedOrConfiguredSecret(GoogleSecretCatalog.PaystackSecretKey, "Payments:PaystackSecretKey")
+                                ?? _config["Payments:PaystackSecretKey"];
         string paystackSecret = (isLive ? ResolveLivePaystackSecret(runtime) : null)
-                                ?? _config["Payments:PaystackSecretKey"]
-                                ?? "ogl_paystack_secret_2026";
+                                ?? (!string.IsNullOrWhiteSpace(defaultPskKey) ? defaultPskKey : "ogl_paystack_secret_2026");
         using var hmac = new HMACSHA512(Encoding.UTF8.GetBytes(paystackSecret));
         var computed = Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(rawBody))).ToLowerInvariant();
         return CryptographicOperations.FixedTimeEquals(

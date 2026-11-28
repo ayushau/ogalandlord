@@ -50,8 +50,12 @@ public sealed record ParsedRentalSearchIntent(
         if (locParts.Length > 0)
             parts.Add($"in {string.Join(", ", locParts)}");
 
-        if (MaxBudgetNgn.HasValue)
+        if (MinBudgetNgn.HasValue && MaxBudgetNgn.HasValue)
+            parts.Add($"₦{MinBudgetNgn.Value:N0}–₦{MaxBudgetNgn.Value:N0}/yr");
+        else if (MaxBudgetNgn.HasValue)
             parts.Add($"≤ ₦{MaxBudgetNgn.Value:N0}/yr");
+        else if (MinBudgetNgn.HasValue)
+            parts.Add($"≥ ₦{MinBudgetNgn.Value:N0}/yr");
 
         if (RequiredAmenities.Count > 0)
             parts.Add($"with {string.Join(", ", RequiredAmenities)}");
@@ -178,7 +182,8 @@ public interface ILiveConnectorWebScraperService
         string? ollamaModel = null,
         bool persistToBackgroundPool = false,
         CancellationToken ct = default,
-        bool logAiUsage = true);
+        bool logAiUsage = true,
+        OgaLandLord.Application.Modules.AI.RephrasedTenantSearchPrompt? preParsedPrompt = null);
 
     Task<AiTestGroundResultDto> RunInteractiveAiTestGroundAsync(
         AiTestGroundChatRequest request,
@@ -207,8 +212,23 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
         "in", "at", "on", "inside", "within", "around", "for", "rent", "to", "let", "lease",
         "please", "show", "me", "find", "search", "looking", "need", "want", "can", "i", "get",
         "any", "some", "the", "a", "an", "of", "and", "or", "with", "that", "have", "has",
-        "list", "give", "tell", "about", "there", "now", "good", "nice", "affordable"
+        "list", "give", "tell", "about", "there", "now", "good", "nice", "affordable",
+        "check", "checking", "decent", "clean", "neat", "modern", "luxury", "standard",
+        "executive", "tastefully", "finished", "built", "newly", "brand", "new",
+        "per", "annum", "pa", "yearly", "annual", "annually", "month", "monthly",
+        "naira", "ngn", "million", "millions", "thousand", "thousands",
+        "below", "under", "less", "than", "maximum", "max", "minimum", "min",
+        "above", "over", "budget", "price", "amount", "cost", "between", "from", "up", "most", "least"
     };
+
+    private static readonly string[] AllNigerianStates =
+    [
+        "Abia", "Adamawa", "Akwa Ibom", "Anambra", "Bauchi", "Bayelsa", "Benue", "Borno",
+        "Cross River", "Delta", "Ebonyi", "Edo", "Ekiti", "Enugu", "FCT", "Gombe", "Imo",
+        "Jigawa", "Kaduna", "Kano", "Katsina", "Kebbi", "Kogi", "Kwara", "Lagos", "Nasarawa",
+        "Niger", "Ogun", "Ondo", "Osun", "Oyo", "Plateau", "Rivers", "Sokoto", "Taraba",
+        "Yobe", "Zamfara"
+    ];
 
     private static readonly (string AreaName, string StateName, string PortalSlug, string[] Aliases)[] KnownCitiesAndAreas =
     [
@@ -258,23 +278,33 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
     [
         ("Orchid", "Lekki", "Lagos", ["orchid road", "orchid"]),
         ("Ikate", "Lekki", "Lagos", ["ikate elegushi", "ikate"]),
-        ("Chevron", "Lekki", "Lagos", ["chevron drive", "chevron toll", "chevron"]),
+        ("Chevron", "Lekki", "Lagos", ["chevron drive", "chevron toll", "chevron alternative", "chevron"]),
         ("Osapa", "Lekki", "Lagos", ["osapa london", "osapa"]),
         ("Agungi", "Lekki", "Lagos", ["agungi"]),
         ("Ologolo", "Lekki", "Lagos", ["ologolo"]),
         ("Igbo Efon", "Lekki", "Lagos", ["igbo efon", "igbo-efon"]),
         ("Jakande", "Lekki", "Lagos", ["jakande"]),
-        ("Ikota", "Lekki", "Lagos", ["ikota"]),
+        ("Ikota", "Lekki", "Lagos", ["ikota", "ikota villa"]),
         ("VGC", "Lekki", "Lagos", ["victoria garden city", "vgc"]),
-        ("Conservation", "Lekki", "Lagos", ["conservation road"]),
+        ("Conservation", "Lekki", "Lagos", ["conservation road", "lekki conservation"]),
         ("Lekki Phase 1", "Lekki", "Lagos", ["lekki phase 1", "lekki phase i", "phase 1 lekki"]),
+        ("Lekki Phase 2", "Lekki", "Lagos", ["lekki phase 2", "lekki phase ii"]),
         ("Oniru", "Victoria Island", "Lagos", ["oniru"]),
         ("Banana Island", "Ikoyi", "Lagos", ["banana island"]),
         ("Old Ikoyi", "Ikoyi", "Lagos", ["old ikoyi"]),
         ("Parkview", "Ikoyi", "Lagos", ["parkview"]),
         ("Sangotedo", "Ajah", "Lagos", ["sangotedo"]),
+        ("Badore", "Ajah", "Lagos", ["badore"]),
+        ("Abraham Adesanya", "Ajah", "Lagos", ["abraham adesanya"]),
+        ("Awoyaya", "Ajah", "Lagos", ["awoyaya", "abijo"]),
         ("Ikeja GRA", "Ikeja", "Lagos", ["ikeja gra"]),
-        ("Wuse 2", "Wuse", "FCT", ["wuse 2", "wuse ii"])
+        ("Opebi", "Ikeja", "Lagos", ["opebi", "allen avenue", "adeniyi jones"]),
+        ("Omole", "Ikeja", "Lagos", ["omole phase 1", "omole phase 2", "omole", "ojodu berger"]),
+        ("Wuse 2", "Wuse", "FCT", ["wuse 2", "wuse ii"]),
+        ("Bodija", "Ibadan", "Oyo", ["bodija", "old bodija", "new bodija"]),
+        ("Akobo", "Ibadan", "Oyo", ["akobo", "kolapo ishola"]),
+        ("Oluyole", "Ibadan", "Oyo", ["oluyole", "alao akala"]),
+        ("Jericho", "Ibadan", "Oyo", ["jericho", "iyaganku"])
     ];
 
     private sealed class RawCandidateAd
@@ -406,18 +436,51 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
         else if (Regex.IsMatch(lower, @"\b(?:flat|flats|apartment|apartments|penthouse)\b"))
             propCategory = "FlatApartment";
 
-        // 3. Budget (e.g. "under 10m", "below 8.5 million", "max ₦9,000,000")
+        // 3. Budget (e.g. "between 5m and 10m", "from ₦5,000,000 to ₦10,000,000", "under 10m", "above 5m")
         decimal? minBudget = null;
         decimal? maxBudget = null;
-        var maxMatch = Regex.Match(lower, @"(?:under|below|less\s+than|max(?:imum)?|up\s+to|at\s+most|not\s+more\s+than|within)\s*(?:₦|ngn|naira)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|k|thousand)?\b");
-        if (maxMatch.Success)
-            maxBudget = ParseBudgetMagnitude(maxMatch.Groups[1].Value, maxMatch.Groups[2].Value);
 
-        var betweenMatch = Regex.Match(lower, @"between\s*(?:₦|ngn)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|k)?\s*(?:and|to|-)\s*(?:₦|ngn)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|k)?\b");
-        if (betweenMatch.Success)
+        var rangePriceMatch = Regex.Match(
+            lower,
+            @"(?:between|from)\s*(?:₦|ngn|naira)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|k|thousand)?\s*(?:and|to|-|–)\s*(?:₦|ngn|naira)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|k|thousand)?\b");
+        if (rangePriceMatch.Success)
         {
-            minBudget = ParseBudgetMagnitude(betweenMatch.Groups[1].Value, betweenMatch.Groups[2].Value);
-            maxBudget = ParseBudgetMagnitude(betweenMatch.Groups[3].Value, betweenMatch.Groups[4].Value);
+            string sharedUnit = string.IsNullOrWhiteSpace(rangePriceMatch.Groups[2].Value)
+                ? rangePriceMatch.Groups[4].Value
+                : rangePriceMatch.Groups[2].Value;
+            minBudget = ParseBudgetMagnitude(rangePriceMatch.Groups[1].Value, sharedUnit);
+            maxBudget = ParseBudgetMagnitude(rangePriceMatch.Groups[3].Value, rangePriceMatch.Groups[4].Value);
+        }
+        else
+        {
+            var inlineDashBudget = Regex.Match(
+                lower,
+                @"(?:₦|ngn|naira)\s*([\d,]+(?:\.\d+)?)\s*(m|million|k|thousand)?\s*(?:to|-|–)\s*(?:₦|ngn|naira)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|k|thousand)?\b");
+            if (inlineDashBudget.Success)
+            {
+                string sharedUnit = string.IsNullOrWhiteSpace(inlineDashBudget.Groups[2].Value)
+                    ? inlineDashBudget.Groups[4].Value
+                    : inlineDashBudget.Groups[2].Value;
+                minBudget = ParseBudgetMagnitude(inlineDashBudget.Groups[1].Value, sharedUnit);
+                maxBudget = ParseBudgetMagnitude(inlineDashBudget.Groups[3].Value, inlineDashBudget.Groups[4].Value);
+            }
+        }
+
+        if (!maxBudget.HasValue)
+        {
+            var maxMatch = Regex.Match(lower, @"(?:under|below|less\s+than|max(?:imum)?|up\s+to|at\s+most|not\s+more\s+than|within)\s*(?:₦|ngn|naira)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|k|thousand)?\b");
+            if (maxMatch.Success)
+                maxBudget = ParseBudgetMagnitude(maxMatch.Groups[1].Value, maxMatch.Groups[2].Value);
+        }
+
+        if (!minBudget.HasValue)
+        {
+            var minMatch = Regex.Match(lower, @"(?:above|over|more\s+than|min(?:imum)?(?:\s+price|\s+budget)?|starting\s+from)\s*(?:₦|ngn|naira)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|k|thousand)?\b");
+            if (minMatch.Success)
+            {
+                var parsedMin = ParseBudgetMagnitude(minMatch.Groups[1].Value, minMatch.Groups[2].Value);
+                if (parsedMin >= 50_000m) minBudget = parsedMin;
+            }
         }
 
         // 4. Sub-Area / Corridor & City / Area & State
@@ -674,7 +737,8 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
         string? ollamaModel = null,
         bool persistToBackgroundPool = false,
         CancellationToken ct = default,
-        bool logAiUsage = true)
+        bool logAiUsage = true,
+        OgaLandLord.Application.Modules.AI.RephrasedTenantSearchPrompt? preParsedPrompt = null)
     {
         var validConnectors = connectors.Where(c => c.Source is not null).ToList();
         if (validConnectors.Count == 0)
@@ -685,7 +749,47 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
         string llmSelection = string.IsNullOrWhiteSpace(aiEngine) || string.Equals(aiEngine, "default", StringComparison.OrdinalIgnoreCase)
             ? persistedAi.SelectionKey
             : BuildLlmSelectionKey(aiEngine, ollamaModel);
-        var intent = ParseDeterministicSearchIntent(searchQuery, targetState);
+
+        ParsedRentalSearchIntent intent;
+        if (preParsedPrompt is not null)
+        {
+            string cleanKeywords = !string.IsNullOrWhiteSpace(preParsedPrompt.EstateStem)
+                ? preParsedPrompt.EstateStem
+                : (!string.IsNullOrWhiteSpace(preParsedPrompt.PortalSearchKeywords)
+                    ? preParsedPrompt.PortalSearchKeywords
+                    : BuildCleanPortalKeywords(preParsedPrompt.OriginalQuery, preParsedPrompt.EstateStem, preParsedPrompt.SubAreaOrRoad, preParsedPrompt.CityOrArea));
+            string cleanPhrase = BuildCleanSearchPhrase(
+                preParsedPrompt.ExactBedrooms ?? preParsedPrompt.MinBedrooms,
+                preParsedPrompt.PropertyCategory,
+                preParsedPrompt.EstateName,
+                preParsedPrompt.SubAreaOrRoad,
+                preParsedPrompt.CityOrArea,
+                preParsedPrompt.State,
+                cleanKeywords);
+
+            intent = new ParsedRentalSearchIntent(
+                OriginalQuery: !string.IsNullOrWhiteSpace(preParsedPrompt.RephrasedPrompt) ? preParsedPrompt.RephrasedPrompt : preParsedPrompt.OriginalQuery,
+                State: !string.IsNullOrWhiteSpace(targetState) && !string.Equals(targetState, "ALL", StringComparison.OrdinalIgnoreCase)
+                    ? NormalizeStateName(targetState)
+                    : preParsedPrompt.State,
+                CityOrArea: preParsedPrompt.CityOrArea,
+                SubAreaOrRoad: preParsedPrompt.SubAreaOrRoad,
+                EstateName: preParsedPrompt.EstateName,
+                EstateStem: preParsedPrompt.EstateStem,
+                ExactBedrooms: preParsedPrompt.ExactBedrooms,
+                MinBedrooms: preParsedPrompt.MinBedrooms,
+                MaxBedrooms: preParsedPrompt.MaxBedrooms,
+                PropertyCategory: preParsedPrompt.PropertyCategory,
+                MinBudgetNgn: preParsedPrompt.MinBudgetNgn,
+                MaxBudgetNgn: preParsedPrompt.MaxBudgetNgn,
+                RequiredAmenities: preParsedPrompt.RequiredAmenities,
+                CleanPortalKeywords: cleanKeywords,
+                CleanSearchPhrase: cleanPhrase);
+        }
+        else
+        {
+            intent = ParseDeterministicSearchIntent(searchQuery, targetState);
+        }
 
         // Execute all site HTTP scrapes, detail enrichments & LLM structurings concurrently (zero DbContext access inside Task.WhenAll)
         var parallelTasks = validConnectors.Select(async conn =>
@@ -994,10 +1098,10 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
             {
                 "NPC-NG" => 1,
                 "PPRO-NG" => 2,
-                "JIJI-RENTALS" => 3,
-                "BUYLETLIVE-NG" => 4,
-                "HUTBAY-NG" => 5,
-                "PRIVPROP-NG" => 6,
+                "PRIVPROP-NG" => 3,
+                "JIJI-RENTALS" => 4,
+                "BUYLETLIVE-NG" => 5,
+                "HUTBAY-NG" => 6,
                 _ => 7
             })
             .Take(6)
@@ -1326,15 +1430,43 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
             return $"https://jiji.ng{jijiLoc}/houses-apartments-for-rent?query={Uri.EscapeDataString(qStr)}";
         }
 
-        // 4. PrivateProperty Nigeria
+        // 4. PrivateProperty Nigeria — exact GET search format:
+        //    https://privateproperty.ng/{duplexes-for-rent|flats-apartments-for-rent|property-for-rent}?search={term}&auto=&bedroom={beds}&min_price={min}&max_price={max}&button=
         if (code == "PRIVPROP-NG" || configuredEndpoint?.Contains("privateproperty", StringComparison.OrdinalIgnoreCase) == true)
         {
-            string basePath = !string.IsNullOrWhiteSpace(stateSlug)
-                ? $"https://www.privateproperty.com.ng/for-rent/{stateSlug}"
-                : "https://www.privateproperty.com.ng/property-for-rent";
-            return !string.IsNullOrWhiteSpace(intent.CleanPortalKeywords)
-                ? $"{basePath}?search={Uri.EscapeDataString(intent.CleanSearchPhrase)}"
-                : basePath;
+            string ppPath = intent.PropertyCategory switch
+            {
+                "Duplex" => "/duplexes-for-rent",
+                "FlatApartment" => "/flats-apartments-for-rent",
+                "StudioSelfContain" => "/mini-flats-for-rent",
+                "Bungalow" => "/houses-for-rent",
+                "CommercialPremises" => "/commercial-property-for-rent",
+                _ => "/property-for-rent"
+            };
+
+            string ppSearch;
+            if (!string.IsNullOrWhiteSpace(intent.EstateStem) && !string.IsNullOrWhiteSpace(intent.SubAreaOrRoad))
+                ppSearch = $"{intent.EstateStem} {intent.SubAreaOrRoad.ToLowerInvariant()}".Trim();
+            else if (!string.IsNullOrWhiteSpace(intent.EstateStem))
+                ppSearch = intent.EstateStem.Trim();
+            else if (!string.IsNullOrWhiteSpace(intent.SubAreaOrRoad))
+                ppSearch = intent.SubAreaOrRoad.Trim().ToLowerInvariant();
+            else if (!string.IsNullOrWhiteSpace(intent.CityOrArea))
+                ppSearch = intent.CityOrArea.Trim().ToLowerInvariant();
+            else if (!string.IsNullOrWhiteSpace(intent.CleanPortalKeywords))
+                ppSearch = intent.CleanPortalKeywords.Trim().ToLowerInvariant();
+            else
+                ppSearch = string.IsNullOrWhiteSpace(stateClean) ? "lagos" : stateClean.Trim().ToLowerInvariant();
+
+            string bedParam = beds.HasValue && beds.Value > 0 ? beds.Value.ToString() : string.Empty;
+            string minPriceParam = intent.MinBudgetNgn.HasValue && intent.MinBudgetNgn.Value > 0
+                ? decimal.Truncate(intent.MinBudgetNgn.Value).ToString()
+                : string.Empty;
+            string maxPriceParam = intent.MaxBudgetNgn.HasValue && intent.MaxBudgetNgn.Value > 0
+                ? decimal.Truncate(intent.MaxBudgetNgn.Value).ToString()
+                : string.Empty;
+
+            return $"https://privateproperty.ng{ppPath}?search={Uri.EscapeDataString(ppSearch)}&auto=&bedroom={bedParam}&min_price={minPriceParam}&max_price={maxPriceParam}&button=";
         }
 
         // 5. BuyLetLive
@@ -1467,17 +1599,25 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
             }
         }
 
-        // 7. State Hard Check
+        // 7. State Hard Check (Eliminate cross-state hallucinations such as Oyo/Ibadan/Abuja when Lagos is requested)
         if (!string.IsNullOrWhiteSpace(intent.State))
         {
-            // Check if ad explicitly belongs to a different state
+            string targetStateNorm = NormalizeStateName(intent.State);
+            string locAndUrlLower = $"{c.RawTitle} {c.RawLocation} {c.EvidenceUrl}".ToLowerInvariant();
+
+            string? detectedOtherState = DetectConflictingNigerianState(locAndUrlLower, targetStateNorm);
+            if (detectedOtherState is not null)
+            {
+                return (false, $"Located in {detectedOtherState} State instead of {targetStateNorm}");
+            }
+
             foreach (var ca in KnownCitiesAndAreas)
             {
-                if (!string.Equals(ca.StateName, intent.State, StringComparison.OrdinalIgnoreCase) &&
+                if (!string.Equals(ca.StateName, targetStateNorm, StringComparison.OrdinalIgnoreCase) &&
                     Regex.IsMatch($"{c.RawTitle} {c.RawLocation}".ToLowerInvariant(), $@"\b{Regex.Escape(ca.AreaName.ToLowerInvariant())}\b") &&
-                    !ContainsNormalizedPhrase(fullHay, intent.State))
+                    !ContainsNormalizedPhrase($"{c.RawTitle} {c.RawLocation}", targetStateNorm))
                 {
-                    return (false, $"Located in {ca.AreaName} ({ca.StateName}) instead of {intent.State}");
+                    return (false, $"Located in {ca.AreaName} ({ca.StateName}) instead of {targetStateNorm}");
                 }
             }
         }
@@ -1623,21 +1763,32 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
             score += 3;
         }
 
-        // 6. State strict check
+        // 6. State strict check (Zero cross-state tolerance)
         if (!string.IsNullOrWhiteSpace(intent.State))
         {
-            if (!string.Equals(ad.State, intent.State, StringComparison.OrdinalIgnoreCase) && !ContainsNormalizedPhrase(combined, intent.State))
-                return (false, 0, matched, "", $"State mismatch ({ad.State} vs {intent.State})");
-            if (!matched.Contains(intent.State, StringComparer.OrdinalIgnoreCase))
-                matched.Add(intent.State);
+            string targetStateNorm = NormalizeStateName(intent.State);
+            string adStateNorm = !string.IsNullOrWhiteSpace(ad.State) ? NormalizeStateName(ad.State) : string.Empty;
+            if (!string.IsNullOrWhiteSpace(adStateNorm) && !string.Equals(adStateNorm, targetStateNorm, StringComparison.OrdinalIgnoreCase))
+                return (false, 0, matched, "", $"State mismatch ({ad.State} vs {targetStateNorm})");
+
+            string? conflictingState = DetectConflictingNigerianState($"{ad.Title} {ad.Neighbourhood} {ad.CityOrLga} {raw.RawLocation} {raw.EvidenceUrl}".ToLowerInvariant(), targetStateNorm);
+            if (conflictingState is not null)
+                return (false, 0, matched, "", $"State mismatch ({conflictingState} vs {targetStateNorm})");
+
+            if (!matched.Contains(targetStateNorm, StringComparer.OrdinalIgnoreCase))
+                matched.Add(targetStateNorm);
         }
 
         // 7. Budget strict check
         if (intent.MaxBudgetNgn.HasValue && ad.AskingRent > intent.MaxBudgetNgn.Value)
             return (false, 0, matched, "", $"Asking rent ₦{ad.AskingRent:N0} exceeds max budget ₦{intent.MaxBudgetNgn.Value:N0}");
+        if (intent.MinBudgetNgn.HasValue && ad.AskingRent > 0 && ad.AskingRent < intent.MinBudgetNgn.Value)
+            return (false, 0, matched, "", $"Asking rent ₦{ad.AskingRent:N0} is below min budget ₦{intent.MinBudgetNgn.Value:N0}");
         if (intent.MaxBudgetNgn.HasValue && ad.AskingRent > 0)
         {
-            matched.Add($"Within ₦{intent.MaxBudgetNgn.Value:N0} Budget");
+            matched.Add(intent.MinBudgetNgn.HasValue
+                ? $"Within ₦{intent.MinBudgetNgn.Value:N0}–₦{intent.MaxBudgetNgn.Value:N0} Budget"
+                : $"Within ₦{intent.MaxBudgetNgn.Value:N0} Budget");
             score += 3;
         }
 
@@ -1676,8 +1827,48 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
     // =========================================================================
     // 6. HTML EXTRACTION + DETAIL PAGE ADDRESS & DESCRIPTION HARVESTING
     // =========================================================================
+    private static void EnsureSafeExternalConnectorUrl(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new InvalidOperationException("Connector URL must use a valid http:// or https:// scheme.");
+        }
+
+        string host = uri.DnsSafeHost.Trim().ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(host) ||
+            host is "localhost" or "metadata.google.internal" or "metadata" or "169.254.169.254" or "100.100.100.200" ||
+            host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"Blocked unsafe internal or cloud-metadata host '{host}' in connector request.");
+        }
+
+        if (IPAddress.TryParse(host, out var ip))
+        {
+            if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal)
+                throw new InvalidOperationException("Loopback and link-local IP addresses are prohibited for external connectors.");
+
+            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                byte[] b = ip.GetAddressBytes();
+                bool isPrivateOrLinkLocal =
+                    b[0] == 10 ||
+                    b[0] == 127 ||
+                    (b[0] == 169 && b[1] == 254) ||
+                    (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+                    (b[0] == 192 && b[1] == 168) ||
+                    (b[0] == 100 && b[1] >= 64 && b[1] <= 127);
+                if (isPrivateOrLinkLocal)
+                    throw new InvalidOperationException("Private RFC1918 and link-local IPv4 targets are prohibited for external connectors.");
+            }
+        }
+    }
+
     private async Task<string> FetchHtmlSafelyAsync(string url, TimeSpan timeout, CancellationToken ct)
     {
+        EnsureSafeExternalConnectorUrl(url);
+
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeout);
 
@@ -1768,6 +1959,59 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
                     RawLocation = regionText,
                     RawPriceText = $"{priceText} {periodText}".Trim(),
                     ParsedPriceNgn = ParseNairaAmount(priceText)
+                });
+            }
+        }
+
+        // Strategy B2: PrivateProperty.ng server-rendered listing cards (similar-listings-item / single-room-text / media-body)
+        if (pageUrl.Contains("privateproperty", StringComparison.OrdinalIgnoreCase) && list.Count == 0)
+        {
+            var ppCardRegex = new Regex(
+                @"<div[^>]+class=[""'][^""']*(?:similar-listings-item|single-room-sale|property-listing-card)[^""']*[""'][^>]*>(?<body>.*?)</div>\s*</div>",
+                RegexOptions.Singleline | RegexOptions.IgnoreCase);
+
+            foreach (Match pm in ppCardRegex.Matches(html))
+            {
+                string body = pm.Groups["body"].Value;
+                var linkMatch = Regex.Match(body, @"<a[^>]+href=[""'](?<href>(?:https?://(?:www\.)?privateproperty\.ng)?/(?:listings|for-rent|duplexes-for-rent|flats-apartments-for-rent|property)/[^""'#]+)[""'][^>]*>(?<title>.*?)</a>", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+                if (!linkMatch.Success) continue;
+
+                string absUrl = new Uri(baseUri, WebUtility.HtmlDecode(linkMatch.Groups["href"].Value.Trim())).ToString();
+                string titleTxt = StripTags(linkMatch.Groups["title"].Value);
+                if (string.IsNullOrWhiteSpace(titleTxt))
+                {
+                    titleTxt = StripTags(Regex.Match(body, @"<h[2-5][^>]*>(.*?)</h[2-5]>", RegexOptions.Singleline | RegexOptions.IgnoreCase).Groups[1].Value);
+                }
+
+                var imgMatches = Regex.Matches(body, @"(?:src|data-src)=[""'](?<img>https?://[^""']+\.(?:webp|jpg|jpeg|png)[^""']*)[""']", RegexOptions.IgnoreCase);
+                var imgs = imgMatches
+                    .Select(im => WebUtility.HtmlDecode(im.Groups["img"].Value))
+                    .Where(u => !u.Contains("logo", StringComparison.OrdinalIgnoreCase) && !u.Contains("icon", StringComparison.OrdinalIgnoreCase))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (imgs.Count == 0 || string.IsNullOrWhiteSpace(titleTxt)) continue;
+
+                string bodyPlain = StripTags(body);
+                var priceMatch = Regex.Match(bodyPlain, @"(?:₦|NGN)\s*([\d,]{5,15})", RegexOptions.IgnoreCase);
+                decimal? parsedPrice = priceMatch.Success ? ParseNairaAmount(priceMatch.Groups[1].Value) : null;
+                int? parsedBeds = TryExtractExplicitBedrooms($"{titleTxt} {bodyPlain}");
+
+                string locText = StripTags(Regex.Match(body, @"<(?:p|div|span)[^>]*class=[""'][^""']*(?:listings-location|location|address)[^""']*[""'][^>]*>(.*?)</(?:p|div|span)>", RegexOptions.Singleline | RegexOptions.IgnoreCase).Groups[1].Value);
+                if (string.IsNullOrWhiteSpace(locText))
+                    locText = InferLocationFromUrlOrTitle(absUrl, titleTxt);
+
+                list.Add(new RawCandidateAd
+                {
+                    ExternalId = $"PRIVPROP-{ExtractSlugId(absUrl)}",
+                    EvidenceUrl = absUrl,
+                    SearchPageUrl = pageUrl,
+                    ImageUrls = imgs,
+                    RawTitle = titleTxt,
+                    RawDescription = bodyPlain.Length > 600 ? bodyPlain[..600] : bodyPlain,
+                    RawLocation = locText,
+                    RawPriceText = priceMatch.Value,
+                    ParsedPriceNgn = parsedPrice,
+                    ParsedBeds = parsedBeds
                 });
             }
         }
@@ -2026,7 +2270,7 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
                 var extraImgs = new List<string>();
 
                 foreach (Match m in Regex.Matches(detailHtml,
-                             @"https://(?:images\.nigeriapropertycentre\.com/properties/images/(?!thumbs/)[^""'\s>]+|images\.propertypro\.ng/large/[^""'\s>]+|pictures-nigeria\.jijistatic\.net/[^""'\s>]+|admin\.buyletlive\.com/storage/property/images/[^""'\s>]+|buyletlivespaces\.[^""'\s>]+|images\.hutbay\.com/listings/[^""'\s>]+)\.(?:webp|jpg|jpeg|png)",
+                             @"https://(?:images\.nigeriapropertycentre\.com/properties/images/(?!thumbs/)[^""'\s>]+|images\.propertypro\.ng/large/[^""'\s>]+|(?:images\.|www\.)?privateproperty\.(?:ng|com\.ng)/[^""'\s>]+|pictures-nigeria\.jijistatic\.net/[^""'\s>]+|admin\.buyletlive\.com/storage/property/images/[^""'\s>]+|buyletlivespaces\.[^""'\s>]+|images\.hutbay\.com/listings/[^""'\s>]+)\.(?:webp|jpg|jpeg|png)",
                              RegexOptions.IgnoreCase))
                 {
                     extraImgs.Add(WebUtility.HtmlDecode(m.Value));
@@ -2935,7 +3179,9 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
         TimeSpan timeout,
         CancellationToken ct)
     {
-        string? apiKey = _config["OpenAI:ApiKey"] ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        string? apiKey = !string.IsNullOrWhiteSpace(_config["OpenAI:ApiKey"])
+            ? _config["OpenAI:ApiKey"]
+            : Environment.GetEnvironmentVariable("OPENAI_API_KEY");
         if (string.IsNullOrWhiteSpace(apiKey) || apiKey.StartsWith("YOUR_", StringComparison.OrdinalIgnoreCase))
             return (null, 0, 0, null, "OpenAI API key not configured");
 
@@ -3279,6 +3525,10 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
     private static string CleanEstateStem(string rawStem)
     {
         string cleaned = Regex.Replace(rawStem, @"\b(?:estates?|courts?|gardens?|villas?|residences?|mews|manor|heights)\b$", "", RegexOptions.IgnoreCase);
+        // Strip leading conversational/bedroom/property-type phrases e.g. "check a decent 4 bedroom duplex inside royal pine" -> "royal pine"
+        cleaned = Regex.Replace(cleaned, @"^.*?\b(?:inside|within|in|at|around|along|off)\s+", "", RegexOptions.IgnoreCase);
+        cleaned = Regex.Replace(cleaned, @"\b\d+\s*(?:-\s*)?(?:bed(?:room)?s?|bdrms?|br)\b", " ", RegexOptions.IgnoreCase);
+        cleaned = Regex.Replace(cleaned, @"\b(?:semi[\s-]+detached|fully[\s-]+detached|detached|terraced?|duplex(?:es)?|flats?|apartments?|bungalows?|maisonettes?|houses?|studios?|miniflats?|self[\s-]+contain)\b", " ", RegexOptions.IgnoreCase);
         cleaned = Regex.Replace(cleaned, @"[^a-zA-Z0-9\s'-]", " ");
         var tokens = cleaned.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
         int lastPrepIdx = tokens.FindLastIndex(t =>
@@ -3286,12 +3536,66 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
             t.Equals("at", StringComparison.OrdinalIgnoreCase) ||
             t.Equals("inside", StringComparison.OrdinalIgnoreCase) ||
             t.Equals("within", StringComparison.OrdinalIgnoreCase) ||
-            t.Equals("around", StringComparison.OrdinalIgnoreCase));
+            t.Equals("around", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals("off", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals("along", StringComparison.OrdinalIgnoreCase));
         if (lastPrepIdx >= 0 && lastPrepIdx + 1 < tokens.Count)
             tokens = tokens[(lastPrepIdx + 1)..];
         while (tokens.Count > 0 && StopWords.Contains(tokens[0]))
             tokens.RemoveAt(0);
+        while (tokens.Count > 0 && StopWords.Contains(tokens[^1]))
+            tokens.RemoveAt(tokens.Count - 1);
         return string.Join(" ", tokens).Trim();
+    }
+
+    private static string? DetectConflictingNigerianState(string lowerTextAndUrl, string targetStateNorm)
+    {
+        if (string.IsNullOrWhiteSpace(lowerTextAndUrl) || string.IsNullOrWhiteSpace(targetStateNorm))
+            return null;
+
+        // Check URL path segments & explicit state names across all 36 states + FCT
+        foreach (var st in AllNigerianStates)
+        {
+            if (string.Equals(st, targetStateNorm, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            // Avoid false-positive on "Niger" matching "Nigeria" or "nigeriapropertycentre"
+            if (string.Equals(st, "Niger", StringComparison.OrdinalIgnoreCase))
+            {
+                if (Regex.IsMatch(lowerTextAndUrl, @"\bniger\s+state\b|/niger/|,\s*niger\b"))
+                    return "Niger";
+                continue;
+            }
+
+            string slug = st.ToLowerInvariant().Replace(' ', '-');
+            string words = Regex.Escape(st.ToLowerInvariant());
+            if (lowerTextAndUrl.Contains($"/{slug}/", StringComparison.Ordinal) ||
+                Regex.IsMatch(lowerTextAndUrl, $@"(?:,\s*|\bin\s+){words}(?:\s+state)?\b") ||
+                Regex.IsMatch(lowerTextAndUrl, $@"\b{words}\s+state\b"))
+            {
+                return st;
+            }
+        }
+
+        if (!string.Equals(targetStateNorm, "FCT", StringComparison.OrdinalIgnoreCase) &&
+            (lowerTextAndUrl.Contains("/abuja/", StringComparison.Ordinal) || Regex.IsMatch(lowerTextAndUrl, @"\babuja\b")))
+        {
+            return "FCT";
+        }
+
+        if (!string.Equals(targetStateNorm, "Oyo", StringComparison.OrdinalIgnoreCase) &&
+            (lowerTextAndUrl.Contains("/ibadan/", StringComparison.Ordinal) || Regex.IsMatch(lowerTextAndUrl, @"\b(?:ibadan|bodija|oluyole|akobo|ogbomoso)\b")))
+        {
+            return "Oyo";
+        }
+
+        if (!string.Equals(targetStateNorm, "Rivers", StringComparison.OrdinalIgnoreCase) &&
+            (lowerTextAndUrl.Contains("/port-harcourt/", StringComparison.Ordinal) || Regex.IsMatch(lowerTextAndUrl, @"\bport[\s-]+harcourt\b")))
+        {
+            return "Rivers";
+        }
+
+        return null;
     }
 
     private static bool IsGenericPropertyPhrase(string stem)
@@ -3571,15 +3875,33 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
         string url,
         string? requestedState)
     {
-        string state = !string.IsNullOrWhiteSpace(requestedState) ? requestedState.Trim() : "Lagos";
-        if (url.Contains("/abuja/", StringComparison.OrdinalIgnoreCase) || rawLocation.Contains("Abuja", StringComparison.OrdinalIgnoreCase))
+        string state = !string.IsNullOrWhiteSpace(requestedState) ? NormalizeStateName(requestedState) : "Lagos";
+        string combinedLower = $"{rawLocation} {url}".ToLowerInvariant();
+
+        if (url.Contains("/abuja/", StringComparison.OrdinalIgnoreCase) || Regex.IsMatch(combinedLower, @"\b(?:abuja|fct|wuse|maitama|gwarinpa|asokoro|jabi|lugbe|kubwa|lokogoma|katampe|guzape)\b"))
             state = "FCT";
-        else if (url.Contains("/rivers/", StringComparison.OrdinalIgnoreCase) || rawLocation.Contains("Port Harcourt", StringComparison.OrdinalIgnoreCase))
+        else if (url.Contains("/rivers/", StringComparison.OrdinalIgnoreCase) || Regex.IsMatch(combinedLower, @"\b(?:port[\s-]+harcourt|rivers\s+state)\b"))
             state = "Rivers";
-        else if (url.Contains("/oyo/", StringComparison.OrdinalIgnoreCase) || rawLocation.Contains("Ibadan", StringComparison.OrdinalIgnoreCase))
+        else if (url.Contains("/oyo/", StringComparison.OrdinalIgnoreCase) || Regex.IsMatch(combinedLower, @"\b(?:ibadan|oyo\s+state|bodija|oluyole|akobo|ogbomoso)\b") || Regex.IsMatch(combinedLower, @",\s*oyo\b"))
             state = "Oyo";
-        else if (url.Contains("/ogun/", StringComparison.OrdinalIgnoreCase) || rawLocation.Contains("Ogun", StringComparison.OrdinalIgnoreCase))
+        else if (url.Contains("/ogun/", StringComparison.OrdinalIgnoreCase) || Regex.IsMatch(combinedLower, @"\b(?:ogun\s+state|abeokuta|mowe|ibafo|arepo|sango\s+ota)\b") || Regex.IsMatch(combinedLower, @",\s*ogun\b"))
             state = "Ogun";
+        else if (url.Contains("/lagos/", StringComparison.OrdinalIgnoreCase) || Regex.IsMatch(combinedLower, @"\b(?:lagos|lekki|ikoyi|victoria[\s-]+island|ajah|ikeja|yaba|surulere|magodo|gbagada|ikorodu|epe)\b"))
+            state = "Lagos";
+        else
+        {
+            foreach (var st in AllNigerianStates)
+            {
+                if (string.Equals(st, "Niger", StringComparison.OrdinalIgnoreCase)) continue;
+                string slug = st.ToLowerInvariant().Replace(' ', '-');
+                if (url.Contains($"/{slug}/", StringComparison.OrdinalIgnoreCase) ||
+                    Regex.IsMatch(combinedLower, $@"(?:,\s*|\b){Regex.Escape(st.ToLowerInvariant())}(?:\s+state)?\b"))
+                {
+                    state = st;
+                    break;
+                }
+            }
+        }
 
         var parts = (rawLocation ?? "")
             .Split(new[] { ',', '|' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);

@@ -3,11 +3,14 @@ import { Link, useNavigate } from 'react-router-dom';
 import * as signalR from '@microsoft/signalr';
 import {
   Home,
+  Bell,
+  Menu,
   Building2,
   FileText,
   Wrench,
   MessageSquare,
   Megaphone,
+  Paperclip,
   Bot,
   Settings,
   Plus,
@@ -29,6 +32,7 @@ import {
   Sparkles,
   Zap,
   UserCircle2,
+  Users,
   ChevronDown,
   Trash2,
   ArrowUp,
@@ -39,6 +43,19 @@ import {
 import { BrandLogo } from '@shared-ui/BrandLogo';
 import { ActionButton } from '@shared-ui/ActionButton';
 import { PaginationBar } from '@shared-ui/PaginationBar';
+import { ChatGptMarkdownStream } from '@shared-ui/ChatGptMarkdownStream';
+import {
+  CHAT_ALLOWED_ACCEPT,
+  ChatMessageAttachmentsList,
+  ChatStagedAttachmentsTray,
+  ChatTypingIndicatorBanner,
+  revokeStagedChatFiles,
+  StagedChatAttachment,
+  uploadStagedChatAttachments,
+  validateAndStageChatFiles,
+} from '@shared-ui/ChatAttachmentWidgets';
+import { ModalErrorAlert, StatusBanner, formatErrorMessage, parseApiErrorResponse } from '@shared-ui/StatusBanner';
+import { useWarningConfirm } from '@shared-ui/WarningConfirmDialog';
 import { formatCompactNaira, formatNaira } from '@shared-ui/tokens';
 import {
   formatAgreementStatus,
@@ -68,6 +85,7 @@ export const LandlordPortalPage: React.FC = () => {
   const navigate = useNavigate();
   const [tab, setTab] = useState<LandlordTab>('overview');
   const [banner, setBanner] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   const [dashboard, setDashboard] = useState<any | null>(null);
   const [properties, setProperties] = useState<any[]>([]);
@@ -82,6 +100,32 @@ export const LandlordPortalPage: React.FC = () => {
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<any[]>([]);
   const [msgText, setMsgText] = useState('');
+  const [llStagedFiles, setLlStagedFiles] = useState<StagedChatAttachment[]>([]);
+  const [llTypingByConv, setLlTypingByConv] = useState<
+    Record<string, Record<string, { name: string; expiresAt: number }>>
+  >({});
+  const [sendingChatMsg, setSendingChatMsg] = useState(false);
+  const [startingChatId, setStartingChatId] = useState<string | null>(null);
+  const selectedConvIdRef = useRef<string | null>(null);
+  const chatConnRef = useRef<signalR.HubConnection | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const llChatFileInputRef = useRef<HTMLInputElement | null>(null);
+  const llLastTypingSentRef = useRef<number>(0);
+  const llTypingStopTimerRef = useRef<number | null>(null);
+
+  const [llNotifications, setLlNotifications] = useState<any[]>([]);
+  const [llNotifOpen, setLlNotifOpen] = useState<boolean>(false);
+  const [llMobileMenuOpen, setLlMobileMenuOpen] = useState<boolean>(false);
+  const [llMobileThreadOpen, setLlMobileThreadOpen] = useState<boolean>(false);
+  const [llNewChatOpen, setLlNewChatOpen] = useState<boolean>(false);
+  const [llNotifPrefs, setLlNotifPrefs] = useState<any>({
+    inAppEnabled: true,
+    emailEnabled: true,
+    pushEnabled: true,
+    smsEnabled: false,
+    whatsAppEnabled: false,
+  });
+  const llNotifMenuRef = useRef<HTMLDivElement | null>(null);
   const [announcements, setAnnouncements] = useState<any[]>([]);
   const [subscriptionInfo, setSubscriptionInfo] = useState<any | null>(null);
   const [myEntitlements, setMyEntitlements] = useState<any | null>(null);
@@ -142,6 +186,10 @@ export const LandlordPortalPage: React.FC = () => {
   const [uploadDocFile, setUploadDocFile] = useState<File | null>(null);
   const [uploadingDoc, setUploadingDoc] = useState(false);
 
+  useEffect(() => {
+    setModalError(null);
+  }, [rentOutOpen, uploadAgrModalOpen, uploadDocModalOpen, renewTenancyTarget]);
+
   const [annTitle, setAnnTitle] = useState('');
   const [annBody, setAnnBody] = useState('');
 
@@ -155,6 +203,7 @@ export const LandlordPortalPage: React.FC = () => {
     toolsExecuted?: string[];
     responseStyle?: 'simple' | 'analysis';
     followUpPrompts?: string[];
+    webSearchEnabled?: boolean;
     charts?: {
       id: string;
       title: string;
@@ -195,7 +244,9 @@ export const LandlordPortalPage: React.FC = () => {
     ];
   });
   const [activeAiThreadId, setActiveAiThreadId] = useState<string>('');
-  const [aiSidebarOpen, setAiSidebarOpen] = useState<boolean>(true);
+  const [aiSidebarOpen, setAiSidebarOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
   const [llProfileOpen, setLlProfileOpen] = useState<boolean>(false);
   const llProfileMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -204,8 +255,12 @@ export const LandlordPortalPage: React.FC = () => {
   const [aiResponseStyle, setAiResponseStyle] = useState<'simple' | 'analysis'>('analysis');
   const [aiIncludeCharts, setAiIncludeCharts] = useState<boolean>(true);
   const [aiLoading, setAiLoading] = useState(false);
+  const [aiStatusMessage, setAiStatusMessage] = useState<string>(
+    'Analyzing portfolio & benchmarks…'
+  );
   const [typingEntryId, setTypingEntryId] = useState<string | null>(null);
-  const [typedChars, setTypedChars] = useState<number>(0);
+  const [sseStreamingEntryId, setSseStreamingEntryId] = useState<string | null>(null);
+  const { requestWarningConfirm, warningDialogNode } = useWarningConfirm();
   const llChatEndRef = useRef<HTMLDivElement | null>(null);
 
   // Sync threads per active organisation & persist context memory
@@ -239,9 +294,15 @@ export const LandlordPortalPage: React.FC = () => {
       if (llProfileMenuRef.current && !llProfileMenuRef.current.contains(e.target as Node)) {
         setLlProfileOpen(false);
       }
+      if (llNotifMenuRef.current && !llNotifMenuRef.current.contains(e.target as Node)) {
+        setLlNotifOpen(false);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLlProfileOpen(false);
+      if (e.key === 'Escape') {
+        setLlProfileOpen(false);
+        setLlNotifOpen(false);
+      }
     };
     document.addEventListener('mousedown', onDocClick);
     document.addEventListener('keydown', onKey);
@@ -270,47 +331,38 @@ export const LandlordPortalPage: React.FC = () => {
     setAiThreads((prev) => [newThread, ...prev]);
     setActiveAiThreadId(newThread.id);
     setTypingEntryId(null);
-    setTypedChars(0);
+    setSseStreamingEntryId(null);
   };
 
-  const handleDeleteAiThread = (threadId: string) => {
-    setAiThreads((prev) => {
-      const remaining = prev.filter((t) => t.id !== threadId);
-      if (remaining.length === 0) {
-        const fresh: LandlordAiThread = {
-          id: `thread-${Date.now()}`,
-          title: 'New conversation',
-          updatedAt: 'Just now',
-          messages: [],
-        };
-        setActiveAiThreadId(fresh.id);
-        return [fresh];
-      }
-      if (activeAiThreadId === threadId) {
-        setActiveAiThreadId(remaining[0].id);
-      }
-      return remaining;
+  const handleDeleteAiThread = (threadId: string, threadTitle?: string) => {
+    requestWarningConfirm({
+      title: 'Delete AI Conversation',
+      itemLabel: threadTitle || 'Conversation Thread',
+      description: 'Are you sure you want to delete this AI Assistant conversation?',
+      warningNote:
+        'All messages, charts, and comparative analyses in this thread will be permanently deleted.',
+      confirmText: 'Delete Conversation',
+      onConfirm: () => {
+        setAiThreads((prev) => {
+          const remaining = prev.filter((t) => t.id !== threadId);
+          if (remaining.length === 0) {
+            const fresh: LandlordAiThread = {
+              id: `thread-${Date.now()}`,
+              title: 'New conversation',
+              updatedAt: 'Just now',
+              messages: [],
+            };
+            setActiveAiThreadId(fresh.id);
+            return [fresh];
+          }
+          if (activeAiThreadId === threadId) {
+            setActiveAiThreadId(remaining[0].id);
+          }
+          return remaining;
+        });
+      },
     });
   };
-
-  useEffect(() => {
-    if (!typingEntryId) return;
-    const activeEntry = aiHistory.find((h) => h.id === typingEntryId);
-    if (!activeEntry) {
-      setTypingEntryId(null);
-      return;
-    }
-    const fullLen = activeEntry.reply.length;
-    if (typedChars >= fullLen) {
-      setTypingEntryId(null);
-      return;
-    }
-    const stepSize = Math.max(4, Math.ceil(fullLen / 95));
-    const timer = window.setTimeout(() => {
-      setTypedChars((prev) => Math.min(fullLen, prev + stepSize));
-    }, 22);
-    return () => window.clearTimeout(timer);
-  }, [typingEntryId, typedChars, aiHistory]);
 
   useEffect(() => {
     if (tab === 'ai') {
@@ -323,9 +375,32 @@ export const LandlordPortalPage: React.FC = () => {
     return orgId ? { 'X-Organisation-Id': orgId } : {};
   };
 
-  const loadActivityTrail = async (page = activityTrail.page, pageSize = activityTrail.pageSize) => {
+  const [activityModuleFilter, setActivityModuleFilter] = useState<string>('');
+  const [activityUserFilter, setActivityUserFilter] = useState<string>('');
+  const [activityFromDate, setActivityFromDate] = useState<string>('');
+  const [activityToDate, setActivityToDate] = useState<string>('');
+
+  const loadActivityTrail = async (
+    page = activityTrail.page,
+    pageSize = activityTrail.pageSize,
+    overrides?: { module?: string; user?: string; fromDate?: string; toDate?: string }
+  ) => {
     try {
-      const res = await apiFetch(`/landlord/activity-trail?page=${page}&pageSize=${pageSize}`);
+      const mod = overrides?.module !== undefined ? overrides.module : activityModuleFilter;
+      const usr = overrides?.user !== undefined ? overrides.user : activityUserFilter;
+      const from = overrides?.fromDate !== undefined ? overrides.fromDate : activityFromDate;
+      const to = overrides?.toDate !== undefined ? overrides.toDate : activityToDate;
+
+      const q = new URLSearchParams({
+        page: String(page),
+        pageSize: String(pageSize),
+      });
+      if (mod) q.set('module', mod);
+      if (usr) q.set('user', usr);
+      if (from) q.set('fromUtc', from);
+      if (to) q.set('toUtc', to);
+
+      const res = await apiFetch(`/landlord/activity-trail?${q.toString()}`);
       setActivityTrail(res);
     } catch {
       // ignore
@@ -346,6 +421,8 @@ export const LandlordPortalPage: React.FC = () => {
         sub,
         entData,
         plansList,
+        notifsList,
+        notifPrefsData,
       ] = await Promise.all([
         apiFetch('/landlord/dashboard'),
         apiFetch<any[]>('/properties'),
@@ -359,6 +436,8 @@ export const LandlordPortalPage: React.FC = () => {
           `/subscriptions/my-entitlements${orgToFetch ? `?organisationId=${orgToFetch}` : ''}`
         ).catch(() => null),
         apiFetch<any[]>('/subscriptions/plans?audience=Landlord').catch(() => []),
+        apiFetch<any[]>('/notifications').catch(() => []),
+        apiFetch<any>('/notifications/preferences').catch(() => null),
       ]);
       setDashboard(dash);
       setProperties(props || []);
@@ -370,6 +449,8 @@ export const LandlordPortalPage: React.FC = () => {
       setSubscriptionInfo(sub);
       setMyEntitlements(entData);
       setAvailablePlans(plansList || []);
+      setLlNotifications(notifsList || []);
+      if (notifPrefsData) setLlNotifPrefs(notifPrefsData);
       if (convs?.length > 0 && !selectedConvId) setSelectedConvId(convs[0].id);
 
       await loadActivityTrail(1, activityTrail.pageSize);
@@ -388,37 +469,306 @@ export const LandlordPortalPage: React.FC = () => {
       navigate('/login');
       return;
     }
+    if (!user.organisations || user.organisations.length === 0) {
+      navigate('/tenant', { replace: true });
+      return;
+    }
     loadAll();
   }, [user, activeOrgId]);
 
-  // Live Messaging Connection
   useEffect(() => {
-    if (!selectedConvId) return;
-    apiFetch<any[]>(`/conversations/${selectedConvId}/messages`)
-      .then((m) => setMessages(m || []))
-      .catch(() => {});
+    selectedConvIdRef.current = selectedConvId;
+  }, [selectedConvId]);
 
+  useEffect(() => {
+    if (tab === 'messages') {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages.length, tab]);
+
+  const refreshLandlordConversations = async () => {
+    try {
+      const convs = await apiFetch<any[]>('/conversations');
+      setConversations(convs || []);
+      if (convs?.length > 0 && !selectedConvIdRef.current) {
+        setSelectedConvId(convs[0].id);
+      }
+      return convs || [];
+    } catch {
+      return [];
+    }
+  };
+
+  // Persistent Live Messaging Connection (User-level + Conversation-level SignalR + fallback poll)
+  useEffect(() => {
+    if (!user) return;
     const token = localStorage.getItem('ogl_access_token') || '';
     const conn = new signalR.HubConnectionBuilder()
       .withUrl(HUB_URL, { accessTokenFactory: () => token })
       .withAutomaticReconnect()
       .build();
+    chatConnRef.current = conn;
 
-    conn.on('ReceiveMessage', (msg) => {
-      if (msg.conversationId === selectedConvId) {
+    const onIncomingMessage = (msg: any) => {
+      if (!msg?.id) return;
+      if (msg.conversationId === selectedConvIdRef.current) {
         setMessages((prev) => (prev.some((x) => x.id === msg.id) ? prev : [...prev, msg]));
       }
-    });
+      if (msg.conversationId && msg.senderUserId) {
+        setLlTypingByConv((prev) => {
+          const convMap = prev[msg.conversationId];
+          if (!convMap || !convMap[msg.senderUserId]) return prev;
+          const nextConv = { ...convMap };
+          delete nextConv[msg.senderUserId];
+          return { ...prev, [msg.conversationId]: nextConv };
+        });
+      }
+      refreshLandlordConversations();
+    };
+
+    const onUserTyping = (evt: any) => {
+      const cId = evt?.conversationId;
+      const sId = evt?.senderUserId;
+      if (!cId || !sId || sId === user?.id) return;
+      setLlTypingByConv((prev) => {
+        const nextConv = { ...(prev[cId] || {}) };
+        if (evt.isTyping) {
+          nextConv[sId] = {
+            name: evt.senderName || 'Tenant',
+            expiresAt: Date.now() + 4500,
+          };
+        } else {
+          delete nextConv[sId];
+        }
+        return { ...prev, [cId]: nextConv };
+      });
+    };
+
+    const onIncomingNotification = () => {
+      apiFetch<any[]>('/notifications')
+        .then((list) => {
+          if (Array.isArray(list)) setLlNotifications(list);
+        })
+        .catch(() => {});
+    };
+
+    conn.on('ReceiveConversationMessage', onIncomingMessage);
+    conn.on('ReceiveMessage', onIncomingMessage);
+    conn.on('UserTyping', onUserTyping);
+    conn.on('ReceiveNotification', onIncomingNotification);
 
     conn
       .start()
-      .then(() => conn.invoke('JoinConversation', selectedConvId))
+      .then(() => {
+        if (selectedConvIdRef.current) {
+          conn.invoke('JoinConversation', selectedConvIdRef.current).catch(() => {});
+        }
+      })
       .catch(() => {});
 
     return () => {
+      chatConnRef.current = null;
       conn.stop();
     };
-  }, [selectedConvId]);
+  }, [user?.id, activeOrgId]);
+
+  useEffect(() => {
+    if (!selectedConvId) {
+      setMessages([]);
+      return;
+    }
+    if (chatConnRef.current?.state === signalR.HubConnectionState.Connected) {
+      chatConnRef.current.invoke('JoinConversation', selectedConvId).catch(() => {});
+    }
+    // Only mark conversation read when Landlord is actually viewing the Messages tab
+    if (tab !== 'messages') return;
+
+    apiFetch<any[]>(`/conversations/${selectedConvId}/messages`)
+      .then((m) => {
+        setMessages(m || []);
+        setConversations((prev) =>
+          prev.map((c) => (c.id === selectedConvId ? { ...c, hasUnread: false } : c))
+        );
+        apiFetch<any[]>('/notifications')
+          .then((list) => {
+            if (Array.isArray(list)) setLlNotifications(list);
+          })
+          .catch(() => {});
+      })
+      .catch(() => {});
+  }, [selectedConvId, tab]);
+
+  // Auto-expire stale typing indicators after 4.5s
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setLlTypingByConv((prev) => {
+        let changed = false;
+        const next: typeof prev = {};
+        for (const [cid, map] of Object.entries(prev)) {
+          const kept: Record<string, { name: string; expiresAt: number }> = {};
+          for (const [uidKey, entry] of Object.entries(map)) {
+            if (entry.expiresAt > now) {
+              kept[uidKey] = entry;
+            } else {
+              changed = true;
+            }
+          }
+          if (Object.keys(kept).length > 0) next[cid] = kept;
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const emitLandlordTyping = (convId: string | null, isTyping: boolean) => {
+    if (!convId) return;
+    const now = Date.now();
+    if (isTyping && now - llLastTypingSentRef.current < 1600) return;
+    if (isTyping) llLastTypingSentRef.current = now;
+
+    const myName =
+      user?.organisations?.find(
+        (o) => o.organisationId === (activeOrgId || user?.organisations?.[0]?.organisationId)
+      )?.organisationName ||
+      `${user?.firstName || ''} ${user?.lastName || ''}`.trim() ||
+      'Landlord';
+
+    if (chatConnRef.current?.state === signalR.HubConnectionState.Connected) {
+      chatConnRef.current.invoke('SendTyping', convId, myName, isTyping).catch(() => {});
+    } else {
+      apiFetch(`/conversations/${convId}/typing`, {
+        method: 'POST',
+        body: JSON.stringify({ isTyping, senderName: myName }),
+      }).catch(() => {});
+    }
+  };
+
+  const handleOpenChatAttachment = async (conversationId: string, att: any) => {
+    try {
+      if (att?.id) {
+        const res = await apiFetch<any>(
+          `/conversations/${conversationId}/attachments/${att.id}/url`
+        ).catch(() => null);
+        if (res?.url) {
+          window.open(res.url, '_blank', 'noopener,noreferrer');
+          return;
+        }
+      }
+      const fallback = att?.viewUrl || att?.fileUrl;
+      if (fallback) window.open(fallback, '_blank', 'noopener,noreferrer');
+    } catch (err: any) {
+      setBanner(err.message || 'Unable to open chat attachment.');
+    }
+  };
+
+  const unreadLlNotifications = llNotifications.filter((n) => !n.isRead);
+  const unreadLlNotifCount = unreadLlNotifications.length;
+
+  const extractConvIdFromNotif = (n: any): string | null => {
+    const key = String(n?.deduplicationKey || '');
+    const m = key.match(/^(?:chat-conv|unanswered-chat-30m):([0-9a-f-]{36})/i);
+    return m ? m[1] : null;
+  };
+
+  const handleLandlordNotificationClick = async (n: any) => {
+    setLlNotifOpen(false);
+    const ev = String(n.eventType || '').toLowerCase();
+    const isChatNotif = ev.includes('message') || ev.includes('chat');
+
+    // Immediately remove read notification so read alerts never linger under the notification icon
+    setLlNotifications((prev) => prev.filter((x) => x.id !== n.id));
+    apiFetch(`/notifications/${n.id}/read`, { method: 'POST' }).catch(() => {});
+
+    if (isChatNotif) {
+      const convs = await refreshLandlordConversations();
+      const targetConvId = extractConvIdFromNotif(n);
+      const matched =
+        (targetConvId && convs.find((c: any) => c.id === targetConvId)) ||
+        convs.find((c: any) => c.hasUnread) ||
+        convs[0];
+      if (matched) {
+        setSelectedConvId(matched.id);
+        setLlMobileThreadOpen(true);
+      }
+      setTab('messages');
+    } else if (ev.includes('maintenance') || ev.includes('repair')) {
+      setTab('maintenance');
+    } else if (ev.includes('tenancy') || ev.includes('invitation') || ev.includes('agreement')) {
+      setTab('tenancies');
+    } else if (ev.includes('announcement')) {
+      setTab('announcements');
+    }
+  };
+
+  const handleMarkAllLandlordNotifsRead = async () => {
+    try {
+      setLlNotifications([]);
+      setConversations((prev) => prev.map((c) => ({ ...c, hasUnread: false })));
+      await apiFetch('/notifications/read-all', { method: 'POST' });
+    } catch (err: any) {
+      setBanner(err.message || 'Unable to mark notifications read.');
+    }
+  };
+
+  useEffect(() => {
+    if (tab !== 'messages' || !user) return;
+    const timer = window.setInterval(() => {
+      refreshLandlordConversations();
+      if (selectedConvIdRef.current) {
+        apiFetch<any[]>(`/conversations/${selectedConvIdRef.current}/messages`)
+          .then((m) => {
+            if (Array.isArray(m)) setMessages(m);
+          })
+          .catch(() => {});
+      }
+    }, 6000);
+    return () => window.clearInterval(timer);
+  }, [tab, user?.id, activeOrgId]);
+
+  const handleStartChatWithTenant = async (tenancyId: string) => {
+    setStartingChatId(tenancyId);
+    try {
+      const conv = await apiFetch<any>('/landlord/message-tenant', {
+        method: 'POST',
+        body: JSON.stringify({ tenancyId }),
+      });
+      await refreshLandlordConversations();
+      setSelectedConvId(conv.id);
+      setLlNewChatOpen(false);
+      setLlMobileThreadOpen(true);
+      const msgs = await apiFetch<any[]>(`/conversations/${conv.id}/messages`).catch(() => []);
+      setMessages(msgs || []);
+      setTab('messages');
+    } catch (err: any) {
+      setBanner(err.message || 'Unable to open chat with tenant.');
+    } finally {
+      setStartingChatId(null);
+    }
+  };
+
+  const handleOpenLandlordCommunityRoom = async (propertyId: string | null = null) => {
+    const key = propertyId || 'portfolio';
+    setStartingChatId(key);
+    try {
+      const room = await apiFetch<any>('/landlord/join-community-chatroom', {
+        method: 'POST',
+        body: JSON.stringify({ propertyId }),
+      });
+      await refreshLandlordConversations();
+      setSelectedConvId(room.id);
+      setLlNewChatOpen(false);
+      setLlMobileThreadOpen(true);
+      const msgs = await apiFetch<any[]>(`/conversations/${room.id}/messages`).catch(() => []);
+      setMessages(msgs || []);
+      setTab('messages');
+    } catch (err: any) {
+      setBanner(err.message || 'Unable to open community chat room.');
+    } finally {
+      setStartingChatId(null);
+    }
+  };
 
   const allUnitsFlat = properties.flatMap((p) =>
     (p.units || []).map((u: any) => ({ ...u, propertyId: p.id, propertyName: p.name }))
@@ -463,24 +813,26 @@ export const LandlordPortalPage: React.FC = () => {
     setRoPhone('+234');
     setRoAgreementFile(null);
     setRoConfirmPaid(false);
+    setModalError(null);
     setRentOutOpen(true);
   };
 
   const handleRentOutSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setModalError(null);
     const chosen = allUnitsFlat.find((u) => u.id === roUnitId);
     if (!chosen) {
-      setBanner('Please add a property and apartment first.');
+      setModalError('Please select a vacant apartment first before creating a tenancy.');
       return;
     }
     if (!roConfirmPaid) {
-      setBanner(
+      setModalError(
         'Please confirm that rent, service charge, and all other applicable charges have been paid before creating this tenancy.'
       );
       return;
     }
     if (!roAgreementFile) {
-      setBanner('Please upload the Tenancy Agreement before creating the tenancy.');
+      setModalError('Please upload the Tenancy Agreement document before creating the tenancy.');
       return;
     }
 
@@ -509,12 +861,19 @@ export const LandlordPortalPage: React.FC = () => {
       });
       const json = await resp.json().catch(() => null);
       if (!resp.ok || (json && json.success === false)) {
-        throw new Error(json?.message || 'Unable to create tenancy.');
+        throw new Error(
+          parseApiErrorResponse(
+            json,
+            resp.status,
+            'Unable to create tenancy. Please verify the tenant details, dates, and uploaded agreement.'
+          )
+        );
       }
 
       const payload = json?.data ?? json;
       const inviteCode = payload?.invitationCode || '';
 
+      setModalError(null);
       setRentOutOpen(false);
       setTab('tenancies');
       setTenancySubView('ongoing');
@@ -523,7 +882,12 @@ export const LandlordPortalPage: React.FC = () => {
       );
       await loadAll();
     } catch (err: any) {
-      setBanner(err.message);
+      setModalError(
+        formatErrorMessage(
+          err,
+          'Unable to create tenancy. Please check the form details and try again.'
+        )
+      );
     } finally {
       setRoSubmitting(false);
     }
@@ -577,13 +941,15 @@ export const LandlordPortalPage: React.FC = () => {
     setUploadAgrTitle(`Tenancy Agreement — ${pName} (${uNum})`);
     setUploadAgrNotes('');
     setUploadAgrFile(null);
+    setModalError(null);
     setUploadAgrModalOpen(true);
   };
 
   const handleUploadAgreementSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setModalError(null);
     if (!uploadAgrFile || !uploadAgrTenancyId) {
-      setBanner('Please choose an agreement file to upload.');
+      setModalError('Please choose an agreement file to upload.');
       return;
     }
 
@@ -603,9 +969,12 @@ export const LandlordPortalPage: React.FC = () => {
       });
       const json = await resp.json().catch(() => null);
       if (!resp.ok || (json && json.success === false)) {
-        throw new Error(json?.message || 'Could not upload agreement.');
+        throw new Error(
+          parseApiErrorResponse(json, resp.status, 'Could not upload tenancy agreement.')
+        );
       }
 
+      setModalError(null);
       setUploadAgrModalOpen(false);
       setBanner(`Tenancy agreement "${uploadAgrFile.name}" uploaded and shared with your tenant.`);
       await loadAll();
@@ -613,7 +982,7 @@ export const LandlordPortalPage: React.FC = () => {
         await loadTenancyOverview(uploadAgrTenancyId);
       }
     } catch (err: any) {
-      setBanner(err.message);
+      setModalError(formatErrorMessage(err, 'Could not upload tenancy agreement.'));
     } finally {
       setUploadingAgr(false);
     }
@@ -626,13 +995,15 @@ export const LandlordPortalPage: React.FC = () => {
     setUploadDocNotes('');
     setUploadDocShareWithTenant(true);
     setUploadDocFile(null);
+    setModalError(null);
     setUploadDocModalOpen(true);
   };
 
   const handleUploadTenancyDocSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setModalError(null);
     if (!uploadDocFile || !uploadDocTenancyId) {
-      setBanner('Please select a tenancy document file to upload.');
+      setModalError('Please select a tenancy document file to upload.');
       return;
     }
 
@@ -653,9 +1024,12 @@ export const LandlordPortalPage: React.FC = () => {
       });
       const json = await resp.json().catch(() => null);
       if (!resp.ok || (json && json.success === false)) {
-        throw new Error(json?.message || 'Could not upload tenancy document.');
+        throw new Error(
+          parseApiErrorResponse(json, resp.status, 'Could not upload tenancy document.')
+        );
       }
 
+      setModalError(null);
       setUploadDocModalOpen(false);
       setBanner(`Uploaded "${uploadDocTitle.trim() || uploadDocFile.name}" to this tenancy.`);
       await loadAll();
@@ -663,7 +1037,7 @@ export const LandlordPortalPage: React.FC = () => {
         await loadTenancyOverview(uploadDocTenancyId);
       }
     } catch (err: any) {
-      setBanner(err.message);
+      setModalError(formatErrorMessage(err, 'Could not upload tenancy document.'));
     } finally {
       setUploadingDoc(false);
     }
@@ -696,18 +1070,27 @@ export const LandlordPortalPage: React.FC = () => {
     }
   };
 
-  const handleDeleteTenancyDoc = async (tenancyId: string, docId: string, docTitle: string) => {
-    if (!window.confirm(`Remove document "${docTitle}" from this tenancy?`)) return;
-    try {
-      await apiFetch(`/tenancies/${tenancyId}/documents/${docId}`, { method: 'DELETE' });
-      setBanner(`Removed document "${docTitle}".`);
-      await loadAll();
-      if (selectedTenancyOverviewId === tenancyId) {
-        await loadTenancyOverview(tenancyId);
-      }
-    } catch (err: any) {
-      setBanner(err.message);
-    }
+  const handleDeleteTenancyDoc = (tenancyId: string, docId: string, docTitle: string) => {
+    requestWarningConfirm({
+      title: 'Remove Tenancy Document',
+      itemLabel: docTitle,
+      description: `Are you sure you want to remove "${docTitle}" from this tenancy record?`,
+      warningNote:
+        'This document will be permanently removed and will no longer be visible to you or the tenant.',
+      confirmText: 'Remove Document',
+      onConfirm: async () => {
+        try {
+          await apiFetch(`/tenancies/${tenancyId}/documents/${docId}`, { method: 'DELETE' });
+          setBanner(`Removed document "${docTitle}".`);
+          await loadAll();
+          if (selectedTenancyOverviewId === tenancyId) {
+            await loadTenancyOverview(tenancyId);
+          }
+        } catch (err: any) {
+          setBanner(err.message);
+        }
+      },
+    });
   };
 
   const handleOpenOrDownloadAgreement = async (agreementId: string) => {
@@ -736,44 +1119,15 @@ export const LandlordPortalPage: React.FC = () => {
     const q = (promptOverride ?? aiQuestion).trim();
     if (!q || aiLoading) return;
     const targetThreadId = currentAiThread?.id || `thread-${Date.now()}`;
+    const entryId = `ll-ai-${Date.now()}`;
+    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
     setAiLoading(true);
     setPendingAiQuestion(q);
+    setAiStatusMessage('Analyzing portfolio & comparative benchmarks…');
     if (!promptOverride) setAiQuestion('');
-    try {
-      const orgId = activeOrgId || user?.organisations?.[0]?.organisationId;
-      // Send up to 8 full prior turns (16 messages) so multi-turn follow-ups retain full conversational context
-      const priorTurns = aiHistory
-        .slice(-8)
-        .flatMap((h) => [
-          { role: 'user', content: h.question },
-          { role: 'assistant', content: h.reply },
-        ]);
-      const res = await apiFetch<any>('/ai/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          assistantDomain: 'Landlord',
-          message: q,
-          organisationId: orgId,
-          history: priorTurns,
-          responseStyle: aiResponseStyle,
-          includeCharts: aiIncludeCharts,
-        }),
-      });
-      const entryId = `ll-ai-${Date.now()}`;
-      const replyText = res.replyMarkdown || '';
-      const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const newTurn: LandlordAiTurn = {
-        id: entryId,
-        question: q,
-        reply: replyText,
-        note: res.disclaimer,
-        modelUsed: res.modelUsed,
-        toolsExecuted: res.toolsExecuted || [],
-        responseStyle: aiResponseStyle,
-        followUpPrompts: Array.isArray(res.followUpPrompts) ? res.followUpPrompts : [],
-        charts: Array.isArray(res.charts) ? res.charts : [],
-        askedAt: nowTime,
-      };
+
+    const upsertTurnInThread = (updater: (existing?: LandlordAiTurn) => LandlordAiTurn) => {
       setAiThreads((prev) => {
         const exists = prev.some((t) => t.id === targetThreadId);
         if (!exists) {
@@ -782,7 +1136,7 @@ export const LandlordPortalPage: React.FC = () => {
               id: targetThreadId,
               title: q.length > 42 ? `${q.slice(0, 42)}…` : q,
               updatedAt: nowTime,
-              messages: [newTurn],
+              messages: [updater(undefined)],
             },
             ...prev,
           ];
@@ -791,18 +1145,141 @@ export const LandlordPortalPage: React.FC = () => {
           if (t.id !== targetThreadId) return t;
           const nextTitle =
             t.messages.length === 0 ? (q.length > 42 ? `${q.slice(0, 42)}…` : q) : t.title;
+          const hasTurn = t.messages.some((m) => m.id === entryId);
           return {
             ...t,
             title: nextTitle,
             updatedAt: nowTime,
-            messages: [...t.messages, newTurn],
+            messages: hasTurn
+              ? t.messages.map((m) => (m.id === entryId ? updater(m) : m))
+              : [...t.messages, updater(undefined)],
           };
         });
       });
-      setTypedChars(0);
-      setTypingEntryId(entryId);
+    };
+
+    try {
+      const orgId = activeOrgId || user?.organisations?.[0]?.organisationId;
+      const priorTurns = aiHistory
+        .slice(-8)
+        .flatMap((h) => [
+          { role: 'user', content: h.question },
+          { role: 'assistant', content: h.reply },
+        ]);
+
+      const payloadBody = JSON.stringify({
+        assistantDomain: 'Landlord',
+        message: q,
+        organisationId: orgId,
+        history: priorTurns,
+        responseStyle: aiResponseStyle,
+        includeCharts: aiIncludeCharts,
+      });
+
+      const token = localStorage.getItem('ogl_access_token') || '';
+      const streamResp = await fetch(`${API_BASE}/ai/chat/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(orgId ? { 'X-Organisation-Id': orgId } : {}),
+        },
+        body: payloadBody,
+      });
+
+      if (streamResp.ok && streamResp.body) {
+        const reader = streamResp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let createdEntry = false;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const events = buffer.split('\n\n');
+          buffer = events.pop() || '';
+
+          for (const evtChunk of events) {
+            const dataLine = evtChunk.split('\n').find((l) => l.trim().startsWith('data:'));
+            if (!dataLine) continue;
+            const rawJson = dataLine.replace(/^data:\s*/, '').trim();
+            if (!rawJson) continue;
+
+            const parsed = JSON.parse(rawJson);
+            if (parsed.type === 'status' && parsed.data?.message) {
+              setAiStatusMessage(String(parsed.data.message));
+            } else if (parsed.type === 'delta' && typeof parsed.data?.token === 'string') {
+              const deltaToken = parsed.data.token;
+              if (!createdEntry) {
+                createdEntry = true;
+                setPendingAiQuestion(null);
+                setTypingEntryId(entryId);
+                setSseStreamingEntryId(entryId);
+              }
+              upsertTurnInThread((existing) => ({
+                id: entryId,
+                question: q,
+                reply: (existing?.reply || '') + deltaToken,
+                note: existing?.note || '',
+                modelUsed: existing?.modelUsed,
+                toolsExecuted: existing?.toolsExecuted || [],
+                responseStyle: aiResponseStyle,
+                followUpPrompts: existing?.followUpPrompts || [],
+                webSearchEnabled: existing?.webSearchEnabled,
+                charts: existing?.charts || [],
+                askedAt: nowTime,
+              }));
+            } else if (parsed.type === 'complete' && parsed.data) {
+              const res = parsed.data;
+              setPendingAiQuestion(null);
+              if (!createdEntry) {
+                setTypingEntryId(entryId);
+              }
+              setSseStreamingEntryId(null);
+              upsertTurnInThread((existing) => ({
+                id: entryId,
+                question: q,
+                reply: res.replyMarkdown || existing?.reply || '',
+                note: res.disclaimer || '',
+                modelUsed: res.modelUsed,
+                toolsExecuted: res.toolsExecuted || [],
+                responseStyle: aiResponseStyle,
+                followUpPrompts: Array.isArray(res.followUpPrompts) ? res.followUpPrompts : [],
+                webSearchEnabled: Boolean(res.webSearchEnabled),
+                charts: Array.isArray(res.charts) ? res.charts : [],
+                askedAt: nowTime,
+              }));
+            } else if (parsed.type === 'error') {
+              throw new Error(parsed.data?.message || 'Unable to stream AI response.');
+            }
+          }
+        }
+      } else {
+        const res = await apiFetch<any>('/ai/chat', {
+          method: 'POST',
+          body: payloadBody,
+        });
+        setPendingAiQuestion(null);
+        upsertTurnInThread(() => ({
+          id: entryId,
+          question: q,
+          reply: res.replyMarkdown || '',
+          note: res.disclaimer || '',
+          modelUsed: res.modelUsed,
+          toolsExecuted: res.toolsExecuted || [],
+          responseStyle: aiResponseStyle,
+          followUpPrompts: Array.isArray(res.followUpPrompts) ? res.followUpPrompts : [],
+          webSearchEnabled: Boolean(res.webSearchEnabled),
+          charts: Array.isArray(res.charts) ? res.charts : [],
+          askedAt: nowTime,
+        }));
+        setTypingEntryId(entryId);
+      }
     } catch (err: any) {
-      setBanner(err.message);
+      setBanner(err.message || 'Unable to reach Landlord AI Assistant.');
+      setSseStreamingEntryId(null);
     } finally {
       setPendingAiQuestion(null);
       setAiLoading(false);
@@ -830,94 +1307,143 @@ export const LandlordPortalPage: React.FC = () => {
     settings: 'Annual Subscription & Team (Portal Billing)',
   };
 
-  return (
-    <div className="min-h-screen flex bg-[#F6F7F3]">
-      {/* Brand Sidebar */}
-      <aside className="w-64 bg-[#123D32] text-white flex flex-col shrink-0">
-        <div className="p-5 border-b border-white/10">
-          <Link to="/">
+  const unreadConversationsCount = conversations.filter((c) => c.hasUnread).length;
+
+  const landlordNavItems = [
+    ['overview', Home, 'Overview', null],
+    ['properties', Building2, 'Properties & Apartments', 'property_management'],
+    ['tenancies', KeyRound, 'Tenancies & Tenants', 'rent_out_tenancy'],
+    ['maintenance', Wrench, 'Maintenance', 'maintenance_management'],
+    ['messages', MessageSquare, 'Messages', 'tenant_messaging'],
+    ['announcements', Megaphone, 'Announcements', 'estate_announcements'],
+    ['ai', Bot, 'AI Assistant', 'landlord_ai_assistant'],
+    ['activity', History, 'Activity Trail', null],
+    ['settings', Settings, 'Subscription & Team', null],
+  ] as const;
+
+  const renderLandlordSidebarContent = (onAfterSelect?: () => void) => (
+    <>
+      <div className="p-5 border-b border-white/10">
+        <div className="flex items-center justify-between gap-2">
+          <Link to="/" onClick={onAfterSelect}>
             <BrandLogo theme="dark" size="md" />
           </Link>
-          {user && user.organisations.length > 0 && (
-            <select
-              value={activeOrgId || user.organisations[0].organisationId}
-              onChange={(e) => setActiveOrgId(e.target.value)}
-              className="mt-3 w-full rounded-lg bg-white/10 border border-white/15 px-2.5 py-1.5 text-xs text-white"
+          {onAfterSelect && (
+            <button
+              type="button"
+              onClick={onAfterSelect}
+              aria-label="Close navigation menu"
+              className="lg:hidden p-1.5 rounded-lg text-emerald-100 hover:bg-white/10 cursor-pointer"
             >
-              {user.organisations.map((o) => (
-                <option key={o.organisationId} value={o.organisationId} className="text-black">
-                  {o.organisationName} ({formatRoleLabel(o.role)})
-                </option>
-              ))}
-            </select>
+              <X className="w-5 h-5" />
+            </button>
           )}
         </div>
-
-        <nav className="flex-1 p-3 space-y-1 text-sm overflow-y-auto">
-          {(
-            [
-              ['overview', Home, 'Overview', null],
-              ['properties', Building2, 'Properties & Apartments', 'property_management'],
-              ['tenancies', KeyRound, 'Tenancies & Tenants', 'rent_out_tenancy'],
-              ['maintenance', Wrench, 'Maintenance', 'maintenance_management'],
-              ['messages', MessageSquare, 'Messages', 'tenant_messaging'],
-              ['announcements', Megaphone, 'Announcements', 'estate_announcements'],
-              ['ai', Bot, 'AI Assistant', 'landlord_ai_assistant'],
-              ['activity', History, 'Activity Trail', null],
-              ['settings', Settings, 'Subscription & Team', null],
-            ] as const
-          ).map(([id, Icon, label, featKey]) => {
-            const locked = Boolean(featKey && !hasLandlordFeature(featKey));
-            return (
-              <button
-                key={id}
-                onClick={() => {
-                  setTab(id);
-                  if (id === 'tenancies') setSelectedTenancyOverviewId(null);
-                }}
-                className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl font-medium transition-colors cursor-pointer ${
-                  tab === id
-                    ? 'bg-[#16845B] text-white shadow-xs'
-                    : 'text-emerald-100/80 hover:bg-white/10 hover:text-white'
-                }`}
-              >
-                <span className="flex items-center gap-3 truncate">
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{label}</span>
-                </span>
-                {locked && <Lock className="w-3.5 h-3.5 text-[#FCD34D] shrink-0" />}
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="p-4 border-t border-white/10 text-xs">
-          <Link
-            to="/house-hunting"
-            className="block px-3 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-center font-semibold transition-colors"
+        {user && user.organisations.length > 0 && (
+          <select
+            value={activeOrgId || user.organisations[0].organisationId}
+            onChange={(e) => {
+              setActiveOrgId(e.target.value);
+              if (onAfterSelect) onAfterSelect();
+            }}
+            className="mt-3 w-full rounded-lg bg-white/10 border border-white/15 px-2.5 py-1.5 text-xs text-white"
           >
-            Switch to House Hunting →
-          </Link>
-        </div>
+            {user.organisations.map((o) => (
+              <option key={o.organisationId} value={o.organisationId} className="text-black">
+                {o.organisationName} ({formatRoleLabel(o.role)})
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+
+      <nav className="flex-1 p-3 space-y-1 text-sm overflow-y-auto">
+        {landlordNavItems.map(([id, Icon, label, featKey]) => {
+          const locked = Boolean(featKey && !hasLandlordFeature(featKey));
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                setTab(id);
+                if (id === 'tenancies') setSelectedTenancyOverviewId(null);
+                if (id === 'messages') setLlMobileThreadOpen(false);
+                if (onAfterSelect) onAfterSelect();
+              }}
+              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl font-medium transition-colors cursor-pointer ${
+                tab === id
+                  ? 'bg-[#16845B] text-white shadow-xs'
+                  : 'text-emerald-100/80 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <span className="flex items-center gap-3 truncate">
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{label}</span>
+              </span>
+              {locked ? (
+                <Lock className="w-3.5 h-3.5 text-[#FCD34D] shrink-0" />
+              ) : id === 'messages' && unreadConversationsCount > 0 ? (
+                <span className="px-1.5 py-0.5 rounded-full bg-[#6EE7B7] text-[#123D32] text-[10px] font-extrabold tabular-nums">
+                  {unreadConversationsCount}
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </nav>
+    </>
+  );
+
+  return (
+    <div className="min-h-screen w-full overflow-x-hidden flex flex-col lg:flex-row bg-[#F6F7F3]">
+      {/* Desktop Brand Sidebar */}
+      <aside className="hidden lg:flex w-64 bg-[#123D32] text-white flex-col shrink-0 lg:sticky lg:top-0 lg:h-screen">
+        {renderLandlordSidebarContent()}
       </aside>
 
+      {/* Mobile Slide-Over Sidebar Drawer */}
+      {llMobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/50 backdrop-blur-2xs"
+            onClick={() => setLlMobileMenuOpen(false)}
+          />
+          <aside className="relative z-10 w-72 max-w-[84vw] h-full bg-[#123D32] text-white flex flex-col shadow-2xl">
+            {renderLandlordSidebarContent(() => setLlMobileMenuOpen(false))}
+          </aside>
+        </div>
+      )}
+
       {/* Main Content */}
-      <main className="flex-1 p-6 lg:p-8 overflow-y-auto space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h1 className="text-2xl font-bold text-[#17211D]">{tabTitles[tab]}</h1>
-            <p className="text-xs text-[#65716B]">
-              {user?.organisations?.find(
-                (o) => o.organisationId === (activeOrgId || user?.organisations?.[0]?.organisationId)
-              )?.organisationName || 'Landlord Workspace'}
-            </p>
+      <main className="flex-1 min-w-0 p-3.5 sm:p-6 lg:p-8 overflow-x-hidden space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              aria-label="Open navigation menu"
+              onClick={() => setLlMobileMenuOpen(true)}
+              className="lg:hidden p-2 rounded-xl bg-white border border-[#D8DFDC] text-[#123D32] hover:bg-[#EAF6EE] cursor-pointer shrink-0"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <h1 className="text-lg sm:text-2xl font-bold text-[#17211D] truncate">
+                {tabTitles[tab]}
+              </h1>
+              <p className="text-xs text-[#65716B] truncate">
+                {user?.organisations?.find(
+                  (o) =>
+                    o.organisationId === (activeOrgId || user?.organisations?.[0]?.organisationId)
+                )?.organisationName || 'Landlord Workspace'}
+              </p>
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             {landlordEnt && (
               <button
                 type="button"
                 onClick={() => setTab('settings')}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-[#D8DFDC] hover:border-[#16845B] text-xs font-bold text-[#123D32] cursor-pointer tabular-nums"
+                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-[#D8DFDC] hover:border-[#16845B] text-xs font-bold text-[#123D32] cursor-pointer tabular-nums"
               >
                 <span>{landlordEnt.planName}</span>
                 <span className="text-[#65716B] font-normal">
@@ -928,9 +1454,116 @@ export const LandlordPortalPage: React.FC = () => {
             {canShowRentOutButton && (
               <ActionButton variant="primary" size="sm" onClick={() => openRentOutModal()}>
                 <KeyRound className="w-3.5 h-3.5 mr-1 inline" /> Rent ({freeUnitsToLet.length}{' '}
-                Vacant)
+                <span className="hidden sm:inline">Vacant</span>)
               </ActionButton>
             )}
+
+            {/* Top-Right Notification Bell Icon & Live Dropdown */}
+            <div ref={llNotifMenuRef} className="relative">
+              <button
+                type="button"
+                aria-label="Landlord notifications"
+                aria-expanded={llNotifOpen}
+                onClick={() => {
+                  setLlProfileOpen(false);
+                  setLlNotifOpen((open) => !open);
+                }}
+                title="Notifications"
+                className="relative p-2 rounded-xl bg-white hover:bg-[#EAF6EE] border border-[#D8DFDC] hover:border-[#16845B] text-[#17211D] shadow-2xs cursor-pointer transition-colors"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadLlNotifCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-4 h-4 px-1 rounded-full bg-[#C94B4B] text-white text-[9.5px] font-extrabold flex items-center justify-center tabular-nums">
+                    {unreadLlNotifCount > 99 ? '99+' : unreadLlNotifCount}
+                  </span>
+                )}
+              </button>
+
+              {llNotifOpen && (
+                <div className="fixed inset-x-3 top-16 sm:absolute sm:inset-x-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-96 rounded-2xl bg-white border border-[#E2E7E4] shadow-2xl z-50 overflow-hidden text-xs">
+                  <div className="px-4 py-3 bg-[#FAFBF9] border-b border-[#E2E7E4] flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-extrabold text-[#17211D]">
+                        Alerts &amp; Notifications
+                      </div>
+                      <div className="text-[10.5px] text-[#65716B]">
+                        {unreadLlNotifCount > 0
+                          ? `${unreadLlNotifCount} unread alert(s)`
+                          : 'All caught up'}
+                      </div>
+                    </div>
+                    {unreadLlNotifCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleMarkAllLandlordNotifsRead}
+                        className="px-2.5 py-1 rounded-lg bg-[#E9F6EE] hover:bg-[#D9F2E4] text-[#123D32] font-bold text-[11px] cursor-pointer"
+                      >
+                        Mark all read
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="max-h-80 overflow-y-auto divide-y divide-[#F0F3F1]">
+                    {unreadLlNotifications.length === 0 ? (
+                      <div className="p-6 text-center text-[#65716B]">
+                        You&apos;re all caught up — no unread notifications.
+                      </div>
+                    ) : (
+                      unreadLlNotifications.slice(0, 25).map((n: any) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => handleLandlordNotificationClick(n)}
+                          className="w-full text-left px-4 py-3 bg-[#EAF6EE]/45 hover:bg-[#EAF6EE]/80 transition-colors cursor-pointer space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 font-bold text-[#17211D] truncate">
+                              <span className="w-2 h-2 rounded-full bg-[#16845B] shrink-0" />
+                              <span className="truncate">{n.title}</span>
+                            </span>
+                            <span className="text-[10px] text-[#65716B] shrink-0">
+                              {n.createdAtUtc
+                                ? new Date(n.createdAtUtc).toLocaleDateString()
+                                : ''}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#4A5550] line-clamp-2 leading-snug">
+                            {n.body || n.safePushPreviewText}
+                          </p>
+                        </button>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="px-4 py-2.5 bg-[#FAFBF9] border-t border-[#E2E7E4] flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-[#65716B]">
+                      Chat emails send only if unanswered 30m
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const next = {
+                          ...llNotifPrefs,
+                          emailEnabled: !llNotifPrefs.emailEnabled,
+                        };
+                        setLlNotifPrefs(next);
+                        await apiFetch('/notifications/preferences', {
+                          method: 'PUT',
+                          body: JSON.stringify(next),
+                        }).catch(() => {});
+                      }}
+                      className={`px-2 py-0.5 rounded-md font-bold cursor-pointer border ${
+                        llNotifPrefs.emailEnabled
+                          ? 'bg-[#E9F6EE] border-[#B7E4C7] text-[#123D32]'
+                          : 'bg-white border-[#D8DFDC] text-[#65716B]'
+                      }`}
+                    >
+                      Email: {llNotifPrefs.emailEnabled ? 'On' : 'Off'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
 
             {/* Top-Right Profile Icon & Sign Out Dropdown */}
             <div ref={llProfileMenuRef} className="relative">
@@ -978,14 +1611,6 @@ export const LandlordPortalPage: React.FC = () => {
                       <Settings className="w-3.5 h-3.5 text-[#123D32]" />
                       <span>Subscription &amp; Team</span>
                     </button>
-                    <Link
-                      to="/house-hunting"
-                      onClick={() => setLlProfileOpen(false)}
-                      className="flex items-center gap-2.5 px-4 py-2 font-semibold text-[#17211D] hover:bg-[#F6F7F3]"
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-[#16845B]" />
-                      <span>Switch to House Hunting</span>
-                    </Link>
                   </div>
 
                   <div className="pt-1 mt-1 border-t border-[#F0F3F1] px-2">
@@ -1008,14 +1633,7 @@ export const LandlordPortalPage: React.FC = () => {
           </div>
         </div>
 
-        {banner && (
-          <div className="rounded-xl bg-[#E9F6EE] border border-[#16845B] px-4 py-3 text-xs font-semibold text-[#123D32] flex justify-between items-center">
-            <span>{banner}</span>
-            <button onClick={() => setBanner(null)} className="underline ml-4 cursor-pointer">
-              Dismiss
-            </button>
-          </div>
-        )}
+        <StatusBanner message={banner} onDismiss={() => setBanner(null)} />
 
         {/* Package Feature Lock Notice if Current Tab Feature is Unchecked on Active Package */}
         {(() => {
@@ -1527,11 +2145,15 @@ export const LandlordPortalPage: React.FC = () => {
                                 className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
                                   tn.portalConsentAccepted
                                     ? 'bg-[#E9F6EE] text-[#16845B]'
+                                    : tn.invitationDeactivated
+                                    ? 'bg-red-50 text-[#C94B4B] border border-red-200'
                                     : 'bg-amber-50 text-amber-900 border border-amber-200'
                                 }`}
                               >
                                 {tn.portalConsentAccepted
-                                  ? '✓ Portal Linked'
+                                  ? '✓ Invitation Activated'
+                                  : tn.invitationDeactivated
+                                  ? 'Invitation Deactivated'
                                   : 'Awaiting Invitation Link'}
                               </span>
                             </div>
@@ -1565,42 +2187,125 @@ export const LandlordPortalPage: React.FC = () => {
                               </div>
                             </div>
 
-                            {!tn.portalConsentAccepted && tn.invitationCode && (
-                              <div className="rounded-2xl bg-amber-50 border border-amber-200 p-4 space-y-2">
-                                <div className="font-bold text-amber-950">
-                                  Pending Tenant Portal Invitation Code
-                                </div>
-                                <p className="text-[11px] text-amber-900">
-                                  Share this code with {tn.fullName} so they can link their Tenant
-                                  Portal account and confirm the agreement:
-                                </p>
-                                <div className="flex items-center justify-between gap-2 bg-white rounded-xl border border-amber-300 px-3 py-2">
-                                  <span className="font-mono font-extrabold text-amber-950">
-                                    {tn.invitationCode}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      navigator.clipboard?.writeText(tn.invitationCode);
-                                      setBanner(`Copied Invitation Code ${tn.invitationCode}`);
-                                    }}
-                                    className="inline-flex items-center gap-1 text-xs font-bold text-[#16845B] hover:underline cursor-pointer"
-                                  >
-                                    <Copy className="w-3.5 h-3.5" /> Copy
-                                  </button>
-                                </div>
+                            {/* Landlord-Only Invitation Code Management (Activate / Deactivate / Regenerate) */}
+                            <div className="rounded-2xl bg-[#FAFBF9] border border-[#E2E7E4] p-4 space-y-3">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-bold text-[#123D32] flex items-center gap-1.5">
+                                  <KeyRound className="w-3.5 h-3.5 text-[#16845B]" /> Landlord
+                                  Invitation Code Control
+                                </span>
                               </div>
-                            )}
 
-                            {tn.portalConsentAccepted && tn.portalConsentAcceptedAtUtc && (
-                              <div className="text-[11px] text-[#65716B]">
-                                Linked to OgaLandLord Tenant Portal on{' '}
-                                <strong>
-                                  {new Date(tn.portalConsentAcceptedAtUtc).toLocaleDateString()}
-                                </strong>
-                                .
+                              {!tn.portalConsentAccepted && tn.invitationCode && (
+                                <div className="space-y-2">
+                                  <p className="text-[11px] text-[#4A5550]">
+                                    Share this code with <strong>{tn.fullName}</strong> (also emailed
+                                    with Play Store &amp; App Store links):
+                                  </p>
+                                  <div className="flex items-center justify-between gap-2 bg-amber-50 rounded-xl border border-amber-300 px-3 py-2">
+                                    <span className="font-mono font-extrabold text-amber-950">
+                                      {tn.invitationCode}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        navigator.clipboard?.writeText(tn.invitationCode);
+                                        setBanner(`Copied Invitation Code ${tn.invitationCode}`);
+                                      }}
+                                      className="inline-flex items-center gap-1 text-xs font-bold text-[#16845B] hover:underline cursor-pointer"
+                                    >
+                                      <Copy className="w-3.5 h-3.5" /> Copy
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {tn.portalConsentAccepted && (
+                                <p className="text-[11px] text-[#4A5550] leading-relaxed">
+                                  Activated by tenant
+                                  {tn.portalConsentAcceptedAtUtc
+                                    ? ` on ${new Date(tn.portalConsentAcceptedAtUtc).toLocaleDateString()}`
+                                    : ''}
+                                  . Once activated, <strong>only you (the Landlord)</strong> can
+                                  deactivate or regenerate the invitation code for this property.
+                                </p>
+                              )}
+
+                              {!tn.portalConsentAccepted && tn.invitationDeactivated && (
+                                <p className="text-[11px] text-[#C94B4B] font-medium leading-relaxed">
+                                  The previous invitation code for this tenancy was deactivated. Click{' '}
+                                  <strong>Regenerate &amp; Email Code</strong> below to issue a new
+                                  code.
+                                </p>
+                              )}
+
+                              <div className="flex flex-wrap gap-2 pt-1">
+                                {(tn.portalConsentAccepted || tn.invitationCode) && (
+                                  <ActionButton
+                                    variant="danger"
+                                    size="xs"
+                                    loadingText="Deactivating…"
+                                    onClick={() => {
+                                      requestWarningConfirm({
+                                        title: 'Deactivate Tenancy Invitation Code',
+                                        itemLabel: `${apt.propertyName} (${apt.unitNumber})`,
+                                        description: `Deactivate the current invitation code for ${apt.propertyName} (${apt.unitNumber})?`,
+                                        warningNote:
+                                          'Tenant portal activation with that invitation code will be revoked immediately until you regenerate a new code.',
+                                        tone: 'warning',
+                                        confirmText: 'Deactivate Code',
+                                        onConfirm: async () => {
+                                          await apiFetch(
+                                            `/tenancies/${tnc.id}/invitation/deactivate`,
+                                            {
+                                              method: 'POST',
+                                              body: JSON.stringify({
+                                                reason:
+                                                  'Deactivated by landlord from Tenancy Overview',
+                                              }),
+                                            }
+                                          );
+                                          setBanner(
+                                            `Deactivated invitation code for ${apt.propertyName} (${apt.unitNumber}).`
+                                          );
+                                          await loadAll();
+                                          await loadTenancyOverview(tnc.id);
+                                        },
+                                      });
+                                    }}
+                                  >
+                                    Deactivate Code
+                                  </ActionButton>
+                                )}
+
+                                <ActionButton
+                                  variant="forest"
+                                  size="xs"
+                                  loadingText="Regenerating…"
+                                  onClick={async () => {
+                                    const res = await apiFetch<any>(
+                                      `/tenancies/${tnc.id}/invitation/regenerate`,
+                                      {
+                                        method: 'POST',
+                                        body: JSON.stringify({
+                                          reason: 'Regenerated by landlord from Tenancy Overview',
+                                        }),
+                                      }
+                                    );
+                                    setBanner(
+                                      `Regenerated new Invitation Code (${res.invitationCode}) for ${apt.propertyName} (${apt.unitNumber}) and emailed ${tn.email}.`
+                                    );
+                                    await loadAll();
+                                    await loadTenancyOverview(tnc.id);
+                                  }}
+                                >
+                                  <RefreshCw className="w-3 h-3 mr-1 inline" />
+                                  {tn.portalConsentAccepted
+                                    ? 'Deactivate & Regenerate Code'
+                                    : 'Regenerate & Email Code'}
+                                </ActionButton>
                               </div>
-                            )}
+                            </div>
                           </div>
                         </div>
 
@@ -2087,7 +2792,11 @@ export const LandlordPortalPage: React.FC = () => {
                                     </div>
                                   ) : t.portalConsentAccepted ? (
                                     <div className="text-[10px] font-semibold text-[#16845B]">
-                                      ✓ Tenant Linked
+                                      ✓ Invitation Activated
+                                    </div>
+                                  ) : t.invitationDeactivated ? (
+                                    <div className="text-[10px] font-semibold text-[#C94B4B]">
+                                      Code Deactivated
                                     </div>
                                   ) : null}
                                 </td>
@@ -2100,6 +2809,16 @@ export const LandlordPortalPage: React.FC = () => {
                                     >
                                       <Eye className="w-3.5 h-3.5 mr-1 inline" /> Overview
                                     </ActionButton>
+                                    {t.isOngoing && t.portalConsentAccepted && (
+                                      <ActionButton
+                                        variant="outline"
+                                        size="xs"
+                                        loading={startingChatId === t.id}
+                                        onClick={() => handleStartChatWithTenant(t.id)}
+                                      >
+                                        <MessageSquare className="w-3.5 h-3.5 mr-1 inline" /> Chat
+                                      </ActionButton>
+                                    )}
                                     <ActionButton
                                       variant="outline"
                                       size="xs"
@@ -2370,71 +3089,424 @@ export const LandlordPortalPage: React.FC = () => {
         )}
 
         {/* ================================================================= */}
-        {/* TAB 7: TENANT MESSAGES                                            */}
+        {/* TAB 7: CLEAN, SIMPLE & MOBILE-RESPONSIVE MESSAGES                 */}
         {/* ================================================================= */}
-        {tab === 'messages' && (
-          <div className="bg-white rounded-2xl border border-[#E2E7E4] grid md:grid-cols-12 min-h-[440px] overflow-hidden">
-            <div className="md:col-span-4 border-r border-[#E2E7E4] p-4 space-y-2">
-              <div className="font-bold text-xs uppercase text-[#65716B]">Conversations</div>
-              {conversations.map((c) => (
-                <button
-                  key={c.id}
-                  onClick={() => setSelectedConvId(c.id)}
-                  className={`w-full text-left p-3 rounded-xl text-xs font-semibold cursor-pointer ${
-                    selectedConvId === c.id ? 'bg-[#E9F6EE] text-[#123D32]' : 'hover:bg-[#F6F7F3]'
-                  }`}
+        {tab === 'messages' &&
+          (() => {
+            const activeConsentedTenancies = ongoingTenancies.filter(
+              (t: any) => t.portalConsentAccepted
+            );
+            const selectedConv = conversations.find((c) => c.id === selectedConvId) || null;
+            const showMobileThread = Boolean(llMobileThreadOpen && selectedConv);
+
+            return (
+              <div className="bg-white rounded-2xl border border-[#E2E7E4] flex h-[calc(100dvh-155px)] min-h-[480px] overflow-hidden">
+                {/* Left Pane: Simple Conversation List */}
+                <div
+                  className={`${
+                    showMobileThread ? 'hidden lg:flex' : 'flex'
+                  } w-full lg:w-80 shrink-0 lg:border-r border-[#EEF1EF] flex-col min-h-0 bg-white`}
                 >
-                  {c.subject}
-                </button>
-              ))}
-            </div>
-            <div className="md:col-span-8 flex flex-col justify-between p-4">
-              <div className="space-y-3 overflow-y-auto max-h-80 pr-2">
-                {messages.map((m) => (
-                  <div
-                    key={m.id}
-                    className={`p-3 rounded-2xl max-w-md text-xs ${
-                      m.senderUserId === user?.id
-                        ? 'ml-auto bg-[#123D32] text-white'
-                        : 'bg-[#F6F7F3] text-[#17211D]'
-                    }`}
-                  >
-                    <div className="font-bold text-[10px] opacity-75 mb-0.5">{m.senderName}</div>
-                    <div>{m.body}</div>
+                  <div className="px-4 py-3 border-b border-[#EEF1EF] flex items-center justify-between gap-2">
+                    <span className="font-bold text-sm text-[#17211D]">Chats</span>
+                    <button
+                      type="button"
+                      onClick={() => setLlNewChatOpen((v) => !v)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#123D32] hover:bg-[#16845B] text-white text-xs font-semibold cursor-pointer transition-colors"
+                    >
+                      {llNewChatOpen ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                      <span>{llNewChatOpen ? 'Close' : 'New'}</span>
+                    </button>
                   </div>
-                ))}
-              </div>
-              {selectedConvId && (
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    if (!msgText.trim()) return;
-                    await apiFetch(`/conversations/${selectedConvId}/messages`, {
-                      method: 'POST',
-                      body: JSON.stringify({ body: msgText }),
-                    });
-                    setMsgText('');
-                    const refreshed = await apiFetch<any[]>(
-                      `/conversations/${selectedConvId}/messages`
-                    );
-                    setMessages(refreshed);
-                  }}
-                  className="flex gap-2 pt-3 border-t border-[#E2E7E4]"
+
+                  {/* Minimal Collapsible New-Chat Picker */}
+                  {llNewChatOpen && (
+                    <div className="p-3 bg-[#FAFBF9] border-b border-[#EEF1EF] space-y-2.5 text-xs max-h-64 overflow-y-auto">
+                      <div>
+                        <div className="text-[10.5px] font-semibold text-[#65716B] mb-1">
+                          Community Rooms
+                        </div>
+                        <div className="space-y-1">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenLandlordCommunityRoom(null)}
+                            disabled={startingChatId === 'portfolio'}
+                            className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg bg-white hover:bg-[#EAF6EE] border border-[#E2E7E4] text-left font-semibold text-[#17211D] cursor-pointer"
+                          >
+                            <Users className="w-3.5 h-3.5 text-[#16845B] shrink-0" />
+                            <span className="truncate">All Properties Room</span>
+                          </button>
+                          {properties.map((p: any) => (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => handleOpenLandlordCommunityRoom(p.id)}
+                              disabled={startingChatId === p.id}
+                              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[#EAF6EE] text-left text-[#4A5550] cursor-pointer truncate"
+                            >
+                              <Building2 className="w-3.5 h-3.5 text-[#65716B] shrink-0" />
+                              <span className="truncate">{p.name}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {activeConsentedTenancies.length > 0 && (
+                        <div>
+                          <div className="text-[10.5px] font-semibold text-[#65716B] mb-1">
+                            Active Tenants
+                          </div>
+                          <div className="space-y-1">
+                            {activeConsentedTenancies.map((t: any) => (
+                              <button
+                                key={t.id}
+                                type="button"
+                                onClick={() => handleStartChatWithTenant(t.id)}
+                                disabled={startingChatId === t.id}
+                                className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-white hover:bg-[#EAF6EE] border border-[#E2E7E4] text-left cursor-pointer"
+                              >
+                                <span className="font-semibold text-[#17211D] truncate">
+                                  {t.tenantName}
+                                </span>
+                                <span className="text-[10.5px] text-[#65716B] shrink-0">
+                                  {t.unitNumber}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Clean Conversation List */}
+                  <div className="flex-1 overflow-y-auto divide-y divide-[#F3F5F4]">
+                    {conversations.length === 0 ? (
+                      <div className="p-8 text-center text-xs text-[#65716B] space-y-3">
+                        <p>No conversations yet.</p>
+                        <button
+                          type="button"
+                          onClick={() => setLlNewChatOpen(true)}
+                          className="px-3.5 py-2 rounded-xl bg-[#16845B] text-white font-semibold cursor-pointer"
+                        >
+                          Start a Chat
+                        </button>
+                      </div>
+                    ) : (
+                      conversations.map((c) => {
+                        const isRoom =
+                          c.conversationType === 'GroupChatroom' || c.conversationType === 3;
+                        const active = selectedConvId === c.id;
+                        const displayTitle = String(c.participantSummary || c.subject || 'Chat');
+                        const initial = displayTitle.trim().charAt(0).toUpperCase() || 'C';
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedConvId(c.id);
+                              setLlMobileThreadOpen(true);
+                            }}
+                            className={`w-full flex items-center gap-3 px-4 py-3 text-left cursor-pointer transition-colors ${
+                              active ? 'bg-[#F0F7F3]' : 'hover:bg-[#F8FAF9]'
+                            }`}
+                          >
+                            <div
+                              className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 text-xs font-bold ${
+                                isRoom
+                                  ? 'bg-[#123D32] text-[#D9F2E4]'
+                                  : 'bg-[#E8F3EC] text-[#123D32]'
+                              }`}
+                            >
+                              {isRoom ? <Users className="w-4 h-4" /> : initial}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span
+                                  className={`text-xs sm:text-[13px] truncate ${
+                                    c.hasUnread
+                                      ? 'font-extrabold text-[#17211D]'
+                                      : 'font-semibold text-[#17211D]'
+                                  }`}
+                                >
+                                  {displayTitle}
+                                </span>
+                                {c.lastMessageAtUtc && (
+                                  <span className="text-[10.5px] text-[#8A948E] shrink-0">
+                                    {new Date(c.lastMessageAtUtc).toLocaleTimeString([], {
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center justify-between gap-2 mt-0.5">
+                                <span
+                                  className={`text-xs truncate ${
+                                    c.hasUnread ? 'font-medium text-[#17211D]' : 'text-[#65716B]'
+                                  }`}
+                                >
+                                  {c.lastMessagePreview || c.subject}
+                                </span>
+                                {c.hasUnread && (
+                                  <span className="w-2 h-2 rounded-full bg-[#16845B] shrink-0" />
+                                )}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                {/* Right Pane: Simple Chat Stream */}
+                <div
+                  className={`${
+                    showMobileThread ? 'flex' : 'hidden lg:flex'
+                  } flex-1 min-w-0 flex-col min-h-0 bg-[#F8FAF9]`}
                 >
-                  <input
-                    value={msgText}
-                    onChange={(e) => setMsgText(e.target.value)}
-                    placeholder="Write a message to your tenant..."
-                    className="flex-1 rounded-xl border border-[#D8DFDC] px-3.5 py-2 text-sm"
-                  />
-                  <button className="px-4 py-2 rounded-xl bg-[#16845B] text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer">
-                    <Send className="w-3.5 h-3.5" /> Send
-                  </button>
-                </form>
-              )}
-            </div>
-          </div>
-        )}
+                  {!selectedConv ? (
+                    <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-xs text-[#65716B] gap-2">
+                      <MessageSquare className="w-7 h-7 text-[#8A948E]" />
+                      <span>Select a conversation or click New to start messaging</span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="px-3.5 sm:px-5 py-3 bg-white border-b border-[#EEF1EF] flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => setLlMobileThreadOpen(false)}
+                          aria-label="Back to conversations"
+                          className="lg:hidden p-1.5 -ml-1 rounded-lg hover:bg-[#F3F5F4] text-[#17211D] cursor-pointer shrink-0"
+                        >
+                          <ArrowLeft className="w-4 h-4" />
+                        </button>
+                        <div className="min-w-0 flex-1">
+                          <div className="font-bold text-sm text-[#17211D] truncate">
+                            {selectedConv.participantSummary || selectedConv.subject}
+                          </div>
+                          {selectedConv.propertyName && (
+                            <div className="text-[11px] text-[#65716B] truncate">
+                              {selectedConv.propertyName}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex-1 min-h-0 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-2">
+                        {messages.length === 0 ? (
+                          <div className="text-center py-10 text-xs text-[#8A948E]">
+                            No messages yet
+                          </div>
+                        ) : (
+                          messages.map((m) => {
+                            const isMine = m.senderUserId === user?.id;
+                            const isRoom =
+                              selectedConv.conversationType === 'GroupChatroom' ||
+                              selectedConv.conversationType === 3;
+                            return (
+                              <div
+                                key={m.id}
+                                className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
+                              >
+                                <div
+                                  className={`max-w-[84%] sm:max-w-md rounded-2xl px-3.5 py-2 text-[13px] ${
+                                    isMine
+                                      ? 'bg-[#123D32] text-white rounded-br-xs'
+                                      : 'bg-white border border-[#E6EBE8] text-[#17211D] rounded-bl-xs'
+                                  }`}
+                                >
+                                  {!isMine && isRoom && (
+                                    <div className="text-[10.5px] font-semibold text-[#16845B] mb-0.5">
+                                      {m.senderName}
+                                    </div>
+                                  )}
+                                  {m.body && (
+                                    <div className="leading-relaxed whitespace-pre-wrap break-words">
+                                      {m.body}
+                                    </div>
+                                  )}
+                                  <ChatMessageAttachmentsList
+                                    attachments={m.attachments}
+                                    isMine={isMine}
+                                    onOpenAttachment={(att) =>
+                                      handleOpenChatAttachment(selectedConv.id, att)
+                                    }
+                                  />
+                                  {m.createdAtUtc && (
+                                    <div
+                                      className={`text-[9.5px] mt-1 text-right ${
+                                        isMine ? 'text-emerald-200/80' : 'text-[#8A948E]'
+                                      }`}
+                                    >
+                                      {new Date(m.createdAtUtc).toLocaleTimeString([], {
+                                        hour: '2-digit',
+                                        minute: '2-digit',
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                        <div ref={messagesEndRef} />
+                      </div>
+
+                      <ChatTypingIndicatorBanner
+                        typingNames={Object.values(llTypingByConv[selectedConv.id] || {}).map(
+                          (x) => x.name
+                        )}
+                      />
+
+                      <ChatStagedAttachmentsTray
+                        items={llStagedFiles}
+                        onRemove={(removeId) => {
+                          setLlStagedFiles((prev) => {
+                            const target = prev.find((x) => x.id === removeId);
+                            if (target) revokeStagedChatFiles([target]);
+                            return prev.filter((x) => x.id !== removeId);
+                          });
+                        }}
+                      />
+
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (
+                            (!msgText.trim() && llStagedFiles.length === 0) ||
+                            !selectedConvId ||
+                            sendingChatMsg
+                          )
+                            return;
+                          const bodyToSend = msgText.trim();
+                          const filesToSend = [...llStagedFiles];
+                          setMsgText('');
+                          setLlStagedFiles([]);
+                          setSendingChatMsg(true);
+                          if (llTypingStopTimerRef.current) {
+                            window.clearTimeout(llTypingStopTimerRef.current);
+                          }
+                          emitLandlordTyping(selectedConvId, false);
+                          try {
+                            const token = localStorage.getItem('ogl_access_token') || '';
+                            const uploadedAtts =
+                              filesToSend.length > 0
+                                ? await uploadStagedChatAttachments(
+                                    API_BASE,
+                                    selectedConvId,
+                                    filesToSend,
+                                    {
+                                      Authorization: `Bearer ${token}`,
+                                      ...getOrgHeader(),
+                                    } as Record<string, string>,
+                                    parseApiErrorResponse
+                                  )
+                                : [];
+
+                            const sent = await apiFetch<any>(
+                              `/conversations/${selectedConvId}/messages`,
+                              {
+                                method: 'POST',
+                                body: JSON.stringify({
+                                  body: bodyToSend,
+                                  attachments: uploadedAtts.length > 0 ? uploadedAtts : undefined,
+                                }),
+                              }
+                            );
+                            revokeStagedChatFiles(filesToSend);
+                            if (sent?.id) {
+                              setMessages((prev) =>
+                                prev.some((x) => x.id === sent.id) ? prev : [...prev, sent]
+                              );
+                            }
+                            refreshLandlordConversations();
+                          } catch (err: any) {
+                            setMsgText(bodyToSend);
+                            setLlStagedFiles(filesToSend);
+                            setBanner(err.message || 'Unable to send message.');
+                          } finally {
+                            setSendingChatMsg(false);
+                          }
+                        }}
+                        className="px-3 py-2.5 bg-white border-t border-[#EEF1EF] flex items-center gap-2"
+                      >
+                        <input
+                          ref={llChatFileInputRef}
+                          type="file"
+                          multiple
+                          accept={CHAT_ALLOWED_ACCEPT}
+                          className="hidden"
+                          onChange={(e) => {
+                            if (!e.target.files?.length) return;
+                            const { accepted, rejectedError } = validateAndStageChatFiles(
+                              e.target.files
+                            );
+                            if (rejectedError) setBanner(rejectedError);
+                            if (accepted.length > 0) {
+                              setLlStagedFiles((prev) => [...prev, ...accepted]);
+                            }
+                            e.target.value = '';
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => llChatFileInputRef.current?.click()}
+                          title="Attach PDF or image"
+                          className="p-2 rounded-full text-[#65716B] hover:bg-[#F2F4F3] hover:text-[#123D32] cursor-pointer shrink-0 transition-colors"
+                        >
+                          <Paperclip className="w-4 h-4" />
+                        </button>
+                        <input
+                          type="text"
+                          enterKeyHint="send"
+                          value={msgText}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setMsgText(val);
+                            if (selectedConvId) {
+                              if (val.trim()) {
+                                emitLandlordTyping(selectedConvId, true);
+                                if (llTypingStopTimerRef.current) {
+                                  window.clearTimeout(llTypingStopTimerRef.current);
+                                }
+                                llTypingStopTimerRef.current = window.setTimeout(() => {
+                                  emitLandlordTyping(selectedConvId, false);
+                                }, 3200);
+                              } else {
+                                emitLandlordTyping(selectedConvId, false);
+                              }
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (
+                              e.key === 'Enter' &&
+                              !e.shiftKey &&
+                              !e.nativeEvent.isComposing
+                            ) {
+                              e.preventDefault();
+                              e.currentTarget.form?.requestSubmit();
+                            }
+                          }}
+                          placeholder="Message…"
+                          className="flex-1 min-w-0 rounded-full bg-[#F3F5F4] focus:bg-white border border-transparent focus:border-[#16845B] outline-none px-4 py-2 text-sm"
+                        />
+                        <button
+                          type="submit"
+                          disabled={sendingChatMsg || (!msgText.trim() && llStagedFiles.length === 0)}
+                          aria-label="Send message"
+                          className="w-9 h-9 rounded-full bg-[#16845B] hover:bg-[#123D32] disabled:bg-[#D8DFDC] text-white flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                        >
+                          <Send className="w-4 h-4" />
+                        </button>
+                      </form>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
         {/* ================================================================= */}
         {/* TAB 8: ANNOUNCEMENTS                                              */}
@@ -2492,10 +3564,19 @@ export const LandlordPortalPage: React.FC = () => {
         {/* TAB 9: CHATGPT-STYLE AI ASSISTANT WITH PERSISTENT CONTEXT MEMORY  */}
         {/* ================================================================= */}
         {tab === 'ai' && (
-          <div className="bg-white rounded-3xl border border-[#E2E7E4] overflow-hidden shadow-xs flex h-[calc(100vh-175px)] min-h-[580px]">
-            {/* Left ChatGPT-Style Conversation Threads Sidebar */}
+          <div
+            className={`relative bg-white rounded-3xl border border-[#E2E7E4] overflow-hidden shadow-xs flex min-h-[520px] transition-all duration-200 ${
+              aiSidebarOpen ? 'h-[calc(100dvh-175px)]' : 'h-[calc(100dvh-150px)]'
+            }`}
+          >
+            {/* Left ChatGPT-Style Conversation Threads Sidebar (Overlay on Mobile, Split on Desktop) */}
             {aiSidebarOpen && (
-              <div className="w-64 bg-[#F7F9F7] border-r border-[#E2E7E4] flex flex-col shrink-0">
+              <>
+                <div
+                  className="fixed inset-0 z-10 bg-black/30 md:hidden"
+                  onClick={() => setAiSidebarOpen(false)}
+                />
+                <div className="absolute inset-y-0 left-0 z-20 md:static w-64 bg-[#F7F9F7] border-r border-[#E2E7E4] flex flex-col shrink-0 shadow-xl md:shadow-none">
                 <div className="p-3.5 border-b border-[#E2E7E4] flex items-center justify-between gap-2">
                   <button
                     type="button"
@@ -2508,7 +3589,7 @@ export const LandlordPortalPage: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setAiSidebarOpen(false)}
-                    title="Hide chat history"
+                    title="Collapse chat history & maximize view"
                     className="p-2 rounded-xl hover:bg-[#E2E7E4]/60 text-[#4A5550] cursor-pointer"
                   >
                     <PanelLeft className="w-4 h-4" />
@@ -2547,7 +3628,7 @@ export const LandlordPortalPage: React.FC = () => {
                           title="Delete conversation"
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleDeleteAiThread(thread.id);
+                            handleDeleteAiThread(thread.id, thread.title);
                           }}
                           className="opacity-0 group-hover:opacity-100 p-1 rounded-lg hover:bg-red-50 text-[#65716B] hover:text-[#C94B4B] cursor-pointer transition-opacity"
                         >
@@ -2568,22 +3649,34 @@ export const LandlordPortalPage: React.FC = () => {
                   </div>
                 )}
               </div>
+              </>
             )}
 
             {/* Right ChatGPT-Style Main Conversation Canvas */}
             <div className="flex-1 min-w-0 flex flex-col bg-white">
               {/* Minimal Top Bar */}
               <div className="px-4 sm:px-6 py-3 border-b border-[#F0F3F1] flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
                   {!aiSidebarOpen && (
-                    <button
-                      type="button"
-                      onClick={() => setAiSidebarOpen(true)}
-                      title="Open chat history"
-                      className="p-2 rounded-xl border border-[#E2E7E4] hover:bg-[#F6F7F3] text-[#123D32] cursor-pointer"
-                    >
-                      <PanelLeft className="w-4 h-4" />
-                    </button>
+                    <div className="inline-flex items-center gap-1 mr-1">
+                      <button
+                        type="button"
+                        onClick={() => setAiSidebarOpen(true)}
+                        title="Open chat history"
+                        className="p-2 rounded-xl hover:bg-[#F0F3F1] text-[#4A5550] hover:text-[#123D32] cursor-pointer transition-colors"
+                      >
+                        <PanelLeft className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleStartNewAiChat}
+                        disabled={aiLoading}
+                        title="New chat"
+                        className="p-2 rounded-xl hover:bg-[#F0F3F1] text-[#4A5550] hover:text-[#123D32] cursor-pointer transition-colors disabled:opacity-50"
+                      >
+                        <Plus className="w-4 h-4" />
+                      </button>
+                    </div>
                   )}
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="w-7 h-7 rounded-xl bg-[#123D32] text-[#6EE7B7] flex items-center justify-center shrink-0">
@@ -2594,31 +3687,20 @@ export const LandlordPortalPage: React.FC = () => {
                         AI Assistant
                       </div>
                       <div className="text-[11px] text-[#65716B] truncate">
-                        Remembers context · Portfolio tools + anonymized peer-landlord intelligence
+                        Ask anything about your properties, tenants, rents, or local market prices
                       </div>
                     </div>
                   </div>
                 </div>
-
-                <div className="flex items-center gap-2 text-[11px]">
-                  <span className="px-2.5 py-1 rounded-full bg-[#EAF6EE] text-[#123D32] font-bold tabular-nums">
-                    Context Memory: {aiHistory.length} turn{aiHistory.length === 1 ? '' : 's'}
-                  </span>
-                  {!aiSidebarOpen && (
-                    <button
-                      type="button"
-                      onClick={handleStartNewAiChat}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-[#D8DFDC] hover:bg-[#F6F7F3] font-bold text-[#123D32] cursor-pointer"
-                    >
-                      <Plus className="w-3 h-3" /> New Chat
-                    </button>
-                  )}
-                </div>
               </div>
 
-              {/* Scrollable Centered Chat Stream */}
+              {/* Scrollable Centered ChatGPT Stream */}
               <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-6">
-                <div className="max-w-3xl mx-auto w-full space-y-6">
+                <div
+                  className={`mx-auto w-full space-y-6 transition-all duration-300 ${
+                    aiSidebarOpen ? 'max-w-3xl' : 'max-w-4xl'
+                  }`}
+                >
                   {aiHistory.length === 0 && !aiLoading && (
                     <div className="py-8 sm:py-12 space-y-6 text-center">
                       <div className="w-12 h-12 rounded-2xl bg-[#123D32] text-[#6EE7B7] flex items-center justify-center mx-auto shadow-xs">
@@ -2630,32 +3712,31 @@ export const LandlordPortalPage: React.FC = () => {
                         </h3>
                         <p className="text-xs sm:text-sm text-[#65716B] leading-relaxed">
                           Ask about your properties, vacant or occupied apartments, leases, rent
-                          roll, or compare performance against{' '}
-                          <strong className="text-[#123D32]">anonymized peer landlords</strong> on
-                          OgaLandLord. Conversation context is remembered automatically.
+                          collections, or how your rents compare with{' '}
+                          <strong className="text-[#123D32]">other landlords in similar areas</strong>.
                         </p>
                       </div>
 
-                      <div className="grid sm:grid-cols-2 gap-3 text-left max-w-2xl mx-auto pt-2">
+                      <div className="grid sm:grid-cols-2 gap-3 text-left pt-2 max-w-2xl mx-auto">
                         {[
                           {
-                            tag: 'Portfolio Availability',
+                            tag: 'Vacant Apartments',
                             prompt: 'How many of my apartments are available for rent right now?',
                           },
                           {
-                            tag: 'Anonymized Peer Intelligence',
+                            tag: 'Market Comparison',
                             prompt:
-                              'Compare my occupancy rate, rents, and service charges with anonymized peer landlords',
+                              'How do my rents, occupancy, and service charges compare with similar landlords?',
                           },
                           {
                             tag: 'Leases & Renewals',
                             prompt:
-                              'Show all ongoing and expired tenancies and any leases expiring within 60 days',
+                              'Show my active and expired tenancies and any leases ending within 60 days',
                           },
                           {
-                            tag: 'Cashflow & Maintenance',
+                            tag: 'Rent & Repairs',
                             prompt:
-                              'Summarise my contracted annual rent roll, unpaid arrears, and open maintenance requests',
+                              'Summarise my yearly rent, unpaid balances, and open repair requests',
                           },
                         ].map((card) => (
                           <button
@@ -2678,9 +3759,8 @@ export const LandlordPortalPage: React.FC = () => {
                   )}
 
                   {aiHistory.map((entry) => {
-                    const isTyping = typingEntryId === entry.id;
-                    const visibleReply = isTyping ? entry.reply.slice(0, typedChars) : entry.reply;
-                    const visibleLines = visibleReply.split('\n');
+                    const isTyping =
+                      typingEntryId === entry.id || sseStreamingEntryId === entry.id;
 
                     return (
                       <div key={entry.id} className="space-y-5">
@@ -2697,111 +3777,38 @@ export const LandlordPortalPage: React.FC = () => {
                             <Bot className="w-4 h-4" />
                           </div>
                           <div className="flex-1 min-w-0 space-y-3">
-                            <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="px-2 py-0.5 rounded-md bg-[#F6F7F3] border border-[#E2E7E4] font-bold text-[#123D32]">
-                                  {entry.responseStyle === 'simple'
-                                    ? 'Simple'
-                                    : 'Detailed Analysis'}
-                                </span>
-                                {(entry.toolsExecuted || []).map((tName) => (
-                                  <span
-                                    key={tName}
-                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#EAF6EE] text-[#123D32] font-semibold"
-                                  >
-                                    <CheckCircle2 className="w-2.5 h-2.5 text-[#16845B]" />
-                                    {tName.replace(/^get_landlord_/, '').replace(/_/g, ' ')}
-                                  </span>
-                                ))}
+                            {isTyping && (
+                              <div className="flex items-center justify-end text-[10.5px]">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSseStreamingEntryId(null);
+                                    setTypingEntryId(null);
+                                  }}
+                                  className="text-[10.5px] font-bold text-[#16845B] hover:underline cursor-pointer"
+                                >
+                                  Skip streaming
+                                </button>
                               </div>
-                              <div className="flex items-center gap-2">
-                                {isTyping && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setTypedChars(entry.reply.length);
-                                      setTypingEntryId(null);
-                                    }}
-                                    className="text-[10.5px] font-bold text-[#16845B] hover:underline cursor-pointer"
-                                  >
-                                    Skip typing
-                                  </button>
-                                )}
-                                {entry.modelUsed && (
-                                  <span className="font-mono text-[#65716B]">
-                                    {entry.modelUsed}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
+                            )}
 
-                            <div className="space-y-2 text-xs sm:text-sm text-[#17211D] leading-relaxed">
-                              {visibleLines.map((raw, lIdx) => {
-                                const line = raw.trim();
-                                const isLastVisibleLine =
-                                  isTyping && lIdx === visibleLines.length - 1;
-                                const cursorNode = isLastVisibleLine ? (
-                                  <span className="inline-block w-1.5 h-4 ml-0.5 align-middle bg-[#16845B] animate-pulse" />
-                                ) : null;
-
-                                if (!line)
-                                  return (
-                                    <div key={lIdx} className="h-1">
-                                      {cursorNode}
-                                    </div>
-                                  );
-                                if (line.startsWith('#')) {
-                                  return (
-                                    <div
-                                      key={lIdx}
-                                      className="font-extrabold text-[#123D32] pt-2"
-                                    >
-                                      {line.replace(/^#{1,4}\s+/, '').replace(/\*\*/g, '')}
-                                      {cursorNode}
-                                    </div>
-                                  );
-                                }
-                                const formatted = line
-                                  .split(/(\*\*[^*]+\*\*)/g)
-                                  .map((seg, sIdx) =>
-                                    seg.startsWith('**') && seg.endsWith('**') ? (
-                                      <strong key={sIdx} className="font-extrabold text-[#123D32]">
-                                        {seg.slice(2, -2)}
-                                      </strong>
-                                    ) : (
-                                      <React.Fragment key={sIdx}>{seg}</React.Fragment>
-                                    )
-                                  );
-                                if (line.startsWith('**Deterministic Answer:**')) {
-                                  return (
-                                    <div
-                                      key={lIdx}
-                                      className="rounded-2xl bg-[#EAF6EE] border border-[#16845B]/35 p-3.5 text-[#123D32]"
-                                    >
-                                      {formatted}
-                                      {cursorNode}
-                                    </div>
-                                  );
-                                }
-                                if (line.startsWith('- ') || line.startsWith('* ')) {
-                                  return (
-                                    <div key={lIdx} className="flex items-start gap-2 pl-1">
-                                      <span className="w-1.5 h-1.5 rounded-full bg-[#16845B] mt-2 shrink-0" />
-                                      <span>
-                                        {formatted}
-                                        {cursorNode}
-                                      </span>
-                                    </div>
-                                  );
-                                }
-                                return (
-                                  <p key={lIdx}>
-                                    {formatted}
-                                    {cursorNode}
-                                  </p>
-                                );
-                              })}
-                            </div>
+                            <ChatGptMarkdownStream
+                              content={(entry.reply || '').replace(
+                                /\*\*Deterministic(?:\s+Direct)?\s+Answer:\*\*\s*/gi,
+                                ''
+                              )}
+                              animate={isTyping}
+                              forceCursor={sseStreamingEntryId === entry.id}
+                              onProgress={() =>
+                                llChatEndRef.current?.scrollIntoView({
+                                  behavior: 'smooth',
+                                  block: 'end',
+                                })
+                              }
+                              onComplete={() => {
+                                setTypingEntryId((curr) => (curr === entry.id ? null : curr));
+                              }}
+                            />
 
                             {!isTyping &&
                               Array.isArray(entry.charts) &&
@@ -2934,8 +3941,8 @@ export const LandlordPortalPage: React.FC = () => {
                               entry.followUpPrompts.length > 0 && (
                                 <div className="pt-2 space-y-2">
                                   <div className="text-[10.5px] font-extrabold uppercase tracking-wider text-[#65716B] flex items-center gap-1">
-                                    <Sparkles className="w-3 h-3 text-[#16845B]" /> Follow-ups
-                                    (Portfolio &amp; Anonymized Peer Benchmarks)
+                                    <Sparkles className="w-3 h-3 text-[#16845B]" /> Suggested
+                                    questions
                                   </div>
                                   <div className="flex flex-wrap gap-1.5">
                                     {entry.followUpPrompts.map((fp) => (
@@ -2971,7 +3978,7 @@ export const LandlordPortalPage: React.FC = () => {
                         </div>
                         <div className="text-xs font-semibold text-[#65716B] flex items-center gap-2">
                           <span className="w-2 h-2 rounded-full bg-[#16845B] animate-ping" />
-                          Analyzing portfolio &amp; anonymized peer benchmarks…
+                          {aiStatusMessage}
                         </div>
                       </div>
                     </div>
@@ -2981,14 +3988,16 @@ export const LandlordPortalPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* ChatGPT-Style Bottom Rounded Composer Pill */}
-              <div className="px-4 sm:px-6 pb-4 pt-2 bg-white">
+              {/* ChatGPT-Style Centered Bottom Composer Pill */}
+              <div className="px-4 sm:px-6 pb-3.5 pt-2 bg-white">
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
                     askPortfolioAssistant();
                   }}
-                  className="max-w-3xl mx-auto rounded-3xl border border-[#D8DFDC] focus-within:border-[#16845B] bg-[#FAFBF9] shadow-xs p-3 space-y-2 transition-colors"
+                  className={`mx-auto w-full rounded-3xl border border-[#D8DFDC] focus-within:border-[#16845B] bg-[#FAFBF9] shadow-xs p-3 space-y-2 transition-all duration-300 ${
+                    aiSidebarOpen ? 'max-w-3xl' : 'max-w-4xl'
+                  }`}
                 >
                   <textarea
                     rows={2}
@@ -3001,7 +4010,7 @@ export const LandlordPortalPage: React.FC = () => {
                         askPortfolioAssistant();
                       }
                     }}
-                    placeholder="Message AI Assistant about your portfolio or anonymized peer-landlord benchmarks…"
+                    placeholder="Ask anything about your properties, tenants, rents, or local prices…"
                     className="w-full resize-none bg-transparent outline-none px-2 py-1 text-xs sm:text-sm text-[#17211D] placeholder:text-[#65716B]"
                   />
 
@@ -3057,8 +4066,7 @@ export const LandlordPortalPage: React.FC = () => {
                   </div>
                 </form>
                 <div className="max-w-3xl mx-auto text-center text-[10.5px] text-[#65716B] pt-1.5">
-                  Grounded in your portfolio records and anonymized peer-landlord aggregates on
-                  OgaLandLord. Other landlords&apos; identities are never disclosed.
+                  Answers are based on your properties, tenancies, and local rental market data.
                 </div>
               </div>
             </div>
@@ -3066,24 +4074,141 @@ export const LandlordPortalPage: React.FC = () => {
         )}
 
         {/* ================================================================= */}
-        {/* TAB 10: READABLE PORTFOLIO ACTIVITY TRAIL                         */}
+        {/* TAB 10: READABLE PORTFOLIO ACTIVITY & AUDIT TRAIL (FILTERABLE)    */}
         {/* ================================================================= */}
         {tab === 'activity' && (
           <div className="bg-white rounded-2xl border border-[#E2E7E4] overflow-hidden">
-            <div className="p-5 border-b border-[#E2E7E4]">
-              <h2 className="font-bold text-base text-[#17211D]">
-                Portfolio Activity &amp; Audit Trail
-              </h2>
-              <p className="text-xs text-[#65716B]">
-                Clear, everyday record of actions taken across your properties, apartments,
-                tenancies, agreements, payments, and maintenance.
-              </p>
+            <div className="p-5 border-b border-[#E2E7E4] space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="font-bold text-base text-[#17211D]">
+                    Portfolio Activity &amp; Audit Trail
+                  </h2>
+                  <p className="text-xs text-[#65716B]">
+                    Filter actions across your properties, apartments, tenancies, agreements,
+                    payments, and maintenance by module, date range, and user.
+                  </p>
+                </div>
+                {(activityModuleFilter ||
+                  activityUserFilter ||
+                  activityFromDate ||
+                  activityToDate) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActivityModuleFilter('');
+                      setActivityUserFilter('');
+                      setActivityFromDate('');
+                      setActivityToDate('');
+                      loadActivityTrail(1, activityTrail.pageSize, {
+                        module: '',
+                        user: '',
+                        fromDate: '',
+                        toDate: '',
+                      });
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-[#C94B4B] cursor-pointer"
+                  >
+                    Reset Filters
+                  </button>
+                )}
+              </div>
+
+              <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div>
+                  <label className="block text-[10.5px] font-bold uppercase tracking-wider text-[#65716B] mb-1">
+                    Module
+                  </label>
+                  <select
+                    value={activityModuleFilter}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setActivityModuleFilter(val);
+                      loadActivityTrail(1, activityTrail.pageSize, { module: val });
+                    }}
+                    className="w-full rounded-xl border border-[#D8DFDC] bg-[#FAFBF9] px-3 py-2 text-xs font-semibold text-[#17211D]"
+                  >
+                    <option value="">All Modules</option>
+                    {(
+                      activityTrail.availableModules || [
+                        'Properties',
+                        'Apartments',
+                        'Tenancies',
+                        'Agreements',
+                        'Finance & Payments',
+                        'Maintenance',
+                        'Marketplace & House-Hunting',
+                        'Organisations & Team',
+                        'Storage & Documents',
+                      ]
+                    ).map((m: string) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10.5px] font-bold uppercase tracking-wider text-[#65716B] mb-1">
+                    User
+                  </label>
+                  <select
+                    value={activityUserFilter}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setActivityUserFilter(val);
+                      loadActivityTrail(1, activityTrail.pageSize, { user: val });
+                    }}
+                    className="w-full rounded-xl border border-[#D8DFDC] bg-[#FAFBF9] px-3 py-2 text-xs font-semibold text-[#17211D]"
+                  >
+                    <option value="">All Users</option>
+                    {(activityTrail.availableUsers || []).map((u: any) => (
+                      <option key={u.key} value={u.key}>
+                        {u.label || u.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10.5px] font-bold uppercase tracking-wider text-[#65716B] mb-1">
+                    From Date
+                  </label>
+                  <input
+                    type="date"
+                    value={activityFromDate}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setActivityFromDate(val);
+                      loadActivityTrail(1, activityTrail.pageSize, { fromDate: val });
+                    }}
+                    className="w-full rounded-xl border border-[#D8DFDC] bg-[#FAFBF9] px-3 py-2 text-xs font-semibold text-[#17211D]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10.5px] font-bold uppercase tracking-wider text-[#65716B] mb-1">
+                    To Date
+                  </label>
+                  <input
+                    type="date"
+                    value={activityToDate}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setActivityToDate(val);
+                      loadActivityTrail(1, activityTrail.pageSize, { toDate: val });
+                    }}
+                    className="w-full rounded-xl border border-[#D8DFDC] bg-[#FAFBF9] px-3 py-2 text-xs font-semibold text-[#17211D]"
+                  />
+                </div>
+              </div>
             </div>
 
             <div className="divide-y divide-[#E2E7E4]">
               {(activityTrail.items || []).length === 0 ? (
                 <div className="p-10 text-center text-xs text-[#65716B]">
-                  No activity recorded yet.
+                  No audit activity matched the selected filters.
                 </div>
               ) : (
                 (activityTrail.items || []).map((item: any) => (
@@ -3093,11 +4218,13 @@ export const LandlordPortalPage: React.FC = () => {
                   >
                     <div className="flex items-start gap-3">
                       <span className="px-2.5 py-1 rounded-lg bg-[#E9F6EE] text-[#123D32] font-bold shrink-0">
-                        {item.category}
+                        {item.module || item.category}
                       </span>
                       <div>
                         <div className="font-semibold text-sm text-[#17211D]">{item.summary}</div>
-                        <div className="text-[#65716B] mt-0.5">Performed by {item.actorName}</div>
+                        <div className="text-[#65716B] mt-0.5">
+                          Performed by {item.actorDisplay || item.actorName}
+                        </div>
                       </div>
                     </div>
                     <div className="text-[#65716B] tabular-nums">
@@ -3352,12 +4479,21 @@ export const LandlordPortalPage: React.FC = () => {
                 </p>
               </div>
               <button
-                onClick={() => setRentOutOpen(false)}
+                onClick={() => {
+                  setModalError(null);
+                  setRentOutOpen(false);
+                }}
                 className="p-1.5 rounded-lg hover:bg-[#F6F7F3] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            <ModalErrorAlert
+              error={modalError}
+              title="Unable to Create Tenancy"
+              onDismiss={() => setModalError(null)}
+            />
 
             {/* Prominent Off-Platform Payment Warning */}
             <div className="rounded-2xl bg-amber-50 border border-amber-300 p-4 flex items-start gap-3 text-xs text-amber-950">
@@ -3552,12 +4688,17 @@ export const LandlordPortalPage: React.FC = () => {
             <div className="flex items-center justify-between">
               <h3 className="font-bold text-base text-[#17211D]">Upload Tenancy Agreement</h3>
               <button
-                onClick={() => setUploadAgrModalOpen(false)}
+                onClick={() => {
+                  setModalError(null);
+                  setUploadAgrModalOpen(false);
+                }}
                 className="p-1.5 rounded-lg hover:bg-[#F6F7F3] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            <ModalErrorAlert error={modalError} onDismiss={() => setModalError(null)} />
 
             <form onSubmit={handleUploadAgreementSubmit} className="space-y-3.5">
               <div>
@@ -3654,12 +4795,17 @@ export const LandlordPortalPage: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => setUploadDocModalOpen(false)}
+                onClick={() => {
+                  setModalError(null);
+                  setUploadDocModalOpen(false);
+                }}
                 className="p-1.5 rounded-lg hover:bg-[#F6F7F3] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            <ModalErrorAlert error={modalError} onDismiss={() => setModalError(null)} />
 
             <form onSubmit={handleUploadTenancyDocSubmit} className="space-y-3.5">
               <div>
@@ -3766,31 +4912,41 @@ export const LandlordPortalPage: React.FC = () => {
                 Renew Tenancy — {renewTenancyTarget.tenantName}
               </h3>
               <button
-                onClick={() => setRenewTenancyTarget(null)}
+                onClick={() => {
+                  setModalError(null);
+                  setRenewTenancyTarget(null);
+                }}
                 className="p-1.5 rounded-lg hover:bg-[#F6F7F3] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+            <ModalErrorAlert error={modalError} onDismiss={() => setModalError(null)} />
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                const targetId = renewTenancyTarget.id;
-                await apiFetch(`/tenancies/${targetId}/renew`, {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    newStartDateUtc: new Date(`${rnStart}T00:00:00Z`).toISOString(),
-                    newEndDateUtc: new Date(`${rnEnd}T23:59:59Z`).toISOString(),
-                    newRentAmount: Number(rnRent),
-                    newServiceChargeAmount: Number(rnService),
-                    notes: 'Renewed tenancy period',
-                  }),
-                });
-                setBanner(`Renewed tenancy for ${renewTenancyTarget.tenantName}.`);
-                setRenewTenancyTarget(null);
-                await loadAll();
-                if (selectedTenancyOverviewId === targetId) {
-                  await loadTenancyOverview(targetId);
+                setModalError(null);
+                try {
+                  const targetId = renewTenancyTarget.id;
+                  await apiFetch(`/tenancies/${targetId}/renew`, {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      newStartDateUtc: new Date(`${rnStart}T00:00:00Z`).toISOString(),
+                      newEndDateUtc: new Date(`${rnEnd}T23:59:59Z`).toISOString(),
+                      newRentAmount: Number(rnRent),
+                      newServiceChargeAmount: Number(rnService),
+                      notes: 'Renewed tenancy period',
+                    }),
+                  });
+                  setBanner(`Renewed tenancy for ${renewTenancyTarget.tenantName}.`);
+                  setModalError(null);
+                  setRenewTenancyTarget(null);
+                  await loadAll();
+                  if (selectedTenancyOverviewId === targetId) {
+                    await loadTenancyOverview(targetId);
+                  }
+                } catch (err: any) {
+                  setModalError(formatErrorMessage(err, 'Unable to renew tenancy.'));
                 }
               }}
               className="space-y-3"
@@ -3850,6 +5006,7 @@ export const LandlordPortalPage: React.FC = () => {
           </div>
         </div>
       )}
+      {warningDialogNode}
     </div>
   );
 };

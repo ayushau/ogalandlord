@@ -22,6 +22,7 @@ import {
 import { PublicNavbar } from '../components/PublicNavbar';
 import { PublicHeroBanner, PublicFooter } from '../components/PublicPageShell';
 import { ImageSlideLightbox } from '@shared-ui/ImageSlideLightbox';
+import { StatusBanner, formatErrorMessage } from '@shared-ui/StatusBanner';
 import { ValuationBadge, ConfidenceBadge } from '@shared-ui/ValuationBadges';
 import { formatCompactNaira, formatNaira } from '@shared-ui/tokens';
 import { apiFetch } from '../lib/api';
@@ -92,7 +93,8 @@ export const MarketplacePage: React.FC = () => {
     return <RegisteredTenantAccessGate />;
   }
 
-  return <Navigate to={`/house-hunting${location.search || ''}`} replace />;
+  const extraQuery = location.search ? `&${location.search.slice(1)}` : '';
+  return <Navigate to={`/tenant?tab=house-hunting${extraQuery}`} replace />;
 };
 
 const humaniseEnum = (raw?: string | null) => {
@@ -189,8 +191,8 @@ export const ListingDetailPage: React.FC = () => {
         <PublicHeroBanner compact title="Property Listing Not Found" />
         <div className="flex-1 max-w-5xl mx-auto p-12 text-center space-y-3">
           <p className="font-semibold text-[#17211D]">This property listing could not be found.</p>
-          <Link to="/house-hunting" className="text-sm font-bold text-[#16845B] underline">
-            ← Return to House-Hunting Directory
+          <Link to="/tenant?tab=house-hunting" className="text-sm font-bold text-[#16845B] underline">
+            ← Return to Tenant Portal
           </Link>
         </div>
         <PublicFooter />
@@ -223,25 +225,33 @@ export const ListingDetailPage: React.FC = () => {
         (l.agencyFeeAmount || 0);
 
   const handleShortlist = async () => {
-    const res = await apiFetch<{ shortlisted: boolean }>(`/house-hunting/shortlist/${l.id}`, {
-      method: 'POST',
-    });
-    setFeedback(res.shortlisted ? 'Saved to your shortlist.' : 'Removed from your shortlist.');
+    try {
+      const res = await apiFetch<{ shortlisted: boolean }>(`/house-hunting/shortlist/${l.id}`, {
+        method: 'POST',
+      });
+      setFeedback(res.shortlisted ? 'Saved to your shortlist.' : 'Removed from your shortlist.');
+    } catch (err: any) {
+      setFeedback(formatErrorMessage(err, 'Unable to update shortlist.'));
+    }
   };
 
   const handleEnquiry = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiFetch(`/listings/${l.id}/enquiries`, {
-      method: 'POST',
-      body: JSON.stringify({
-        name: `${user.firstName} ${user.lastName}`.trim() || 'Registered Tenant',
-        email: user.email,
-        phone: user.phoneNumber || '+2348000000000',
-        message: enqMsg,
-        preferredInspectionDateUtc: preferredDate ? new Date(preferredDate).toISOString() : null,
-      }),
-    });
-    setFeedback('Your inspection enquiry has been sent directly to the landlord / manager.');
+    try {
+      await apiFetch(`/listings/${l.id}/enquiries`, {
+        method: 'POST',
+        body: JSON.stringify({
+          name: `${user.firstName} ${user.lastName}`.trim() || 'Registered Tenant',
+          email: user.email,
+          phone: user.phoneNumber || '+2348000000000',
+          message: enqMsg,
+          preferredInspectionDateUtc: preferredDate ? new Date(preferredDate).toISOString() : null,
+        }),
+      });
+      setFeedback('Your inspection enquiry has been sent directly to the landlord / manager.');
+    } catch (err: any) {
+      setFeedback(formatErrorMessage(err, 'Unable to send inspection enquiry.'));
+    }
   };
 
   const handleReport = async () => {
@@ -249,11 +259,15 @@ export const ListingDetailPage: React.FC = () => {
       'Tell us why you are flagging this listing (e.g., Already rented, inaccurate rent or fees):'
     );
     if (!details) return;
-    await apiFetch(`/listings/${l.id}/report`, {
-      method: 'POST',
-      body: JSON.stringify({ reasonCategory: 'UserFlagged', details }),
-    });
-    setFeedback('Thank you. This listing has been sent for review.');
+    try {
+      await apiFetch(`/listings/${l.id}/report`, {
+        method: 'POST',
+        body: JSON.stringify({ reasonCategory: 'UserFlagged', details }),
+      });
+      setFeedback('Saved listing report. Thank you — this listing has been sent for review.');
+    } catch (err: any) {
+      setFeedback(formatErrorMessage(err, 'Unable to submit listing report.'));
+    }
   };
 
   const featureTags = [
@@ -294,10 +308,10 @@ export const ListingDetailPage: React.FC = () => {
       >
         <div className="flex flex-wrap items-center gap-3">
           <Link
-            to="/house-hunting"
+            to="/tenant?tab=house-hunting"
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-xs sm:text-sm font-semibold text-white transition-colors"
           >
-            <ArrowLeft className="w-4 h-4" /> Back to House-Hunting Directory
+            <ArrowLeft className="w-4 h-4" /> Back to Tenant Portal
           </Link>
           {l.videoTourUrl && (
             <a
@@ -313,11 +327,7 @@ export const ListingDetailPage: React.FC = () => {
       </PublicHeroBanner>
 
       <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
-        {feedback && (
-          <div className="rounded-xl bg-[#E9F6EE] border border-[#16845B] px-4 py-3 text-sm font-medium text-[#123D32]">
-            {feedback}
-          </div>
-        )}
+        <StatusBanner message={feedback} onDismiss={() => setFeedback(null)} />
 
         <div className="grid lg:grid-cols-12 gap-8">
           <div className="lg:col-span-8 space-y-6">

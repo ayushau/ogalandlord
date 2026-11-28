@@ -21,6 +21,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { ImageSlideLightbox } from '@shared-ui/ImageSlideLightbox';
+import { ChatGptMarkdownStream } from '@shared-ui/ChatGptMarkdownStream';
+import { useWarningConfirm } from '@shared-ui/WarningConfirmDialog';
 import { formatNaira } from '@shared-ui/tokens';
 import { Select2Single } from './AdminDataTable';
 
@@ -263,6 +265,8 @@ export const AiTestGroundSetup: React.FC<AiTestGroundSetupProps> = ({
     ];
   });
   const [activeThreadId, setActiveThreadId] = useState<string>('');
+  const [wordStreamingMsgId, setWordStreamingMsgId] = useState<string | null>(null);
+  const { requestWarningConfirm, warningDialogNode } = useWarningConfirm();
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -321,21 +325,31 @@ export const AiTestGroundSetup: React.FC<AiTestGroundSetupProps> = ({
     setActiveThreadId(fresh.id);
   };
 
-  const handleDeleteThread = (threadId: string) => {
-    setThreads((prev) => {
-      const rem = prev.filter((t) => t.id !== threadId);
-      if (rem.length === 0) {
-        const fresh: AdminAiThread = {
-          id: `adm-thread-${Date.now()}`,
-          title: 'New test session',
-          updatedAt: 'Just now',
-          messages: [],
-        };
-        setActiveThreadId(fresh.id);
-        return [fresh];
-      }
-      if (activeThreadId === threadId) setActiveThreadId(rem[0].id);
-      return rem;
+  const handleDeleteThread = (threadId: string, threadTitle?: string) => {
+    requestWarningConfirm({
+      title: 'Delete Test Session',
+      itemLabel: threadTitle || 'AI Test Session',
+      description: 'Are you sure you want to delete this AI Test Ground session?',
+      warningNote:
+        'All conversation turns, verification pipeline logs, and matched listing snapshots in this session will be permanently removed.',
+      confirmText: 'Delete Session',
+      onConfirm: () => {
+        setThreads((prev) => {
+          const rem = prev.filter((t) => t.id !== threadId);
+          if (rem.length === 0) {
+            const fresh: AdminAiThread = {
+              id: `adm-thread-${Date.now()}`,
+              title: 'New test session',
+              updatedAt: 'Just now',
+              messages: [],
+            };
+            setActiveThreadId(fresh.id);
+            return [fresh];
+          }
+          if (activeThreadId === threadId) setActiveThreadId(rem[0].id);
+          return rem;
+        });
+      },
     });
   };
 
@@ -487,6 +501,7 @@ export const AiTestGroundSetup: React.FC<AiTestGroundSetupProps> = ({
         connectorBreakdown: res.connectorBreakdown || [],
         telemetry: res.telemetry || null,
       }));
+      setWordStreamingMsgId(botMsgId);
     };
 
     try {
@@ -557,7 +572,11 @@ export const AiTestGroundSetup: React.FC<AiTestGroundSetupProps> = ({
   };
 
   return (
-    <div className="bg-white rounded-3xl border border-[#E2E7E4] shadow-xs overflow-hidden flex h-[calc(100vh-165px)] min-h-[620px] tabular-nums">
+    <div
+      className={`bg-white rounded-3xl border border-[#E2E7E4] shadow-xs overflow-hidden flex min-h-[620px] tabular-nums transition-all duration-200 ${
+        sidebarOpen ? 'h-[calc(100vh-165px)]' : 'h-[calc(100vh-135px)]'
+      }`}
+    >
       {/* Left ChatGPT-Style Saved Test Sessions Sidebar */}
       {sidebarOpen && (
         <div className="w-64 bg-[#F7F9F7] border-r border-[#E2E7E4] flex flex-col shrink-0">
@@ -572,6 +591,7 @@ export const AiTestGroundSetup: React.FC<AiTestGroundSetupProps> = ({
             <button
               type="button"
               onClick={() => setSidebarOpen(false)}
+              title="Collapse test history & maximize view"
               className="p-2 rounded-xl hover:bg-[#E2E7E4]/60 text-[#4A5550] cursor-pointer"
             >
               <PanelLeft className="w-4 h-4" />
@@ -605,7 +625,7 @@ export const AiTestGroundSetup: React.FC<AiTestGroundSetupProps> = ({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleDeleteThread(t.id);
+                      handleDeleteThread(t.id, t.title);
                     }}
                     className="opacity-0 group-hover:opacity-100 p-1 rounded-lg hover:bg-red-50 text-[#65716B] hover:text-[#C94B4B] cursor-pointer"
                   >
@@ -635,15 +655,26 @@ export const AiTestGroundSetup: React.FC<AiTestGroundSetupProps> = ({
       <div className="flex-1 min-w-0 flex flex-col bg-white">
         {/* Compact Top Model, State & Scraper Controls Bar */}
         <div className="px-4 sm:px-5 py-3 border-b border-[#F0F3F1] grid sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-end text-xs">
-          <div className="lg:col-span-3 flex items-center gap-2">
+          <div className="lg:col-span-3 flex items-center gap-1.5">
             {!sidebarOpen && (
-              <button
-                type="button"
-                onClick={() => setSidebarOpen(true)}
-                className="p-2 rounded-xl border border-[#E2E7E4] hover:bg-[#F6F7F3] text-[#123D32] cursor-pointer shrink-0"
-              >
-                <PanelLeft className="w-4 h-4" />
-              </button>
+              <div className="inline-flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setSidebarOpen(true)}
+                  title="Open test session history"
+                  className="p-2 rounded-xl hover:bg-[#F0F3F1] text-[#4A5550] hover:text-[#123D32] cursor-pointer transition-colors"
+                >
+                  <PanelLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleNewThread}
+                  title="New test chat"
+                  className="p-2 rounded-xl hover:bg-[#F0F3F1] text-[#4A5550] hover:text-[#123D32] cursor-pointer transition-colors"
+                >
+                  <Plus className="w-4 h-4" />
+                </button>
+              </div>
             )}
             <div className="flex-1 min-w-0">
               <Select2Single
@@ -702,9 +733,13 @@ export const AiTestGroundSetup: React.FC<AiTestGroundSetupProps> = ({
           </div>
         </div>
 
-        {/* Scrollable Centered Chat Stream */}
+        {/* Scrollable Centered ChatGPT Stream */}
         <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-6">
-          <div className="max-w-4xl mx-auto w-full space-y-6">
+          <div
+            className={`mx-auto w-full space-y-6 transition-all duration-300 ${
+              sidebarOpen ? 'max-w-3xl' : 'max-w-4xl'
+            }`}
+          >
             {messages.length === 0 && !running && (
               <div className="py-10 text-center space-y-6">
                 <div className="w-12 h-12 rounded-2xl bg-[#123D32] text-[#6EE7B7] flex items-center justify-center mx-auto">
@@ -868,11 +903,20 @@ export const AiTestGroundSetup: React.FC<AiTestGroundSetupProps> = ({
                             : ''
                         }
                       >
-                        {formatSimpleMarkdown(msg.content)}
+                        <ChatGptMarkdownStream
+                          content={msg.content}
+                          animate={!msg.error && wordStreamingMsgId === msg.id}
+                          onProgress={() =>
+                            chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+                          }
+                          onComplete={() => {
+                            setWordStreamingMsgId((curr) => (curr === msg.id ? null : curr));
+                          }}
+                        />
                       </div>
                     )}
 
-                    {matches.length > 0 && (
+                    {wordStreamingMsgId !== msg.id && matches.length > 0 && (
                       <div className="space-y-2.5 pt-1">
                         <div className="text-xs font-extrabold text-[#123D32] flex items-center gap-1.5">
                           <ShieldCheck className="w-4 h-4 text-[#16845B]" />
@@ -1060,14 +1104,16 @@ export const AiTestGroundSetup: React.FC<AiTestGroundSetupProps> = ({
           </div>
         </div>
 
-        {/* ChatGPT-Style Rounded Bottom Composer */}
-        <div className="px-4 sm:px-6 pb-4 pt-2 bg-white">
+        {/* ChatGPT-Style Centered Rounded Bottom Composer */}
+        <div className="px-4 sm:px-6 pb-3.5 pt-2 bg-white">
           <form
             onSubmit={(e) => {
               e.preventDefault();
               submitQuery();
             }}
-            className="max-w-4xl mx-auto rounded-3xl border border-[#D8DFDC] focus-within:border-[#16845B] bg-[#FAFBF9] shadow-xs p-3 flex items-end gap-2"
+            className={`mx-auto w-full rounded-3xl border border-[#D8DFDC] focus-within:border-[#16845B] bg-[#FAFBF9] shadow-xs p-3 flex items-end gap-2 transition-all duration-300 ${
+              sidebarOpen ? 'max-w-3xl' : 'max-w-4xl'
+            }`}
           >
             <textarea
               rows={2}
@@ -1103,6 +1149,7 @@ export const AiTestGroundSetup: React.FC<AiTestGroundSetupProps> = ({
         sourceUrl={lightboxState.sourceUrl}
         onClose={() => setLightboxState((prev) => ({ ...prev, open: false }))}
       />
+      {warningDialogNode}
     </div>
   );
 };

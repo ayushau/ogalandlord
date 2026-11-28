@@ -1,3 +1,5 @@
+using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
@@ -152,47 +154,137 @@ public class FinanceAndPaymentsController : ControllerBase
     public async Task<ActionResult<ApiEnvelope<object>>> GetReadableActivityTrail(
         [FromQuery] int page = 1,
         [FromQuery] int pageSize = 20,
+        [FromQuery] string? module = null,
+        [FromQuery] string? user = null,
+        [FromQuery] DateTime? fromUtc = null,
+        [FromQuery] DateTime? toUtc = null,
         CancellationToken ct = default)
     {
         var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
         page = Math.Max(1, page);
-        pageSize = Math.Clamp(pageSize, 1, 50);
+        pageSize = Math.Clamp(pageSize, 1, 100);
 
-        var query = from a in _db.AuditLogs.AsNoTracking()
-                    join u in _db.Users.AsNoTracking() on a.ActorUserId equals u.Id into ujoin
-                    from usr in ujoin.DefaultIfEmpty()
-                    join up in _db.UserProfiles.AsNoTracking() on a.ActorUserId equals up.UserId into pjoin
-                    from prof in pjoin.DefaultIfEmpty()
-                    where a.OrganisationId == orgId
-                    orderby a.CreatedAtUtc descending
-                    select new
-                    {
-                        a.Id,
-                        a.Action,
-                        a.EntityType,
-                        a.MetadataJson,
-                        ActorName = prof != null ? $"{prof.FirstName} {prof.LastName}" : (usr != null ? usr.Email : "System"),
-                        a.CreatedAtUtc
-                    };
+        DateTime? normalizedFrom = fromUtc.HasValue
+            ? DateTime.SpecifyKind(fromUtc.Value, DateTimeKind.Utc)
+            : null;
+        DateTime? normalizedTo = toUtc.HasValue
+            ? (toUtc.Value.TimeOfDay == TimeSpan.Zero
+                ? DateTime.SpecifyKind(toUtc.Value.Date.AddDays(1).AddTicks(-1), DateTimeKind.Utc)
+                : DateTime.SpecifyKind(toUtc.Value, DateTimeKind.Utc))
+            : null;
 
-        int total = await query.CountAsync(ct);
-        var rows = await query.Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
-        var items = rows.Select(r =>
+        var baseQuery = _db.AuditLogs.AsNoTracking().Where(a => a.OrganisationId == orgId);
+        if (normalizedFrom.HasValue)
+            baseQuery = baseQuery.Where(a => a.CreatedAtUtc >= normalizedFrom.Value);
+        if (normalizedTo.HasValue)
+            baseQuery = baseQuery.Where(a => a.CreatedAtUtc <= normalizedTo.Value);
+
+        var rawRows = await (
+            from a in baseQuery
+            join u in _db.Users.AsNoTracking() on a.ActorUserId equals u.Id into ujoin
+            from usr in ujoin.DefaultIfEmpty()
+            join up in _db.UserProfiles.AsNoTracking() on a.ActorUserId equals up.UserId into pjoin
+            from prof in pjoin.DefaultIfEmpty()
+            orderby a.CreatedAtUtc descending
+            select new
+            {
+                a.Id,
+                a.Action,
+                a.EntityType,
+                a.MetadataJson,
+                a.ActorUserId,
+                ActorEmail = usr != null ? usr.Email : string.Empty,
+                ActorName = prof != null && (prof.FirstName != "" || prof.LastName != "")
+                    ? $"{prof.FirstName} {prof.LastName}".Trim()
+                    : (usr != null ? usr.Email : "System"),
+                a.CreatedAtUtc
+            }).ToListAsync(ct);
+
+        var projected = rawRows.Select(r =>
         {
+            string mod = AuditLogHumaniser.ResolveModule(r.Action, r.EntityType);
             var (cat, summary) = AuditLogHumaniser.Humanise(r.Action, r.EntityType, r.MetadataJson);
+            string actorKey = r.ActorUserId.HasValue && r.ActorUserId.Value != Guid.Empty
+                ? r.ActorUserId.Value.ToString()
+                : "system";
+            string actorDisplay = !string.IsNullOrWhiteSpace(r.ActorEmail) && !string.Equals(r.ActorName, r.ActorEmail, StringComparison.OrdinalIgnoreCase)
+                ? $"{r.ActorName} ({r.ActorEmail})"
+                : r.ActorName;
+
             return new
             {
                 r.Id,
+                Module = mod,
                 Category = cat,
                 Summary = summary,
+                r.Action,
+                r.ActorUserId,
+                ActorKey = actorKey,
                 r.ActorName,
+                r.ActorEmail,
+                ActorDisplay = actorDisplay,
                 r.CreatedAtUtc
             };
         }).ToList();
 
+        var availableModules = projected
+            .Select(x => x.Module)
+            .Concat(new[]
+            {
+                "Properties",
+                "Apartments",
+                "Tenancies",
+                "Agreements",
+                "Finance & Payments",
+                "Maintenance",
+                "Marketplace & House-Hunting",
+                "Organisations & Team",
+                "Storage & Documents"
+            })
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var availableUsers = projected
+            .GroupBy(x => x.ActorKey, StringComparer.OrdinalIgnoreCase)
+            .Select(g =>
+            {
+                var first = g.First();
+                return new
+                {
+                    Key = first.ActorKey,
+                    Name = first.ActorName,
+                    Email = first.ActorEmail,
+                    Label = first.ActorDisplay
+                };
+            })
+            .OrderBy(x => x.Label, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var filtered = projected.AsEnumerable();
+        if (!string.IsNullOrWhiteSpace(module))
+        {
+            string mTrim = module.Trim();
+            filtered = filtered.Where(x => string.Equals(x.Module, mTrim, StringComparison.OrdinalIgnoreCase));
+        }
+        if (!string.IsNullOrWhiteSpace(user))
+        {
+            string uTrim = user.Trim();
+            filtered = filtered.Where(x =>
+                string.Equals(x.ActorKey, uTrim, StringComparison.OrdinalIgnoreCase) ||
+                x.ActorDisplay.Contains(uTrim, StringComparison.OrdinalIgnoreCase) ||
+                x.ActorEmail.Contains(uTrim, StringComparison.OrdinalIgnoreCase));
+        }
+
+        var filteredList = filtered.ToList();
+        int total = filteredList.Count;
+        var pageItems = filteredList.Skip((page - 1) * pageSize).Take(pageSize).ToList();
+
         return Ok(new ApiEnvelope<object>(true, new
         {
-            Items = items,
+            Items = pageItems,
+            AvailableModules = availableModules,
+            AvailableUsers = availableUsers,
             Page = page,
             PageSize = pageSize,
             TotalCount = total,
@@ -296,8 +388,19 @@ public class FinanceAndPaymentsController : ControllerBase
         var prop = await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == r.PropertyId, ct);
         var unit = await _db.Units.AsNoTracking().FirstOrDefaultAsync(u => u.Id == r.UnitId, ct);
 
+        string encReceiptNo = WebUtility.HtmlEncode(r.ReceiptNumber);
+        string encTenantName = WebUtility.HtmlEncode(tenant?.FullName ?? "Tenant");
+        string encPropName = WebUtility.HtmlEncode(prop?.Name ?? "");
+        string encUnitNo = WebUtility.HtmlEncode(unit?.UnitNumber ?? "");
+        string encNeighbourhood = WebUtility.HtmlEncode(prop?.Neighbourhood ?? "");
+        string encState = WebUtility.HtmlEncode(prop?.State ?? "");
+        string encCurrency = WebUtility.HtmlEncode(r.Currency);
+        string encMethod = WebUtility.HtmlEncode(r.PaymentMethod);
+        string encRef = WebUtility.HtmlEncode(r.PaymentReference);
+        string encSource = WebUtility.HtmlEncode(r.VerificationSource.ToString());
+
         string htmlReceipt = $@"<!DOCTYPE html>
-<html><head><meta charset='utf-8'><title>Receipt {r.ReceiptNumber}</title>
+<html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=""default-src 'none'; style-src 'unsafe-inline';""><title>Receipt {encReceiptNo}</title>
 <style>body{{font-family:Inter,Arial,sans-serif;padding:32px;color:#17211D;max-width:680px;margin:auto;}}
 .hdr{{background:#123D32;color:#fff;padding:24px;border-radius:12px;display:flex;justify-content:space-between;}}
 .tbl{{width:100%;border-collapse:collapse;margin-top:24px;}}
@@ -305,17 +408,18 @@ public class FinanceAndPaymentsController : ControllerBase
 .badge{{display:inline-block;padding:4px 10px;border-radius:999px;background:#D9F2E4;color:#16845B;font-weight:600;font-size:12px;}}
 </style></head><body>
 <div class='hdr'><div><h2 style='margin:0;'>OgaLandLord® Official Receipt</h2><p style='margin:4px 0 0;opacity:.85;'>Smarter Property Decisions. Better Rental Experiences.</p></div>
-<div style='text-align:right;'><strong>#{r.ReceiptNumber}</strong><br/><small>{r.PaymentDateUtc:dd MMM yyyy HH:mm} UTC</small></div></div>
+<div style='text-align:right;'><strong>#{encReceiptNo}</strong><br/><small>{r.PaymentDateUtc:dd MMM yyyy HH:mm} UTC</small></div></div>
 {(r.IsVoidedByReversal ? "<p style='color:#C94B4B;font-weight:bold;'>VOIDED BY AUDITABLE REVERSAL</p>" : "")}
 <table class='tbl'>
-<tr><td><strong>Tenant</strong></td><td>{tenant?.FullName ?? "Tenant"}</td></tr>
-<tr><td><strong>Property & Unit</strong></td><td>{prop?.Name} — {unit?.UnitNumber} ({prop?.Neighbourhood}, {prop?.State})</td></tr>
-<tr><td><strong>Amount Paid</strong></td><td><strong>₦{r.Amount:N2} ({r.Currency})</strong></td></tr>
-<tr><td><strong>Payment Method & Reference</strong></td><td>{r.PaymentMethod} · {r.PaymentReference}</td></tr>
-<tr><td><strong>Verification Status</strong></td><td><span class='badge'>{r.VerificationSource}</span></td></tr>
+<tr><td><strong>Tenant</strong></td><td>{encTenantName}</td></tr>
+<tr><td><strong>Property &amp; Unit</strong></td><td>{encPropName} — {encUnitNo} ({encNeighbourhood}, {encState})</td></tr>
+<tr><td><strong>Amount Paid</strong></td><td><strong>₦{r.Amount:N2} ({encCurrency})</strong></td></tr>
+<tr><td><strong>Payment Method &amp; Reference</strong></td><td>{encMethod} · {encRef}</td></tr>
+<tr><td><strong>Verification Status</strong></td><td><span class='badge'>{encSource}</span></td></tr>
 </table></body></html>";
 
-        return File(Encoding.UTF8.GetBytes(htmlReceipt), "text/html", $"{r.ReceiptNumber}.html");
+        string safeFileName = System.Text.RegularExpressions.Regex.Replace(r.ReceiptNumber, @"[^A-Za-z0-9._-]", "-");
+        return File(Encoding.UTF8.GetBytes(htmlReceipt), "text/html; charset=utf-8", $"{safeFileName}.html");
     }
 
     [Authorize]
@@ -334,16 +438,40 @@ public class FinanceAndPaymentsController : ControllerBase
     [HttpPost("expenses")]
     public async Task<ActionResult<ApiEnvelope<object>>> CreateExpense([FromBody] RecordExpenseRequest req, CancellationToken ct)
     {
+        if (req.Amount <= 0)
+            throw new InvalidOperationException("Expense amount must be strictly greater than zero.");
+
         var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        bool propOwned = await _db.Properties.AsNoTracking()
+            .AnyAsync(p => p.Id == req.PropertyId && p.OrganisationId == orgId && !p.IsDeleted, ct);
+        if (!propOwned)
+            throw new UnauthorizedAccessException("Selected property does not belong to your organisation.");
+
+        if (req.UnitId.HasValue)
+        {
+            bool unitOwned = await _db.Units.AsNoTracking()
+                .AnyAsync(u => u.Id == req.UnitId.Value && u.PropertyId == req.PropertyId && u.OrganisationId == orgId && !u.IsDeleted, ct);
+            if (!unitOwned)
+                throw new UnauthorizedAccessException("Selected apartment does not belong to this property.");
+        }
+
+        if (req.MaintenanceRequestId.HasValue)
+        {
+            bool mntOwned = await _db.MaintenanceRequests.AsNoTracking()
+                .AnyAsync(m => m.Id == req.MaintenanceRequestId.Value && m.OrganisationId == orgId, ct);
+            if (!mntOwned)
+                throw new UnauthorizedAccessException("Selected maintenance ticket does not belong to your organisation.");
+        }
+
         var exp = new Expense
         {
             OrganisationId = orgId,
             PropertyId = req.PropertyId,
             UnitId = req.UnitId,
             MaintenanceRequestId = req.MaintenanceRequestId,
-            Category = req.Category,
-            VendorName = req.VendorName,
-            Description = req.Description,
+            Category = req.Category.Trim(),
+            VendorName = req.VendorName.Trim(),
+            Description = req.Description.Trim(),
             Amount = decimal.Round(req.Amount, 2),
             IncurredDateUtc = DateTime.SpecifyKind(req.IncurredDateUtc, DateTimeKind.Utc),
             RecordedByUserId = _currentUser.UserId!.Value
@@ -357,7 +485,7 @@ public class FinanceAndPaymentsController : ControllerBase
             Purpose = PaymentPurpose.RentalPayment,
             Amount = exp.Amount,
             IsCredit = false,
-            Description = $"Expense ({req.Category}): {req.Description}",
+            Description = $"Expense ({exp.Category}): {exp.Description}",
             ActorUserId = _currentUser.UserId!.Value
         });
         await _db.SaveChangesAsync(ct);
@@ -393,17 +521,26 @@ public class FinanceAndPaymentsController : ControllerBase
         var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
         await SubscriptionAccessGuard.RequireLandlordFeatureAsync(_db, _currentUser, orgId, SubscriptionFeatureCatalog.AdvancedFinancialReports, ct);
 
-        var payments = await _db.Payments.AsNoTracking()
+        var paymentGroups = await _db.Payments.AsNoTracking()
             .Where(p => p.OrganisationId == orgId)
+            .GroupBy(p => new { p.Purpose, p.SourceType, p.Status, p.IsReversed })
+            .Select(g => new
+            {
+                g.Key.Purpose,
+                g.Key.SourceType,
+                g.Key.Status,
+                g.Key.IsReversed,
+                Total = g.Sum(x => x.Amount)
+            })
             .ToListAsync(ct);
 
-        decimal gatewayRent = payments
+        decimal gatewayRent = paymentGroups
             .Where(p => p.Purpose == PaymentPurpose.RentalPayment && p.SourceType == PaymentSourceType.GatewayVerified && p.Status == PaymentStatus.Verified && !p.IsReversed)
-            .Sum(p => p.Amount);
-        decimal manualRent = payments
+            .Sum(p => p.Total);
+        decimal manualRent = paymentGroups
             .Where(p => p.Purpose == PaymentPurpose.RentalPayment && p.SourceType == PaymentSourceType.ManualRecord && p.Status == PaymentStatus.Verified && !p.IsReversed)
-            .Sum(p => p.Amount);
-        decimal reversedAmount = payments.Where(p => p.IsReversed).Sum(p => p.Amount);
+            .Sum(p => p.Total);
+        decimal reversedAmount = paymentGroups.Where(p => p.IsReversed).Sum(p => p.Total);
 
         decimal totalExpenses = await _db.Expenses.AsNoTracking()
             .Where(e => e.OrganisationId == orgId)
@@ -447,12 +584,20 @@ public class FinanceAndPaymentsController : ControllerBase
             .OrderByDescending(t => t.CreatedAtUtc)
             .ToListAsync(ct);
 
+        static string SafeCsvCell(string? raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            string escaped = raw.Replace("\"", "\"\"");
+            if (escaped.Length > 0 && (escaped[0] is '=' or '+' or '-' or '@' or '\t' or '\r'))
+                escaped = $"'{escaped}";
+            return $"\"{escaped}\"";
+        }
+
         var sb = new StringBuilder();
         sb.AppendLine("CreatedAtUtc,LedgerType,Purpose,Direction,Amount,Currency,Description");
         foreach (var e in entries)
         {
-            string desc = string.IsNullOrEmpty(e.Description) ? "" : $"\"{e.Description.Replace("\"", "\"\"")}\"";
-            sb.AppendLine($"{e.CreatedAtUtc:O},{e.LedgerType},{e.Purpose},{(e.IsCredit ? "Credit" : "Debit")},{e.Amount:0.00},{e.Currency},{desc}");
+            sb.AppendLine($"{e.CreatedAtUtc:O},{e.LedgerType},{e.Purpose},{(e.IsCredit ? "Credit" : "Debit")},{e.Amount:0.00},{e.Currency},{SafeCsvCell(e.Description)}");
         }
 
         return File(Encoding.UTF8.GetBytes(sb.ToString()), "text/csv", $"landlord-financial-statement-{DateTime.UtcNow:yyyy-MM-dd}.csv");
@@ -485,6 +630,7 @@ public class FinanceAndPaymentsController : ControllerBase
 
         decimal? purchasedCreditsQty = null;
         decimal? unitCreditPriceNgn = null;
+        SubscriptionPlan? targetSubPlan = null;
 
         if (req.Purpose == PaymentPurpose.TenantAiCredits)
         {
@@ -513,12 +659,20 @@ public class FinanceAndPaymentsController : ControllerBase
                 : feeCfg.UniformFeeAmount;
             orgId = null;
         }
-        else if (req.Purpose == PaymentPurpose.LandlordSubscription && req.SubscriptionPlanId.HasValue)
+        else if (req.Purpose == PaymentPurpose.LandlordSubscription)
         {
+            if (!req.SubscriptionPlanId.HasValue)
+                throw new InvalidOperationException("A valid Landlord subscription package must be selected before checkout.");
+
             orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, req.OrganisationId, ct);
-            var plan = await _db.SubscriptionPlans.AsNoTracking().FirstOrDefaultAsync(p => p.Id == req.SubscriptionPlanId.Value, ct)
-                       ?? throw new KeyNotFoundException("Subscription plan not found.");
-            amount = plan.AnnualPrice;
+            targetSubPlan = await _db.SubscriptionPlans.AsNoTracking()
+                .FirstOrDefaultAsync(p => p.Id == req.SubscriptionPlanId.Value && p.IsActive && p.Audience == "Landlord", ct)
+                ?? throw new KeyNotFoundException("Subscription plan not found or inactive.");
+
+            if (targetSubPlan.IsFreemium || targetSubPlan.AnnualPrice <= 0m)
+                throw new InvalidOperationException("Freemium landlord packages do not require payment checkout. Use the activate-freemium action instead.");
+
+            amount = decimal.Round(targetSubPlan.AnnualPrice, 2);
         }
 
         string reference = $"OGL-{req.Purpose.ToString()[..3].ToUpperInvariant()}-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..8].ToUpperInvariant()}";
@@ -555,6 +709,20 @@ public class FinanceAndPaymentsController : ControllerBase
                 PaymentStatus = PaymentStatus.Initiated
             });
         }
+        else if (req.Purpose == PaymentPurpose.LandlordSubscription && targetSubPlan is not null && orgId.HasValue)
+        {
+            _db.SubscriptionPurchases.Add(new SubscriptionPurchase
+            {
+                OrganisationId = orgId.Value,
+                SubscriptionPlanId = targetSubPlan.Id,
+                PaymentId = payment.Id,
+                BillingCycle = "Annual",
+                Amount = amount,
+                Currency = "NGN",
+                PaymentReference = reference,
+                Status = PaymentStatus.Initiated
+            });
+        }
 
         await _db.SaveChangesAsync(ct);
 
@@ -565,8 +733,94 @@ public class FinanceAndPaymentsController : ControllerBase
             reference,
             req.Purpose,
             ct,
-            req.SubscriptionPlanId);
+            targetSubPlan?.Id ?? req.SubscriptionPlanId);
         return Ok(new ApiEnvelope<object>(true, new { PaymentId = payment.Id, Session = session }));
+    }
+
+    private async Task<OrganisationSubscription?> ActivateVerifiedLandlordSubscriptionIdempotentAsync(
+        Payment confirmedPayment,
+        Guid? queryPlanId,
+        CancellationToken ct)
+    {
+        if (!confirmedPayment.OrganisationId.HasValue)
+            return null;
+
+        Guid orgId = confirmedPayment.OrganisationId.Value;
+        var existingPurchase = await _db.SubscriptionPurchases
+            .FirstOrDefaultAsync(sp => sp.PaymentReference == confirmedPayment.PaymentReference, ct);
+
+        if (existingPurchase is not null)
+        {
+            if (queryPlanId.HasValue && queryPlanId.Value != existingPurchase.SubscriptionPlanId)
+            {
+                _audit.LogSecurityEvent(
+                    "SubscriptionPlanTamperBlocked",
+                    "Critical",
+                    $"Blocked attempt to override checkout plan {existingPurchase.SubscriptionPlanId} with {queryPlanId.Value} on payment {confirmedPayment.PaymentReference}.",
+                    _currentUser.UserId);
+                await _db.SaveChangesAsync(ct);
+                throw new UnauthorizedAccessException("Subscription package mismatch against checkout session.");
+            }
+
+            if (existingPurchase.Status == PaymentStatus.Verified)
+            {
+                return await _db.OrganisationSubscriptions.AsNoTracking()
+                    .Where(s => s.OrganisationId == orgId && s.SubscriptionPlanId == existingPurchase.SubscriptionPlanId)
+                    .OrderByDescending(s => s.ExpiresAtUtc)
+                    .FirstOrDefaultAsync(ct);
+            }
+        }
+
+        Guid resolvedPlanId = existingPurchase?.SubscriptionPlanId
+                              ?? queryPlanId
+                              ?? throw new InvalidOperationException("Subscription plan reference missing for landlord subscription payment.");
+
+        var plan = await _db.SubscriptionPlans.AsNoTracking()
+            .FirstOrDefaultAsync(p => p.Id == resolvedPlanId && p.Audience == "Landlord", ct)
+            ?? throw new KeyNotFoundException("Subscription plan not found.");
+
+        if (decimal.Round(confirmedPayment.Amount, 2) < decimal.Round(plan.AnnualPrice, 2))
+        {
+            _audit.LogSecurityEvent(
+                "SubscriptionAmountInsufficient",
+                "Critical",
+                $"Blocked activation of '{plan.Name}' (₦{plan.AnnualPrice:N2}) using payment {confirmedPayment.PaymentReference} of ₦{confirmedPayment.Amount:N2}.",
+                _currentUser.UserId);
+            await _db.SaveChangesAsync(ct);
+            throw new InvalidOperationException("Verified payment amount does not match the selected subscription package price.");
+        }
+
+        var sub = new OrganisationSubscription
+        {
+            OrganisationId = orgId,
+            SubscriptionPlanId = plan.Id,
+            BillingCycle = "Annual",
+            Status = "Active",
+            StartsAtUtc = DateTime.UtcNow,
+            ExpiresAtUtc = DateTime.UtcNow.AddDays(plan.ValidityDays > 0 ? plan.ValidityDays : 365)
+        };
+        _db.OrganisationSubscriptions.Add(sub);
+
+        if (existingPurchase is not null)
+        {
+            existingPurchase.Status = PaymentStatus.Verified;
+            existingPurchase.PaymentId ??= confirmedPayment.Id;
+        }
+        else
+        {
+            _db.SubscriptionPurchases.Add(new SubscriptionPurchase
+            {
+                OrganisationId = orgId,
+                SubscriptionPlanId = plan.Id,
+                PaymentId = confirmedPayment.Id,
+                Amount = confirmedPayment.Amount,
+                PaymentReference = confirmedPayment.PaymentReference,
+                Status = PaymentStatus.Verified
+            });
+        }
+
+        await _db.SaveChangesAsync(ct);
+        return sub;
     }
 
     /// <summary>
@@ -580,12 +834,26 @@ public class FinanceAndPaymentsController : ControllerBase
         var payment = await _db.Payments.FirstOrDefaultAsync(p => p.PaymentReference == reference, ct)
                       ?? throw new KeyNotFoundException("Payment reference not found.");
 
-        var (verified, _, currency, txId) = await _gateway.VerifyTransactionServerSideAsync(payment.Provider, reference, ct);
+        bool isAuthorisedCaller = payment.PayerUserId == uid ||
+                                  _currentUser.IsPlatformAdmin ||
+                                  (payment.OrganisationId.HasValue &&
+                                   await _db.UserOrganisationMemberships.AsNoTracking()
+                                       .AnyAsync(m => m.OrganisationId == payment.OrganisationId.Value && m.UserId == uid && m.IsActive, ct));
+        if (!isAuthorisedCaller)
+            throw new UnauthorizedAccessException("Not authorised to verify this payment transaction.");
+
+        var runtime = await _db.PlatformRuntimeSettings.AsNoTracking()
+            .OrderByDescending(x => x.UpdatedAtUtc)
+            .FirstOrDefaultAsync(ct);
+        bool isLiveMode = runtime?.IsLiveMode == true;
+
+        var (verified, gatewayAmount, currency, txId) = await _gateway.VerifyTransactionServerSideAsync(payment.Provider, reference, ct);
         if (!verified)
             throw new InvalidOperationException("Gateway could not verify transaction.");
 
+        decimal amountToConfirm = isLiveMode ? gatewayAmount : (gatewayAmount > 0m ? gatewayAmount : payment.Amount);
         var (confirmedPayment, receipt) = await _finance.ConfirmGatewayVerifiedPaymentIdempotentAsync(
-            reference, payment.Amount, currency, txId, uid, ct);
+            reference, amountToConfirm, currency, txId, uid, ct);
 
         object? activatedEntitlement = null;
         if (confirmedPayment.Purpose == PaymentPurpose.TenantAiCredits)
@@ -598,30 +866,10 @@ public class FinanceAndPaymentsController : ControllerBase
             activatedEntitlement = await _houseHunting.ActivateVerifiedPurchaseEntitlementAsync(
                 confirmedPayment.PayerUserId, confirmedPayment, null, ct);
         }
-        else if (confirmedPayment.Purpose == PaymentPurpose.LandlordSubscription && confirmedPayment.OrganisationId.HasValue && subscriptionPlanId.HasValue)
+        else if (confirmedPayment.Purpose == PaymentPurpose.LandlordSubscription)
         {
-            var plan = await _db.SubscriptionPlans.FirstAsync(p => p.Id == subscriptionPlanId.Value, ct);
-            var sub = new OrganisationSubscription
-            {
-                OrganisationId = confirmedPayment.OrganisationId.Value,
-                SubscriptionPlanId = plan.Id,
-                BillingCycle = "Annual",
-                Status = "Active",
-                StartsAtUtc = DateTime.UtcNow,
-                ExpiresAtUtc = DateTime.UtcNow.AddYears(1)
-            };
-            _db.OrganisationSubscriptions.Add(sub);
-            _db.SubscriptionPurchases.Add(new SubscriptionPurchase
-            {
-                OrganisationId = confirmedPayment.OrganisationId.Value,
-                SubscriptionPlanId = plan.Id,
-                PaymentId = confirmedPayment.Id,
-                Amount = confirmedPayment.Amount,
-                PaymentReference = confirmedPayment.PaymentReference,
-                Status = PaymentStatus.Verified
-            });
-            await _db.SaveChangesAsync(ct);
-            activatedEntitlement = sub;
+            activatedEntitlement = await ActivateVerifiedLandlordSubscriptionIdempotentAsync(
+                confirmedPayment, subscriptionPlanId, ct);
         }
 
         return Ok(new ApiEnvelope<object>(true, new
@@ -655,9 +903,20 @@ public class FinanceAndPaymentsController : ControllerBase
 
         using var doc = JsonDocument.Parse(rawBody);
         var root = doc.RootElement;
-        string eventId = root.TryGetProperty("id", out var idEl) ? idEl.ToString() : _gateway.GetHashCode().ToString();
-        string reference = root.GetProperty("data").GetProperty("reference").GetString() ?? string.Empty;
-        decimal amountNgn = root.GetProperty("data").GetProperty("amount").GetDecimal();
+        string fallbackEventHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(rawBody))).ToLowerInvariant()[..32];
+        string eventId = root.TryGetProperty("id", out var idEl) && !string.IsNullOrWhiteSpace(idEl.ToString())
+            ? idEl.ToString()
+            : $"{provider.ToLowerInvariant()}-{fallbackEventHash}";
+
+        if (!root.TryGetProperty("data", out var dataEl) ||
+            !dataEl.TryGetProperty("reference", out var refEl) ||
+            !dataEl.TryGetProperty("amount", out var amtEl))
+        {
+            return BadRequest(new { message = "Malformed webhook payload." });
+        }
+
+        string reference = refEl.GetString() ?? string.Empty;
+        decimal amountNgn = amtEl.GetDecimal();
         if (string.Equals(provider, "Paystack", StringComparison.OrdinalIgnoreCase))
             amountNgn = decimal.Round(amountNgn / 100m, 2); // Paystack reports kobo
 
@@ -666,6 +925,8 @@ public class FinanceAndPaymentsController : ControllerBase
             return Ok(new { status = "already_processed_idempotent" });
 
         var payment = await _db.Payments.FirstOrDefaultAsync(p => p.PaymentReference == reference, ct);
+        bool amountMatched = payment is not null && decimal.Round(payment.Amount, 2) == decimal.Round(amountNgn, 2);
+
         _db.PaymentReconciliations.Add(new PaymentReconciliation
         {
             Provider = provider,
@@ -674,17 +935,31 @@ public class FinanceAndPaymentsController : ControllerBase
             ExpectedAmount = payment?.Amount ?? 0m,
             ProviderReportedAmount = amountNgn,
             SignatureValid = true,
-            IsMatched = payment is not null && payment.Amount == amountNgn,
-            DiscrepancyNote = payment is null ? "Unknown reference" : (payment.Amount == amountNgn ? "Matched" : "Amount mismatch")
+            IsMatched = amountMatched,
+            DiscrepancyNote = payment is null ? "Unknown reference" : (amountMatched ? "Matched" : "Amount mismatch")
         });
 
-        if (payment is not null)
+        if (payment is not null && !amountMatched)
         {
-            await _finance.ConfirmGatewayVerifiedPaymentIdempotentAsync(reference, amountNgn, "NGN", eventId, payment.PayerUserId, ct);
-            if (payment.Purpose == PaymentPurpose.TenantAiCredits)
-                await _houseHunting.ActivateVerifiedTenantCreditPurchaseAsync(payment.PayerUserId, payment, ct);
-            else if (payment.Purpose == PaymentPurpose.HouseHuntingFee)
-                await _houseHunting.ActivateVerifiedPurchaseEntitlementAsync(payment.PayerUserId, payment, null, ct);
+            _audit.LogSecurityEvent(
+                "WebhookAmountMismatch",
+                "Critical",
+                $"Webhook amount mismatch for {reference}: expected ₦{payment.Amount:N2}, gateway reported ₦{amountNgn:N2}.",
+                payment.PayerUserId);
+            await _db.SaveChangesAsync(ct);
+            return BadRequest(new { status = "amount_mismatch_rejected" });
+        }
+
+        if (payment is not null && amountMatched)
+        {
+            var (confirmedPayment, _) = await _finance.ConfirmGatewayVerifiedPaymentIdempotentAsync(
+                reference, amountNgn, "NGN", eventId, payment.PayerUserId, ct);
+            if (confirmedPayment.Purpose == PaymentPurpose.TenantAiCredits)
+                await _houseHunting.ActivateVerifiedTenantCreditPurchaseAsync(confirmedPayment.PayerUserId, confirmedPayment, ct);
+            else if (confirmedPayment.Purpose == PaymentPurpose.HouseHuntingFee)
+                await _houseHunting.ActivateVerifiedPurchaseEntitlementAsync(confirmedPayment.PayerUserId, confirmedPayment, null, ct);
+            else if (confirmedPayment.Purpose == PaymentPurpose.LandlordSubscription)
+                await ActivateVerifiedLandlordSubscriptionIdempotentAsync(confirmedPayment, null, ct);
         }
 
         await _db.SaveChangesAsync(ct);

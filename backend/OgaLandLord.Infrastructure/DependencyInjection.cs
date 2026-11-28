@@ -12,6 +12,7 @@ using OgaLandLord.Application.Modules.Valuation;
 using OgaLandLord.Infrastructure.Connectors;
 using OgaLandLord.Infrastructure.Messaging;
 using OgaLandLord.Infrastructure.Persistence;
+using OgaLandLord.Infrastructure.Secrets;
 using OgaLandLord.Infrastructure.Services;
 
 namespace OgaLandLord.Infrastructure;
@@ -23,8 +24,20 @@ public static class DependencyInjection
         IConfiguration configuration,
         bool includeHangfireAndBus = true)
     {
-        var connString = configuration.GetConnectionString("Postgres")
-                         ?? "Host=localhost;Port=5432;Database=ogalandlord;Username=postgres;Password=password;Include Error Detail=true";
+        var connString = configuration.GetConnectionString("Postgres");
+        if (string.IsNullOrWhiteSpace(connString))
+        {
+            connString = "Host=localhost;Port=5432;Database=ogalandlord;Username=postgres";
+        }
+
+        services.Configure<GoogleSecretManagerOptions>(configuration.GetSection(GoogleSecretManagerOptions.SectionName));
+        services.AddSingleton<IGoogleSecretTokenProvider, DefaultGoogleCredentialTokenProvider>();
+        services.AddHttpClient<GoogleSecretManagerClient>(c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(15);
+            c.MaxResponseContentBufferSize = 1024 * 1024;
+        });
+        services.AddScoped<ISecretVaultService, GoogleSecretManagerVaultService>();
 
         services.AddScoped<RlsSessionCommandInterceptor>();
 
@@ -40,7 +53,7 @@ public static class DependencyInjection
         services.AddScoped<IAppDbContext>(sp => sp.GetRequiredService<OgaLandLordDbContext>());
 
         var redisConn = configuration.GetConnectionString("Redis");
-        if (!string.IsNullOrWhiteSpace(redisConn))
+        if (!string.IsNullOrWhiteSpace(redisConn) && IsRedisEndpointReachable(redisConn))
         {
             services.AddStackExchangeRedisCache(opts =>
             {
@@ -59,18 +72,34 @@ public static class DependencyInjection
         services.AddScoped<IAuditService, AuditAndOutboxService>();
         services.AddScoped<INotificationService, NotificationDispatchService>();
         services.AddScoped<IFileStorageService, GoogleCloudFileStorageService>();
-        services.AddHttpClient<IPaymentGatewayService, PaystackFlutterwaveGatewayService>();
-        services.AddHttpClient<IOandaExchangeRateService, OandaExchangeRateService>();
+        services.AddHttpClient<IPaymentGatewayService, PaystackFlutterwaveGatewayService>(c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(30);
+            c.MaxResponseContentBufferSize = 2 * 1024 * 1024;
+        });
+        services.AddHttpClient<IOandaExchangeRateService, OandaExchangeRateService>(c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(25);
+            c.MaxResponseContentBufferSize = 6 * 1024 * 1024;
+        });
 
         services.AddScoped<IPropertyListingConnector, InternalMarketplaceConnector>();
         services.AddScoped<IPropertyListingConnector, AuthorisedPartnerFeedConnector>();
-        services.AddHttpClient<ILiveConnectorWebScraperService, LiveConnectorWebScraperService>();
+        services.AddHttpClient<ILiveConnectorWebScraperService, LiveConnectorWebScraperService>(c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(95);
+            c.MaxResponseContentBufferSize = 8 * 1024 * 1024;
+        });
 
         services.AddScoped<DeterministicValuationEngine>();
         services.AddScoped<TenancyDomainService>();
         services.AddScoped<RentalFinanceService>();
         services.AddScoped<HouseHuntingDiscoveryService>();
-        services.AddHttpClient<GroundedAIOrchestrator>();
+        services.AddHttpClient<GroundedAIOrchestrator>(c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(60);
+            c.MaxResponseContentBufferSize = 4 * 1024 * 1024;
+        });
 
         if (includeHangfireAndBus)
         {
@@ -88,5 +117,24 @@ public static class DependencyInjection
         }
 
         return services;
+    }
+
+    private static bool IsRedisEndpointReachable(string redisConfig)
+    {
+        try
+        {
+            string firstPart = redisConfig.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)[0];
+            var hostPort = firstPart.Split(':', 2);
+            string host = hostPort[0];
+            int port = hostPort.Length == 2 && int.TryParse(hostPort[1], out int p) ? p : 6379;
+
+            using var tcp = new System.Net.Sockets.TcpClient();
+            var connectTask = tcp.ConnectAsync(host, port);
+            return connectTask.Wait(TimeSpan.FromMilliseconds(200)) && tcp.Connected;
+        }
+        catch
+        {
+            return false;
+        }
     }
 }

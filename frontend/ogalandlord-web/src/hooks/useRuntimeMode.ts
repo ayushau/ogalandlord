@@ -1,4 +1,8 @@
 import { useEffect, useState } from 'react';
+import {
+  DEFAULT_APPLE_APP_STORE_URL,
+  DEFAULT_GOOGLE_PLAY_URL,
+} from '@shared-ui/MobileAppStoreBadges';
 import { apiFetch } from '../lib/api';
 
 export interface RuntimeModeState {
@@ -12,6 +16,8 @@ export interface RuntimeModeState {
   flutterwavePublicKey?: string | null;
   livePaymentKeysConfigured: boolean;
   paymentCallbackUrl?: string | null;
+  googlePlayStoreUrl?: string | null;
+  appleAppStoreUrl?: string | null;
 }
 
 const DEFAULT_RUNTIME: RuntimeModeState = {
@@ -22,6 +28,8 @@ const DEFAULT_RUNTIME: RuntimeModeState = {
   paymentMode: 'SandboxSimulator',
   activePaymentProvider: 'Paystack',
   livePaymentKeysConfigured: false,
+  googlePlayStoreUrl: DEFAULT_GOOGLE_PLAY_URL,
+  appleAppStoreUrl: DEFAULT_APPLE_APP_STORE_URL,
 };
 
 let cachedRuntime: RuntimeModeState | null = null;

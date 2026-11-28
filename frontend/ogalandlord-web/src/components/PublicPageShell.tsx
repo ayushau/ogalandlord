@@ -2,6 +2,8 @@ import React from 'react';
 import { Link } from 'react-router-dom';
 import { CheckCircle2, ShieldCheck, Cpu, Building2 } from 'lucide-react';
 import { BrandLogo } from '@shared-ui/BrandLogo';
+import { MobileAppStoreBadges } from '@shared-ui/MobileAppStoreBadges';
+import { useRuntimeMode } from '../hooks/useRuntimeMode';
 import { PublicNavbar } from './PublicNavbar';
 
 export const HERO_BUILDING_IMAGE =
@@ -66,19 +68,32 @@ export const PublicHeroBanner: React.FC<{
   );
 };
 
-export const PublicFooter: React.FC = () => (
-  <footer className="relative overflow-hidden ogl-hero-gradient text-emerald-100/85 py-12 mt-auto border-t border-white/10">
-    <div className="absolute inset-0 ogl-hero-grid pointer-events-none opacity-60" />
-    <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
-      <div className="grid md:grid-cols-4 gap-8">
-        <div className="md:col-span-2 space-y-3">
-          <BrandLogo theme="dark" size="md" />
-          <p className="text-sm text-emerald-100/85 max-w-md leading-relaxed">
-            One intelligent property platform for landlords, property managers, existing tenants and
-            prospective tenants across Nigeria — combining property management, AI-powered house
-            hunting and rental price intelligence.
-          </p>
-        </div>
+export const PublicFooter: React.FC = () => {
+  const { googlePlayStoreUrl, appleAppStoreUrl } = useRuntimeMode();
+  return (
+    <footer className="relative overflow-hidden ogl-hero-gradient text-emerald-100/85 py-12 mt-auto border-t border-white/10">
+      <div className="absolute inset-0 ogl-hero-grid pointer-events-none opacity-60" />
+      <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
+        <div className="grid md:grid-cols-4 gap-8">
+          <div className="md:col-span-2 space-y-4">
+            <BrandLogo theme="dark" size="md" />
+            <p className="text-sm text-emerald-100/85 max-w-md leading-relaxed">
+              One intelligent property platform for landlords, property managers, existing tenants and
+              prospective tenants across Nigeria — combining property management, AI-powered house
+              hunting and rental price intelligence.
+            </p>
+            <div className="pt-1 space-y-2">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-200/90">
+                Get the Mobile App (Android &amp; iOS)
+              </div>
+              <MobileAppStoreBadges
+                googlePlayUrl={googlePlayStoreUrl}
+                appleAppStoreUrl={appleAppStoreUrl}
+                variant="dark"
+                size="sm"
+              />
+            </div>
+          </div>
         <div className="space-y-2.5 text-sm">
           <div className="font-bold text-white">Platform</div>
           <div>
@@ -92,8 +107,8 @@ export const PublicFooter: React.FC = () => (
             </Link>
           </div>
           <div>
-            <Link to="/house-hunting" className="hover:text-white transition-colors">
-              Prospective Tenants (House Hunting)
+            <Link to="/register?role=ProspectiveTenant" className="hover:text-white transition-colors">
+              Prospective Tenants (Tenant Portal &amp; AI House Hunting)
             </Link>
           </div>
           <div>
@@ -122,7 +137,8 @@ export const PublicFooter: React.FC = () => (
       </div>
     </div>
   </footer>
-);
+  );
+};
 
 /**
  * Full-bleed Landing Page Background Theme wrapper for public authentication & invitation pages

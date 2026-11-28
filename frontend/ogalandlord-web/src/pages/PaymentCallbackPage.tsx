@@ -58,9 +58,7 @@ export const PaymentCallbackPage: React.FC = () => {
     purpose === 'LandlordSubscription'
       ? '/landlord'
       : purpose === 'TenantAiCredits'
-      ? '/house-hunting?tab=credits'
-      : purpose === 'HouseHuntingFee'
-      ? '/house-hunting'
+      ? '/tenant?tab=credits'
       : '/tenant';
 
   return (

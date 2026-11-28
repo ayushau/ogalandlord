@@ -1,0 +1,689 @@
+# OGALANDLORD — COMPREHENSIVE CODEBASE HEALTH, SECURITY AND PERFORMANCE IMPROVEMENT
+
+## 1. OBJECTIVE
+
+Conduct a comprehensive engineering audit and improvement exercise across the entire existing OgaLandLord codebase.
+
+The primary objectives are to improve:
+
+1. Application security.
+2. Application performance.
+3. Code quality and maintainability.
+4. Database efficiency and integrity.
+5. Application reliability and stability.
+6. Resource utilisation.
+7. Error handling and exception management.
+8. Dependency management.
+9. Frontend performance and responsiveness.
+10. Deployment readiness and operational reliability.
+
+This exercise is intended to improve the current implementation, not redesign the application or introduce an entirely new architecture.
+
+**Important:** The codebase has undergone multiple changes. Do not rely on previous project descriptions, architectural assumptions, database schemas, technology choices or implementation recommendations.
+
+The current repository is the authoritative source of truth.
+
+---
+
+## 2. PHASE ONE: DISCOVER AND UNDERSTAND THE CURRENT CODEBASE
+
+Before making any changes, inspect the entire available repository.
+
+Identify:
+
+- Current technology stack.
+- Programming languages and frameworks.
+- Project and solution structure.
+- Application entry points.
+- Backend architecture.
+- Frontend architecture.
+- Mobile application architecture, if present.
+- Database technology and schema.
+- ORM and database access patterns.
+- External integrations.
+- Authentication and authorisation mechanisms.
+- File storage implementation.
+- Background processing.
+- Messaging and event processing.
+- Caching implementation.
+- API structure.
+- Configuration management.
+- Deployment and infrastructure configuration.
+- Existing tests and CI/CD pipelines.
+
+Build an accurate understanding of how the application currently works.
+
+Do not assume that previously discussed components or technologies are still present.
+
+### Required output
+
+Produce a technical discovery report identifying:
+
+- Existing components.
+- Their responsibilities.
+- Their dependencies.
+- Major data flows.
+- External service dependencies.
+- Existing security controls.
+- Existing performance controls.
+- Existing testing mechanisms.
+- Architectural weaknesses and technical debt.
+
+Do not modify the application during this discovery phase.
+
+---
+
+## 3. SECURITY IMPROVEMENTS
+
+Conduct a comprehensive security assessment of the existing implementation.
+
+### 3.1 Authentication and session security
+
+Review:
+
+- Authentication implementation.
+- Password storage and verification.
+- Token generation and validation.
+- Token expiration.
+- Refresh token management.
+- Session termination.
+- Password reset.
+- Account recovery.
+- Account lockout.
+- Multi-factor authentication, where applicable.
+- Session revocation.
+- Device and session management.
+
+Identify insecure authentication patterns and implement appropriate improvements.
+
+Never store plaintext passwords or expose authentication credentials.
+
+### 3.2 Authorisation and access control
+
+Review every protected operation.
+
+Verify that users can only access resources and functionality they are authorised to use.
+
+Check for:
+
+- Broken access control.
+- Privilege escalation.
+- Insecure direct object references.
+- Missing resource-level permissions.
+- Missing organisation or tenant isolation, where applicable.
+- Trust in frontend-only permission checks.
+- Unauthorised administrative operations.
+- Improper access to uploaded documents.
+
+The backend must independently enforce permissions.
+
+### 3.3 API security
+
+Review all API endpoints for:
+
+- Missing authentication.
+- Missing authorisation.
+- Input validation weaknesses.
+- SQL injection.
+- Cross-site scripting.
+- CSRF vulnerabilities, where applicable.
+- SSRF.
+- Path traversal.
+- Unsafe deserialisation.
+- Excessive request sizes.
+- Rate-limit bypass.
+- Sensitive information exposure.
+- Insecure error responses.
+- Inadequate CORS configuration.
+- Missing security headers.
+- Abuse of sensitive business operations.
+
+Apply appropriate OWASP security recommendations, including the OWASP Top 10 and OWASP API Security Top 10.
+
+### 3.4 Secrets and configuration security
+
+Search the entire repository and deployment configuration for:
+
+- Hardcoded passwords.
+- API keys.
+- Access tokens.
+- Private keys.
+- Connection strings containing credentials.
+- Service account credentials.
+- Sensitive configuration values.
+- Exposed environment variables.
+
+Remove hardcoded secrets and introduce appropriate secure configuration and secret management.
+
+Check that secrets are not exposed through frontend bundles, source maps, logs or error responses.
+
+### 3.5 File and document security
+
+Review all file upload, storage and retrieval functionality.
+
+Check:
+
+- File type validation.
+- File signature validation.
+- File size restrictions.
+- File naming.
+- Storage access permissions.
+- Public versus private file access.
+- Temporary access URLs.
+- File deletion.
+- Malware scanning, where appropriate.
+- Unauthorised document retrieval.
+- Path traversal.
+- Sensitive document exposure.
+
+Ensure that private documents cannot be accessed simply by guessing or obtaining their identifiers.
+
+### 3.6 Dependency and infrastructure security
+
+Inspect all application and infrastructure dependencies.
+
+Identify:
+
+- Vulnerable packages.
+- Unsupported dependencies.
+- Outdated dependencies.
+- Abandoned libraries.
+- Unnecessary dependencies.
+- Risky transitive dependencies.
+- Insecure container configurations.
+- Unnecessary exposed ports.
+- Insecure network configurations.
+
+Apply compatible security updates without introducing avoidable breaking changes.
+
+---
+
+## 4. PERFORMANCE IMPROVEMENTS
+
+Conduct performance analysis across the entire application.
+
+Do not make arbitrary optimisations. Identify measurable inefficiencies first.
+
+### 4.1 Backend performance
+
+Review:
+
+- Request processing.
+- Middleware execution.
+- Database access.
+- External service calls.
+- Memory allocation.
+- CPU utilisation.
+- Thread usage.
+- Asynchronous operations.
+- Resource disposal.
+- Serialisation and deserialisation.
+- HTTP client usage.
+- Connection pooling.
+- Caching.
+- Large object allocations.
+
+Identify and resolve:
+
+- Blocking operations.
+- Unnecessary asynchronous wrappers.
+- Repeated calculations.
+- Redundant service calls.
+- Inefficient loops.
+- Excessive object creation.
+- Unnecessary database round trips.
+- Resource leaks.
+- Memory leaks.
+- Inefficient data transformations.
+
+### 4.2 Database performance
+
+Inspect the actual current database implementation.
+
+Identify:
+
+- Slow queries.
+- N+1 queries.
+- Full table scans.
+- Missing indexes.
+- Redundant indexes.
+- Duplicate indexes.
+- Inefficient joins.
+- Unnecessary data retrieval.
+- Excessive query materialisation.
+- Unbounded result sets.
+- Inefficient pagination.
+- Repeated database calls.
+- Inefficient aggregations.
+- Long-running transactions.
+- Lock contention.
+- Connection pool exhaustion.
+
+Use database execution plans and available runtime statistics to establish the actual bottlenecks.
+
+Optimise queries without weakening access controls or business rules.
+
+### 4.3 Frontend performance
+
+Review the current frontend implementation.
+
+Identify:
+
+- Unnecessary component rendering.
+- Duplicate API requests.
+- Excessive state updates.
+- Incorrect effect dependencies.
+- Memory leaks.
+- Large JavaScript bundles.
+- Unused packages.
+- Unused components.
+- Unoptimised images.
+- Unnecessary libraries.
+- Blocking resources.
+- Inefficient state management.
+- Excessive DOM elements.
+- Unnecessary network requests.
+
+Improve:
+
+- Code splitting.
+- Lazy loading.
+- Image optimisation.
+- Route loading.
+- API request management.
+- Component rendering.
+- Caching.
+- Pagination.
+- Search debouncing.
+- Error handling.
+- Loading states.
+
+Only introduce memoisation and performance abstractions where there is a measurable or justified benefit.
+
+### 4.4 Mobile performance
+
+If a mobile application exists, review:
+
+- Startup time.
+- Memory usage.
+- Battery consumption.
+- Rendering performance.
+- Network efficiency.
+- Image handling.
+- Large list rendering.
+- Offline functionality.
+- Local storage.
+- Background processing.
+- Navigation performance.
+- Application crashes.
+
+Implement improvements appropriate to the actual mobile technology.
+
+### 4.5 Caching
+
+Inspect existing caching mechanisms.
+
+Identify:
+
+- Missing caching opportunities.
+- Incorrect cache keys.
+- Stale cache data.
+- Excessive cache storage.
+- Missing invalidation.
+- Cache collisions.
+- Cache stampedes.
+- Unnecessary repeated requests.
+
+Ensure that sensitive information is never exposed through incorrectly scoped cached responses.
+
+---
+
+## 5. CODE QUALITY AND MAINTAINABILITY
+
+Conduct a complete static and structural code review.
+
+### 5.1 Remove unused and obsolete code
+
+Identify and safely remove confirmed:
+
+- Unused classes.
+- Unused methods.
+- Unused interfaces.
+- Unused variables.
+- Unused imports.
+- Unused dependencies.
+- Unused components.
+- Unused services.
+- Unused endpoints.
+- Unused configuration.
+- Unused assets.
+- Unused CSS.
+- Obsolete implementations.
+- Abandoned experimental code.
+
+Before deleting anything, check for indirect usage, dynamic invocation, reflection, external dependencies, scheduled execution and runtime references.
+
+### 5.2 Resolve ineffective code
+
+Identify:
+
+- Empty methods.
+- Methods with meaningless implementations.
+- Hardcoded responses.
+- Duplicate logic.
+- Redundant conditions.
+- Unreachable branches.
+- Dead code.
+- Unnecessary abstractions.
+- Excessive nesting.
+- Large methods.
+- Classes with excessive responsibilities.
+- Incorrect exception handling.
+- Swallowed exceptions.
+- Unnecessary database operations.
+- Redundant API calls.
+- Unnecessary object conversions.
+- Unnecessary state management.
+
+Replace ineffective implementations with correct, maintainable alternatives.
+
+### 5.3 Improve architectural consistency
+
+Review:
+
+- Separation of concerns.
+- Dependency management.
+- Service responsibilities.
+- Data access patterns.
+- Business logic placement.
+- API contracts.
+- Error handling consistency.
+- Naming conventions.
+- Code organisation.
+- Reusable components.
+- Circular dependencies.
+
+Improve architectural consistency without forcing unnecessary redesigns or introducing patterns that do not solve an actual problem.
+
+### 5.4 Remove unnecessary complexity
+
+Simplify code where the existing implementation is unnecessarily complicated.
+
+Do not introduce excessive abstractions, repositories, interfaces, factories or helper classes simply to increase architectural complexity.
+
+Prioritise readable, testable and maintainable code.
+
+---
+
+## 6. DATABASE CLEANUP AND INTEGRITY
+
+Inspect the actual current database structure and its relationship with the application.
+
+Identify:
+
+- Potentially unused tables.
+- Obsolete columns.
+- Redundant columns.
+- Duplicate constraints.
+- Redundant indexes.
+- Missing indexes.
+- Inconsistent relationships.
+- Missing foreign keys.
+- Invalid data types.
+- Incorrect nullability.
+- Unnecessary database objects.
+- Unused views and functions.
+- Inconsistent migration history.
+
+### Important database cleanup requirements
+
+Do not delete tables, columns or indexes solely because they appear unused in source code.
+
+Check application queries, raw SQL, reporting, background processes, database functions, external integrations and runtime usage.
+
+For every potentially unused database object:
+
+1. Identify its purpose.
+2. Determine its dependencies.
+3. Establish whether it is actively used.
+4. Assess historical data and business implications.
+5. Recommend whether to retain, archive or remove it.
+
+Do not execute destructive database changes automatically against production.
+
+All schema changes must use controlled, reviewed migrations.
+
+Preserve financial history and business-critical records.
+
+---
+
+## 7. ERROR HANDLING AND APPLICATION RELIABILITY
+
+Review the entire application for:
+
+- Unhandled exceptions.
+- Swallowed exceptions.
+- Empty catch blocks.
+- Incorrect error responses.
+- Missing validation.
+- Inconsistent API responses.
+- Silent failures.
+- Incomplete transactions.
+- Resource leaks.
+- Unreliable background operations.
+- Incorrect retry behaviour.
+
+Implement consistent error handling.
+
+Ensure that failures are:
+
+- Properly detected.
+- Logged with appropriate context.
+- Communicated safely to users.
+- Recoverable where possible.
+- Traceable for debugging.
+
+Never return a successful response when an essential operation has failed.
+
+---
+
+## 8. BACKGROUND PROCESSING AND EXTERNAL INTEGRATIONS
+
+Inspect all existing background workers, scheduled operations, messaging and external integrations.
+
+Verify:
+
+- Failure handling.
+- Retry policies.
+- Duplicate processing.
+- Idempotency.
+- Timeout handling.
+- Connection recovery.
+- Message acknowledgement.
+- Queue management.
+- Resource usage.
+- Scheduled execution.
+- Monitoring.
+
+Ensure that critical business operations cannot be silently lost when an external dependency becomes unavailable.
+
+Implement appropriate resilience mechanisms without introducing unnecessary complexity.
+
+---
+
+## 9. LOGGING, MONITORING AND OBSERVABILITY
+
+Review the current logging and monitoring implementation.
+
+Ensure useful operational visibility into:
+
+- Application errors.
+- API latency.
+- Database performance.
+- External service failures.
+- Resource consumption.
+- Background job failures.
+- Security events.
+- Authentication failures.
+- Unauthorised access attempts.
+- Unexpected application behaviour.
+
+Use structured logging and correlation identifiers where appropriate.
+
+Do not log passwords, tokens, private credentials or unnecessary personal information.
+
+Introduce health checks and operational alerts appropriate to the actual deployment environment.
+
+---
+
+## 10. TESTING AND QUALITY ASSURANCE
+
+Inspect the existing testing strategy.
+
+Identify missing tests and implement appropriate:
+
+- Unit tests.
+- Integration tests.
+- Regression tests.
+- API tests.
+- Security tests.
+- Database tests.
+- End-to-end tests.
+- Performance tests.
+
+Prioritise testing of authentication, authorisation, financial calculations, data integrity and critical business workflows.
+
+Ensure that code cleanup and optimisation do not introduce regressions.
+
+Establish meaningful automated test coverage for critical business logic rather than pursuing arbitrary coverage percentages.
+
+---
+
+## 11. PERFORMANCE AND SECURITY MEASUREMENT
+
+Do not claim that the application is secure or performant without evidence.
+
+Where possible, establish a baseline before remediation and compare the results afterward.
+
+Measure:
+
+- API p50, p95 and p99 latency.
+- Error rates.
+- Throughput.
+- Database query duration.
+- Database connection utilisation.
+- Memory consumption.
+- CPU utilisation.
+- Frontend bundle size.
+- Page loading performance.
+- Mobile startup performance.
+- Background processing throughput.
+
+Use controlled load tests and realistic test data.
+
+Identify the bottleneck before introducing additional infrastructure or unnecessary caching.
+
+---
+
+## 12. AUTOMATED ENFORCEMENT
+
+Where supported by the existing project, introduce automated checks into the development and deployment workflow.
+
+The quality pipeline should include:
+
+1. Formatting checks.
+2. Compilation.
+3. Static code analysis.
+4. Unit tests.
+5. Integration tests.
+6. Frontend linting.
+7. Type checking.
+8. Dependency vulnerability scanning.
+9. Secret scanning.
+10. Security regression tests.
+11. Database migration validation.
+12. Production build verification.
+
+Critical security, data-integrity and build failures must block deployment.
+
+Do not suppress checks merely to achieve a successful pipeline.
+
+---
+
+## 13. EXECUTION APPROACH
+
+Execute the work in the following stages.
+
+### Stage 1 — Current codebase discovery
+
+Understand the actual repository and document its current structure.
+
+No code changes.
+
+### Stage 2 — Comprehensive technical audit
+
+Identify security, performance, code quality, database and reliability issues.
+
+Create a prioritised findings register.
+
+### Stage 3 — Critical security remediation
+
+Resolve verified security vulnerabilities and data access weaknesses first.
+
+### Stage 4 — Performance remediation
+
+Fix demonstrable performance bottlenecks.
+
+### Stage 5 — Code quality improvement
+
+Remove confirmed dead code, redundant implementations, unnecessary dependencies and ineffective logic.
+
+### Stage 6 — Database review
+
+Investigate unused database objects and improve database efficiency and integrity.
+
+Use safe migrations for approved changes.
+
+### Stage 7 — Testing and validation
+
+Run the appropriate automated tests and verify that existing functionality remains intact.
+
+### Stage 8 — Final engineering report
+
+Produce a detailed report containing:
+
+- Findings identified.
+- Issues resolved.
+- Files modified.
+- Security improvements.
+- Performance improvements.
+- Code removed or refactored.
+- Database changes.
+- Tests executed.
+- Before-and-after measurements where available.
+- Outstanding risks.
+- Recommendations.
+
+---
+
+## 14. NON-NEGOTIABLE RULES
+
+1. The current repository is the source of truth.
+2. Do not rely on outdated project documentation or assumptions.
+3. Do not redesign the application unnecessarily.
+4. Do not change working business logic without justification.
+5. Do not delete data or database objects based on guesses.
+6. Do not introduce unnecessary dependencies.
+7. Do not hide errors or suppress meaningful warnings.
+8. Do not compromise security to improve performance.
+9. Do not replace real functionality with mock implementations.
+10. Do not claim that a fix is complete without testing it.
+11. Preserve existing functionality.
+12. Document significant changes.
+13. Prioritise security, correctness and stability over cosmetic refactoring.
+
+**FINAL OBJECTIVE**
+
+Improve the actual OgaLandLord implementation so that it is more secure, faster, more reliable, cleaner and easier to maintain.
+
+Be evidence-driven. Identify real problems, fix them properly and demonstrate the improvements through tests and measurable results.

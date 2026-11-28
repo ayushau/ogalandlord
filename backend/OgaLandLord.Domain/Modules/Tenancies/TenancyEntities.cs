@@ -33,6 +33,9 @@ public class TenantInvitation : OrgScopedEntity
     public bool IsUsed { get; set; }
     public DateTime? AcceptedAtUtc { get; set; }
     public Guid? AcceptedByUserId { get; set; }
+    public bool IsDeactivated { get; set; }
+    public DateTime? DeactivatedAtUtc { get; set; }
+    public Guid? DeactivatedByUserId { get; set; }
     public Guid InvitedByUserId { get; set; }
 }
 

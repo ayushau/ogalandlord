@@ -522,7 +522,7 @@ export const AiUsageReportSetup: React.FC<AiUsageReportSetupProps> = ({
             },
             {
               key: 'profitNgn',
-              header: 'Call Profit',
+              header: 'Margin % & Call Profit',
               headerClassName: 'text-right',
               cellClassName: 'text-right tabular-nums whitespace-nowrap',
               accessor: (r: any) => r.profitNgn ?? 0,
@@ -538,7 +538,8 @@ export const AiUsageReportSetup: React.FC<AiUsageReportSetupProps> = ({
                       {formatNgnPrecise(r.profitNgn)}
                     </div>
                     <div className="text-[10px] text-[#65716B]">
-                      Deducted: {formatNgnPrecise(r.chargedAmountNgn)}
+                      {r.profitMarginPercent ? `${Number(r.profitMarginPercent)}% → ` : ''}
+                      Charged: {formatNgnPrecise(r.chargedAmountNgn)}
                     </div>
                   </div>
                 ) : (

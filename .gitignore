@@ -32,6 +32,7 @@ appsettings.Production.json
 # Node / Frontend / Mobile (Vite, TypeScript, Expo)
 node_modules/
 dist/
+dist-mobile/
 dist-ssr/
 build/
 .expo/

@@ -6,4 +6,5 @@ RUN dotnet publish OgaLandLord.Workers/OgaLandLord.Workers.csproj -c Release -o 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app
 COPY --from=build /app/publish .
+USER $APP_UID
 ENTRYPOINT ["dotnet", "OgaLandLord.Workers.dll"]

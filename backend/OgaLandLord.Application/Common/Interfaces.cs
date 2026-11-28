@@ -181,6 +181,8 @@ public interface ICurrentUserContext
     IReadOnlyList<SystemRole> Roles { get; }
     bool IsAuthenticated { get; }
     bool IsPlatformAdmin { get; }
+    bool IsSupportAdmin => Roles.Contains(SystemRole.SupportAdministrator);
+    bool IsAdminOrSupport => IsPlatformAdmin || IsSupportAdmin;
 }
 
 public interface ITokenService
@@ -300,18 +302,30 @@ public interface IFileStorageService
     Task<StoredFile> CompleteAndVerifyUploadAsync(Guid fileId, string? sha256Checksum, CancellationToken ct = default);
     Task<string> GenerateAuthorisedReadUrlAsync(StoredFile file, Guid accessorUserId, CancellationToken ct = default);
     Task<string> SignObjectReadUrlAsync(string objectKey, int expiryMinutes = 60, CancellationToken ct = default);
+    Task<int> DeleteObjectsAsync(IEnumerable<string> objectKeys, IEnumerable<Guid>? deletedUserIds = null, CancellationToken ct = default);
     Task<object> GetStorageOverviewAsync(CancellationToken ct = default);
 }
 
 public interface IRealtimeMessenger
 {
     Task BroadcastConversationMessageAsync(Guid conversationId, object messagePayload, CancellationToken ct = default);
+    Task BroadcastTypingStatusAsync(Guid conversationId, Guid senderUserId, string senderName, bool isTyping, CancellationToken ct = default);
     Task SendUserNotificationAsync(Guid userId, object notificationPayload, CancellationToken ct = default);
 }
 
 public interface INotificationService
 {
-    Task NotifyUserAsync(Guid userId, Guid? orgId, string eventType, string title, string fullBody, string safePushPreviewText, string? actionRoute = null, string? deduplicationKey = null, CancellationToken ct = default);
+    Task NotifyUserAsync(
+        Guid userId,
+        Guid? orgId,
+        string eventType,
+        string title,
+        string fullBody,
+        string safePushPreviewText,
+        string? actionRoute = null,
+        string? deduplicationKey = null,
+        CancellationToken ct = default,
+        bool sendEmail = true);
 }
 
 public interface IEmailService
@@ -336,4 +350,46 @@ public interface IOandaExchangeRateService
 {
     Task<OandaDailyRateResult?> FetchLatestUsdToNgnRateAsync(CancellationToken ct = default);
     Task<OandaDailyRateResult?> SyncDailyUsdToNgnRateAsync(bool force = false, CancellationToken ct = default);
+}
+
+public record SecretItemStatusDto(
+    string SecretId,
+    string ConfigKey,
+    string Category,
+    string Description,
+    bool RequiredInProduction,
+    bool ExistsInGoogleSecretManager,
+    bool HasLocalFallbackValue,
+    string? LatestVersionName = null,
+    string? Error = null);
+
+public record GoogleSecretManagerHealthDto(
+    bool Enabled,
+    string ProjectId,
+    string? ServiceAccountEmail,
+    bool Connected,
+    bool HasIamAccess,
+    string StatusMessage,
+    string? RequiredIamRemediation,
+    IReadOnlyList<SecretItemStatusDto> Secrets);
+
+public record SecretMigrationResultDto(
+    bool Succeeded,
+    string ProjectId,
+    int UploadedOrVerifiedCount,
+    int SkippedEmptyCount,
+    bool ScrubbedLocalDevelopmentFiles,
+    string Message,
+    IReadOnlyList<string> UploadedSecretIds,
+    string? ErrorDetails = null);
+
+public interface ISecretVaultService
+{
+    bool IsEnabled { get; }
+    string ProjectId { get; }
+    string? GetCachedOrConfiguredSecret(string secretId, string? fallbackConfigKey = null);
+    Task<string?> GetSecretAsync(string secretId, CancellationToken ct = default);
+    Task<string> SetSecretAsync(string secretId, string secretValue, CancellationToken ct = default);
+    Task<GoogleSecretManagerHealthDto> InspectHealthAsync(CancellationToken ct = default);
+    Task<SecretMigrationResultDto> SyncLocalSecretsToGoogleSecretManagerAsync(bool scrubLocalDevelopmentFiles = true, CancellationToken ct = default);
 }

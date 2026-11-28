@@ -4,6 +4,102 @@ namespace OgaLandLord.Application.Common;
 
 public static class AuditLogHumaniser
 {
+    public static string ResolveModule(string? action, string? entityType)
+    {
+        string code = (action ?? string.Empty).Trim();
+        string entity = (entityType ?? string.Empty).Trim();
+
+        if (code.StartsWith("Property.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Admin.Property", StringComparison.OrdinalIgnoreCase) ||
+            entity.Equals("Property", StringComparison.OrdinalIgnoreCase) ||
+            entity.Equals("Building", StringComparison.OrdinalIgnoreCase))
+            return "Properties";
+
+        if (code.StartsWith("Unit.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("UnitBill.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("UnitPhoto.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Admin.Apartment", StringComparison.OrdinalIgnoreCase) ||
+            entity.Equals("Unit", StringComparison.OrdinalIgnoreCase) ||
+            entity.Equals("UnitBill", StringComparison.OrdinalIgnoreCase))
+            return "Apartments";
+
+        if (code.StartsWith("Tenancy.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Tenant.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("TenantInvitation.", StringComparison.OrdinalIgnoreCase) ||
+            code.Contains("PurgedTenanciesAndTenants", StringComparison.OrdinalIgnoreCase) ||
+            entity.Contains("Tenancy", StringComparison.OrdinalIgnoreCase) ||
+            entity.Contains("Tenant", StringComparison.OrdinalIgnoreCase))
+            return "Tenancies";
+
+        if (code.StartsWith("Agreement.", StringComparison.OrdinalIgnoreCase) ||
+            entity.StartsWith("Agreement", StringComparison.OrdinalIgnoreCase))
+            return "Agreements";
+
+        if (code.StartsWith("Payment.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Receipt.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Deposit.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Refund.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Expense.", StringComparison.OrdinalIgnoreCase) ||
+            entity is "Payment" or "RentObligation" or "RentSchedule" or "Receipt" or "Deposit" or "Refund" or "Expense")
+            return "Finance & Payments";
+
+        if (code.StartsWith("Maintenance.", StringComparison.OrdinalIgnoreCase) ||
+            entity.StartsWith("Maintenance", StringComparison.OrdinalIgnoreCase))
+            return "Maintenance";
+
+        if (code.StartsWith("Listing.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("HouseHunting", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Admin.Connector", StringComparison.OrdinalIgnoreCase) ||
+            entity.Contains("Listing", StringComparison.OrdinalIgnoreCase) ||
+            entity.Contains("HouseHunting", StringComparison.OrdinalIgnoreCase) ||
+            entity.Contains("Connector", StringComparison.OrdinalIgnoreCase))
+            return "Marketplace & House-Hunting";
+
+        if (code.StartsWith("Valuation", StringComparison.OrdinalIgnoreCase) ||
+            entity.Contains("Valuation", StringComparison.OrdinalIgnoreCase))
+            return "Valuation";
+
+        if (code.StartsWith("AI", StringComparison.OrdinalIgnoreCase) ||
+            code.Contains("Ai", StringComparison.Ordinal) ||
+            entity.StartsWith("AI", StringComparison.OrdinalIgnoreCase))
+            return "AI & Assistant";
+
+        if (code.Contains("Subscription", StringComparison.OrdinalIgnoreCase) ||
+            entity.Contains("Subscription", StringComparison.OrdinalIgnoreCase))
+            return "Subscriptions";
+
+        if (code.StartsWith("File.", StringComparison.OrdinalIgnoreCase) ||
+            entity is "StoredFile" or "PropertyDocument" or "PropertyImage")
+            return "Storage & Documents";
+
+        if (code.StartsWith("Platform.Secrets", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Platform.Environment", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Platform.RuntimeSettings", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Platform.MobileAppLinks", StringComparison.OrdinalIgnoreCase) ||
+            entity is "GoogleSecretManager" or "PlatformRuntimeSettings")
+            return "Security & Secrets";
+
+        if (code.StartsWith("Organisation.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Staff.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Admin.Landlord", StringComparison.OrdinalIgnoreCase) ||
+            entity.StartsWith("Organisation", StringComparison.OrdinalIgnoreCase))
+            return "Organisations & Team";
+
+        if (code.StartsWith("User.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Admin.User", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Auth.", StringComparison.OrdinalIgnoreCase) ||
+            entity.StartsWith("User", StringComparison.OrdinalIgnoreCase))
+            return "Authentication & Users";
+
+        if (code.StartsWith("Announcement.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Conversation.", StringComparison.OrdinalIgnoreCase) ||
+            code.StartsWith("Message.", StringComparison.OrdinalIgnoreCase) ||
+            entity is "Announcement" or "Conversation" or "Message")
+            return "Communications";
+
+        return "System & Governance";
+    }
+
     public static (string Category, string Summary) Humanise(string? action, string? entityType, string? metadataJson = null)
     {
         string code = (action ?? string.Empty).Trim();
@@ -20,12 +116,17 @@ public static class AuditLogHumaniser
 
             "Property.Created" => ("Properties", "Added a new property to the portfolio"),
             "Property.Updated" => ("Properties", "Updated property address, amenities, or details"),
+            "Property.Deleted" or "Property.Archived" => ("Properties", detail is not null
+                ? detail
+                : "Deleted property and removed all cloud pictures and references"),
             "Admin.PropertyEnabled" => ("Properties", "Property was enabled on the platform"),
             "Admin.PropertyDisabled" => ("Properties", "Property was temporarily disabled"),
 
             "Unit.Created" => ("Apartments", "Added a new apartment with rent and charges"),
             "Unit.Updated" => ("Apartments", "Updated apartment rent, charges, or configuration"),
-            "Unit.Deleted" => ("Apartments", "Archived an apartment from the property"),
+            "Unit.Deleted" => ("Apartments", detail is not null
+                ? detail
+                : "Deleted apartment and removed its cloud pictures"),
             "Unit.Enabled" => ("Apartments", "Enabled apartment for rental operations"),
             "Unit.Disabled" => ("Apartments", "Paused / disabled apartment"),
             "Unit.VacancyUpdated" => ("Apartments", detail is not null
@@ -34,9 +135,21 @@ public static class AuditLogHumaniser
             "UnitBill.Added" => ("Apartments", detail is not null
                 ? $"Added recurring apartment bill ({detail})"
                 : "Added a recurring utility or service bill to an apartment"),
+            "UnitPhoto.Uploaded" => ("Apartments", detail is not null
+                ? $"Published apartment picture(s) to cloud ({detail})"
+                : "Published apartment pictures to cloud storage"),
+            "UnitPhoto.Deleted" => ("Apartments", detail is not null
+                ? $"Deleted apartment picture from cloud ({detail})"
+                : "Deleted an apartment picture from cloud storage"),
 
             "TenantInvitation.Created" => ("Tenancies", "Sent a tenancy invitation to a prospective tenant"),
             "TenantInvitation.Accepted" => ("Tenancies", "Tenant accepted invitation and joined their apartment"),
+            "TenantInvitation.Deactivated" => ("Tenancies", detail is not null
+                ? $"Deactivated tenancy invitation code ({detail})"
+                : "Landlord deactivated an active tenancy invitation code"),
+            "TenantInvitation.Regenerated" => ("Tenancies", detail is not null
+                ? $"Deactivated prior code and regenerated tenancy invitation code ({detail})"
+                : "Landlord deactivated prior code and regenerated a new tenancy invitation code"),
             "Tenancy.RentedOut" or "Tenancy.Created" => ("Tenancies", detail is not null
                 ? $"Rented out apartment and started tenancy ({detail})"
                 : "Rented out an apartment and started a new tenancy"),

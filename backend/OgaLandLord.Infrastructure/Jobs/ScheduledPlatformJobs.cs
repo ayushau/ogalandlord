@@ -113,4 +113,108 @@ public class ScheduledPlatformJobs
             await _db.SaveChangesAsync();
         }
     }
+
+    /// <summary>
+    /// Dispatches email notifications ONLY for chat conversations that have NOT received a response
+    /// from another participant for at least 30 minutes (chats never send immediate emails when sent).
+    /// </summary>
+    public async Task<int> DispatchUnansweredChatEmailsAsync(DateTime? nowOverrideUtc = null, CancellationToken ct = default)
+    {
+        var now = nowOverrideUtc ?? DateTime.UtcNow;
+        var cutoff30m = now.AddMinutes(-30);
+        var recentLookbackFloor = now.AddHours(-24);
+
+        var candidateConversations = await _db.Conversations.AsNoTracking()
+            .Where(c => !c.IsClosed && c.LastMessageAtUtc >= recentLookbackFloor)
+            .ToListAsync(ct);
+
+        if (candidateConversations.Count == 0)
+            return 0;
+
+        int dispatchedCount = 0;
+        foreach (var conv in candidateConversations)
+        {
+            var convMsgs = await _db.Messages.AsNoTracking()
+                .Include(m => m.Attachments)
+                .Where(m => m.ConversationId == conv.Id)
+                .OrderByDescending(m => m.CreatedAtUtc)
+                .Take(40)
+                .ToListAsync(ct);
+
+            if (convMsgs.Count == 0)
+                continue;
+
+            var lastMsg = convMsgs[0];
+            var lastReplyFromOther = convMsgs
+                .FirstOrDefault(m => m.SenderUserId != lastMsg.SenderUserId);
+
+            // Earliest message in the sender's current unanswered streak after the last reply from anyone else
+            var firstUnansweredMsg = convMsgs
+                .Where(m => m.SenderUserId == lastMsg.SenderUserId &&
+                            (lastReplyFromOther == null || m.CreatedAtUtc > lastReplyFromOther.CreatedAtUtc))
+                .OrderBy(m => m.CreatedAtUtc)
+                .First();
+
+            if (firstUnansweredMsg.CreatedAtUtc > cutoff30m || firstUnansweredMsg.CreatedAtUtc < recentLookbackFloor)
+                continue;
+
+            var recipients = await _db.ConversationMembers.AsNoTracking()
+                .Where(m => m.ConversationId == conv.Id &&
+                            m.UserId != lastMsg.SenderUserId &&
+                            !m.IsBlocked &&
+                            !m.IsMuted)
+                .Select(m => new { m.UserId, m.DisplayRole })
+                .ToListAsync(ct);
+
+            if (recipients.Count == 0)
+                continue;
+
+            string previewSnippet = !string.IsNullOrWhiteSpace(lastMsg.Body)
+                ? lastMsg.Body
+                : $"Shared {lastMsg.Attachments.Count} attachment(s)";
+
+            foreach (var rec in recipients)
+            {
+                string dedupKey = $"unanswered-chat-30m:{conv.Id}:{firstUnansweredMsg.Id}:{rec.UserId}";
+                bool alreadySent =
+                    await _db.Notifications.AsNoTracking()
+                        .AnyAsync(n => n.UserId == rec.UserId && n.DeduplicationKey == dedupKey, ct) ||
+                    await _db.AuditLogs.AsNoTracking()
+                        .AnyAsync(a => a.Action == "Chat.UnansweredEmailSent" && a.EntityId == dedupKey, ct);
+                if (alreadySent)
+                    continue;
+
+                bool isRecipientTenant = rec.DisplayRole == "Tenant" || rec.DisplayRole == "Resident";
+                string targetRoute = isRecipientTenant
+                    ? (conv.ConversationType == ConversationType.GroupChatroom ? "/tenant?tab=chat-room" : "/tenant?tab=messages")
+                    : "/landlord";
+
+                await _notifications.NotifyUserAsync(
+                    rec.UserId,
+                    conv.OrganisationId,
+                    eventType: "UnansweredChatMessage",
+                    title: $"Unanswered Chat Message in '{conv.Subject}'",
+                    fullBody: $"{lastMsg.SenderName} sent a chat message over 30 minutes ago and is awaiting your response: \"{previewSnippet}\"",
+                    safePushPreviewText: $"{lastMsg.SenderName} is awaiting your reply on OgaLandLord.",
+                    actionRoute: targetRoute,
+                    deduplicationKey: dedupKey,
+                    sendEmail: true,
+                    ct: ct);
+
+                _db.AuditLogs.Add(new Domain.Modules.Audit.AuditLog
+                {
+                    ActorUserId = lastMsg.SenderUserId,
+                    OrganisationId = conv.OrganisationId,
+                    Action = "Chat.UnansweredEmailSent",
+                    EntityType = "Conversation",
+                    EntityId = dedupKey
+                });
+                await _db.SaveChangesAsync(ct);
+
+                dispatchedCount++;
+            }
+        }
+
+        return dispatchedCount;
+    }
 }

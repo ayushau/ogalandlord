@@ -30,70 +30,91 @@ public class OutboxPublisherBackgroundService : BackgroundService
         _logger = logger;
     }
 
+    private async Task<(IConnection? Connection, IChannel? Channel)> TryConnectAndDeclareTopologyAsync(CancellationToken ct)
+    {
+        try
+        {
+            var factory = new ConnectionFactory
+            {
+                HostName = FirstNonEmpty(_config["RabbitMq:Host"], "localhost"),
+                UserName = FirstNonEmpty(_config["RabbitMq:Username"], "guest"),
+                Password = FirstNonEmpty(_config["RabbitMq:Password"], "guest"),
+                AutomaticRecoveryEnabled = true,
+                TopologyRecoveryEnabled = true
+            };
+            var connection = await factory.CreateConnectionAsync(ct);
+            var channel = await connection.CreateChannelAsync(cancellationToken: ct);
+
+            // SRS §10.1 Exchanges
+            await channel.ExchangeDeclareAsync("ogalandlord.events", ExchangeType.Topic, durable: true, autoDelete: false, cancellationToken: ct);
+            await channel.ExchangeDeclareAsync("ogalandlord.commands", ExchangeType.Direct, durable: true, autoDelete: false, cancellationToken: ct);
+            await channel.ExchangeDeclareAsync("ogalandlord.notifications", ExchangeType.Topic, durable: true, autoDelete: false, cancellationToken: ct);
+            await channel.ExchangeDeclareAsync("ogalandlord.deadletter", ExchangeType.Direct, durable: true, autoDelete: false, cancellationToken: ct);
+
+            await channel.QueueDeclareAsync("ogalandlord.deadletter.queue", durable: true, exclusive: false, autoDelete: false, cancellationToken: ct);
+            await channel.QueueBindAsync("ogalandlord.deadletter.queue", "ogalandlord.deadletter", "deadletter", cancellationToken: ct);
+
+            var queueArgs = new Dictionary<string, object?>
+            {
+                ["x-dead-letter-exchange"] = "ogalandlord.deadletter",
+                ["x-dead-letter-routing-key"] = "deadletter"
+            };
+            await channel.QueueDeclareAsync("ogalandlord.events.audit", durable: true, exclusive: false, autoDelete: false, arguments: queueArgs, cancellationToken: ct);
+            await channel.QueueBindAsync("ogalandlord.events.audit", "ogalandlord.events", "#", cancellationToken: ct);
+
+            _logger.LogInformation("Connected to RabbitMQ and verified SRS §10.1 durable exchanges & dead-letter queues.");
+            return (connection, channel);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "RabbitMQ unavailable; Outbox messages remain persisted in PostgreSQL until broker reconnects.");
+            return (null, null);
+        }
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         IConnection? connection = null;
         IChannel? channel = null;
+        DateTime nextReconnectAttemptUtc = DateTime.MinValue;
 
         bool rabbitEnabled = _config.GetValue("RabbitMq:Enabled", true);
         if (rabbitEnabled)
         {
-            try
-            {
-                var factory = new ConnectionFactory
-                {
-                    HostName = _config["RabbitMq:Host"] ?? "localhost",
-                    UserName = _config["RabbitMq:Username"] ?? "guest",
-                    Password = _config["RabbitMq:Password"] ?? "guest"
-                };
-                connection = await factory.CreateConnectionAsync(stoppingToken);
-                channel = await connection.CreateChannelAsync(cancellationToken: stoppingToken);
-
-                // SRS §10.1 Exchanges
-                await channel.ExchangeDeclareAsync("ogalandlord.events", ExchangeType.Topic, durable: true, autoDelete: false, cancellationToken: stoppingToken);
-                await channel.ExchangeDeclareAsync("ogalandlord.commands", ExchangeType.Direct, durable: true, autoDelete: false, cancellationToken: stoppingToken);
-                await channel.ExchangeDeclareAsync("ogalandlord.notifications", ExchangeType.Topic, durable: true, autoDelete: false, cancellationToken: stoppingToken);
-                await channel.ExchangeDeclareAsync("ogalandlord.deadletter", ExchangeType.Direct, durable: true, autoDelete: false, cancellationToken: stoppingToken);
-
-                await channel.QueueDeclareAsync("ogalandlord.deadletter.queue", durable: true, exclusive: false, autoDelete: false, cancellationToken: stoppingToken);
-                await channel.QueueBindAsync("ogalandlord.deadletter.queue", "ogalandlord.deadletter", "deadletter", cancellationToken: stoppingToken);
-
-                var queueArgs = new Dictionary<string, object?>
-                {
-                    ["x-dead-letter-exchange"] = "ogalandlord.deadletter",
-                    ["x-dead-letter-routing-key"] = "deadletter"
-                };
-                await channel.QueueDeclareAsync("ogalandlord.events.audit", durable: true, exclusive: false, autoDelete: false, arguments: queueArgs, cancellationToken: stoppingToken);
-                await channel.QueueBindAsync("ogalandlord.events.audit", "ogalandlord.events", "#", cancellationToken: stoppingToken);
-
-                _logger.LogInformation("Connected to RabbitMQ and verified SRS §10.1 durable exchanges & dead-letter queues.");
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "RabbitMQ unavailable; Outbox messages will remain safely persisted in PostgreSQL until broker reconnects.");
-            }
+            (connection, channel) = await TryConnectAndDeclareTopologyAsync(stoppingToken);
+            if (channel is null)
+                nextReconnectAttemptUtc = DateTime.UtcNow.AddSeconds(30);
         }
 
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                using var scope = _scopeFactory.CreateScope();
-                var db = scope.ServiceProvider.GetRequiredService<OgaLandLordDbContext>();
-
-                var pending = await db.OutboxMessages
-                    .Where(m => m.ProcessedAtUtc == null && m.Attempts < 5)
-                    .OrderBy(m => m.CreatedAtUtc)
-                    .Take(25)
-                    .ToListAsync(stoppingToken);
-
-                foreach (var msg in pending)
+                if (rabbitEnabled && channel is not { IsOpen: true } && DateTime.UtcNow >= nextReconnectAttemptUtc)
                 {
-                    try
+                    if (channel is not null) { try { await channel.CloseAsync(CancellationToken.None); } catch (Exception ex) { _logger.LogDebug(ex, "Closing stale RabbitMQ channel"); } }
+                    if (connection is not null) { try { await connection.CloseAsync(CancellationToken.None); } catch (Exception ex) { _logger.LogDebug(ex, "Closing stale RabbitMQ connection"); } }
+                    (connection, channel) = await TryConnectAndDeclareTopologyAsync(stoppingToken);
+                    nextReconnectAttemptUtc = DateTime.UtcNow.AddSeconds(30);
+                }
+
+                // Never mark Outbox messages processed unless an active broker channel has acknowledged publish
+                if (rabbitEnabled && channel is { IsOpen: true })
+                {
+                    using var scope = _scopeFactory.CreateScope();
+                    var db = scope.ServiceProvider.GetRequiredService<OgaLandLordDbContext>();
+
+                    var pending = await db.OutboxMessages
+                        .Where(m => m.ProcessedAtUtc == null && m.Attempts < 5)
+                        .OrderBy(m => m.CreatedAtUtc)
+                        .Take(25)
+                        .ToListAsync(stoppingToken);
+
+                    foreach (var msg in pending)
                     {
-                        msg.Attempts += 1;
-                        if (channel is { IsOpen: true })
+                        try
                         {
+                            msg.Attempts += 1;
                             var props = new BasicProperties
                             {
                                 Persistent = true,
@@ -109,22 +130,25 @@ public class OutboxPublisherBackgroundService : BackgroundService
                                 basicProperties: props,
                                 body: body,
                                 cancellationToken: stoppingToken);
-                        }
-                        msg.ProcessedAtUtc = DateTime.UtcNow;
-                        msg.LastError = null;
-                    }
-                    catch (Exception ex)
-                    {
-                        msg.LastError = ex.Message;
-                    }
-                }
 
-                if (pending.Count > 0)
-                    await db.SaveChangesAsync(stoppingToken);
+                            msg.ProcessedAtUtc = DateTime.UtcNow;
+                            msg.LastError = null;
+                        }
+                        catch (Exception ex)
+                        {
+                            msg.LastError = ex.Message;
+                            _logger.LogWarning(ex, "Failed to publish OutboxMessage {OutboxId} ({RoutingKey}) on attempt {Attempt}/5.",
+                                msg.Id, msg.RoutingKey, msg.Attempts);
+                        }
+                    }
+
+                    if (pending.Count > 0)
+                        await db.SaveChangesAsync(stoppingToken);
+                }
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
-                _logger.LogDebug(ex, "Outbox poll transient error");
+                _logger.LogWarning(ex, "Outbox poll transient error");
             }
 
             await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
@@ -133,4 +157,7 @@ public class OutboxPublisherBackgroundService : BackgroundService
         if (channel is not null) await channel.CloseAsync(CancellationToken.None);
         if (connection is not null) await connection.CloseAsync(CancellationToken.None);
     }
+
+    private static string FirstNonEmpty(string? primary, string fallback) =>
+        !string.IsNullOrWhiteSpace(primary) ? primary.Trim() : fallback;
 }

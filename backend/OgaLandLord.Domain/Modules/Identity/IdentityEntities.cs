@@ -21,6 +21,9 @@ public class User : BaseEntity
     public bool DeletionRequested { get; set; }
     public DateTime? DeletionRequestedAtUtc { get; set; }
     public DateTime? LastLoginAtUtc { get; set; }
+    public int FailedLoginAttempts { get; set; }
+    public DateTime? LockedOutUntilUtc { get; set; }
+    public int PasswordResetFailedAttempts { get; set; }
 
     public UserProfile? Profile { get; set; }
     public ICollection<UserSession> Sessions { get; set; } = new List<UserSession>();

@@ -23,6 +23,8 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
 }) => {
   const [loading, setLoading] = useState(true);
   const [settings, setSettings] = useState<any | null>(null);
+  const [gsmHealth, setGsmHealth] = useState<any | null>(null);
+  const [syncingSecrets, setSyncingSecrets] = useState(false);
 
   const [envMode, setEnvMode] = useState<'Development' | 'Live'>('Development');
   const [provider, setProvider] = useState<'Paystack' | 'Flutterwave'>('Paystack');
@@ -32,12 +34,22 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
   const [flwPub, setFlwPub] = useState('');
   const [flwSec, setFlwSec] = useState('');
   const [flwHash, setFlwHash] = useState('');
+  const [googlePlayUrl, setGooglePlayUrl] = useState(
+    'https://play.google.com/store/apps/details?id=ng.ogalandlord.app'
+  );
+  const [appleStoreUrl, setAppleStoreUrl] = useState(
+    'https://apps.apple.com/app/ogalandlord/id6730000000'
+  );
 
   const loadSettings = async () => {
     setLoading(true);
     try {
-      const s = await adminFetch<any>('/admin/runtime-settings');
+      const [s, gsm] = await Promise.all([
+        adminFetch<any>('/admin/runtime-settings'),
+        adminFetch<any>('/admin/secrets/status').catch(() => null),
+      ]);
       setSettings(s);
+      if (gsm) setGsmHealth(gsm);
       const m = s?.isLiveMode ? 'Live' : 'Development';
       setEnvMode(m);
       setProvider(s?.activePaymentProvider === 'Flutterwave' ? 'Flutterwave' : 'Paystack');
@@ -47,6 +59,8 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
       setFlwPub(s?.flutterwaveLivePublicKey || '');
       setFlwSec('');
       setFlwHash('');
+      if (s?.googlePlayStoreUrl) setGooglePlayUrl(s.googlePlayStoreUrl);
+      if (s?.appleAppStoreUrl) setAppleStoreUrl(s.appleAppStoreUrl);
       onModeChanged(m);
     } catch (err: any) {
       onBanner(err.message || 'Unable to load runtime environment settings.');
@@ -87,6 +101,8 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
         flutterwaveLiveSecretKey: flwSec || null,
         flutterwaveLiveWebhookHash: flwHash || null,
         paymentCallbackUrl: callbackUrl,
+        googlePlayStoreUrl: googlePlayUrl.trim(),
+        appleAppStoreUrl: appleStoreUrl.trim(),
       }),
     });
     setSettings(updated);
@@ -95,6 +111,27 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
     setFlwHash('');
     onModeChanged(envMode);
     onBanner(`Saved environment & live payment configuration (Mode: ${envMode}).`);
+    await loadSettings();
+  };
+
+  const handleSyncToGoogleSecretManager = async () => {
+    setSyncingSecrets(true);
+    try {
+      const res = await adminFetch<any>('/admin/secrets/sync', { method: 'POST' });
+      await loadSettings();
+      if (res?.errorDetails && !res?.succeeded) {
+        onBanner(res.errorDetails);
+      } else {
+        onBanner(
+          res?.message ||
+            'Synced all platform secrets to Google Cloud Secret Manager and scrubbed local plaintext files.'
+        );
+      }
+    } catch (err: any) {
+      onBanner(err.message || 'Unable to sync secrets to Google Secret Manager.');
+    } finally {
+      setSyncingSecrets(false);
+    }
   };
 
   const isLive = envMode === 'Live';
@@ -204,6 +241,96 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
             </div>
           </div>
         ))}
+      </div>
+
+      {/* Google Cloud Secret Manager Vault Status & One-Click Sync */}
+      <div className="bg-white rounded-2xl border border-[#E2E7E4] p-6 space-y-4 text-xs">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1 max-w-2xl">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="font-bold text-base text-[#17211D] flex items-center gap-2">
+                <Lock className="w-4 h-4 text-[#16845B]" /> Google Cloud Secret Manager Vault
+              </h3>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[10.5px] font-extrabold ${
+                  gsmHealth?.hasIamAccess
+                    ? 'bg-[#E9F6EE] text-[#16845B]'
+                    : 'bg-amber-50 text-amber-800 border border-amber-200'
+                }`}
+              >
+                {gsmHealth?.hasIamAccess
+                  ? 'Connected & IAM Active'
+                  : 'IAM Role Grant Needed in GCP'}
+              </span>
+              {gsmHealth?.projectId && (
+                <span className="px-2.5 py-0.5 rounded-full bg-[#F6F7F3] border border-[#E2E7E4] font-mono text-[10.5px] text-[#123D32]">
+                  {gsmHealth.projectId}
+                </span>
+              )}
+            </div>
+            <p className="text-[#65716B]">
+              {gsmHealth?.statusMessage ||
+                'All database, Redis, RabbitMQ, JWT, SMTP, OpenAI, and live payment gateway secrets are centrally managed via Google Cloud Secret Manager.'}
+            </p>
+            {gsmHealth?.serviceAccountEmail && (
+              <div className="text-[11px] text-[#4A5550]">
+                Service Account: <code className="font-mono font-semibold text-[#123D32]">{gsmHealth.serviceAccountEmail}</code>
+              </div>
+            )}
+          </div>
+
+          <ActionButton
+            variant="forest"
+            size="sm"
+            disabled={syncingSecrets}
+            loadingText="Syncing Secrets…"
+            onClick={handleSyncToGoogleSecretManager}
+          >
+            <ShieldCheck className="w-3.5 h-3.5 mr-1.5 inline" /> Sync Secrets to Google Secret Manager
+          </ActionButton>
+        </div>
+
+        {gsmHealth?.requiredIamRemediation && (
+          <div className="rounded-xl bg-amber-50 border border-amber-200 p-3.5 text-amber-950 space-y-1.5">
+            <div className="font-bold flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" /> Grant Secret Manager IAM Role in Google Cloud
+            </div>
+            <p className="text-[11px] leading-relaxed">{gsmHealth.requiredIamRemediation}</p>
+          </div>
+        )}
+
+        {Array.isArray(gsmHealth?.secrets) && gsmHealth.secrets.length > 0 && (
+          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
+            {gsmHealth.secrets.map((sec: any) => (
+              <div
+                key={sec.secretId}
+                className="rounded-xl bg-[#F6F7F3] border border-[#E2E7E4] px-3 py-2 flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="font-mono font-bold text-[11px] text-[#123D32] truncate">
+                    {sec.secretId}
+                  </div>
+                  <div className="text-[10px] text-[#65716B] truncate">{sec.category} · {sec.description}</div>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                    sec.existsInGoogleSecretManager
+                      ? 'bg-[#E9F6EE] text-[#16845B]'
+                      : sec.hasLocalFallbackValue
+                      ? 'bg-amber-100 text-amber-900'
+                      : 'bg-slate-200 text-slate-600'
+                  }`}
+                >
+                  {sec.existsInGoogleSecretManager
+                    ? 'In GSM'
+                    : sec.hasLocalFallbackValue
+                    ? 'Ready to Sync'
+                    : 'Optional'}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Live Payment Gateway Configuration Form */}
@@ -364,6 +491,43 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
                 value={flwHash}
                 onChange={(e) => setFlwHash(e.target.value)}
                 placeholder={settings?.maskedFlutterwaveWebhookHash || 'Webhook verif-hash'}
+                className="w-full rounded-xl bg-white border border-[#D8DFDC] px-3 py-2 text-xs font-mono"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Mobile App Store Links (Included in All Platform Emails) */}
+        <div className="rounded-2xl bg-[#F6F7F3] border border-[#E2E7E4] p-4 space-y-3">
+          <div>
+            <div className="font-bold text-xs text-[#123D32] uppercase tracking-wider">
+              Mobile App Store Installation Links (All Outgoing Emails)
+            </div>
+            <p className="text-[11px] text-[#65716B] mt-0.5">
+              Included alongside Android &amp; Apple installation icons across all platform emails,
+              including tenancy creation &amp; invitation emails.
+            </p>
+          </div>
+          <div className="grid md:grid-cols-2 gap-4">
+            <div>
+              <label className="block font-semibold mb-1">Google Play Store URL (Android)</label>
+              <input
+                required
+                type="url"
+                value={googlePlayUrl}
+                onChange={(e) => setGooglePlayUrl(e.target.value)}
+                placeholder="https://play.google.com/store/apps/details?id=ng.ogalandlord.app"
+                className="w-full rounded-xl bg-white border border-[#D8DFDC] px-3 py-2 text-xs font-mono"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">Apple App Store URL (iOS)</label>
+              <input
+                required
+                type="url"
+                value={appleStoreUrl}
+                onChange={(e) => setAppleStoreUrl(e.target.value)}
+                placeholder="https://apps.apple.com/app/ogalandlord/id6730000000"
                 className="w-full rounded-xl bg-white border border-[#D8DFDC] px-3 py-2 text-xs font-mono"
               />
             </div>

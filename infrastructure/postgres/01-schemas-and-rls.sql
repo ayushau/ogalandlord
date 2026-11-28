@@ -31,6 +31,7 @@ CREATE SCHEMA IF NOT EXISTS ai;
 CREATE SCHEMA IF NOT EXISTS notification;
 CREATE SCHEMA IF NOT EXISTS audit;
 CREATE SCHEMA IF NOT EXISTS storage;
+CREATE SCHEMA IF NOT EXISTS lookup;
 CREATE SCHEMA IF NOT EXISTS hangfire;
 
 -- Helper function for PostgreSQL Row-Level Security (SRS §7.4)
@@ -42,6 +43,8 @@ STABLE
 AS $$
     SELECT
         COALESCE(current_setting('app.is_platform_admin', true), 'false') = 'true'
-        OR COALESCE(current_setting('app.current_organisation_id', true), '') = ''
-        OR record_org_id::text = current_setting('app.current_organisation_id', true);
+        OR (
+            COALESCE(current_setting('app.current_organisation_id', true), '') <> ''
+            AND record_org_id::text = current_setting('app.current_organisation_id', true)
+        );
 $$;

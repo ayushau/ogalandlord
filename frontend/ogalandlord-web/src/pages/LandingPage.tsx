@@ -24,6 +24,7 @@ import {
 import { PublicNavbar } from '../components/PublicNavbar';
 import { PublicFooter, HERO_BUILDING_IMAGE } from '../components/PublicPageShell';
 import { BrandLogo } from '@shared-ui/BrandLogo';
+import { MobileAppStoreBadges } from '@shared-ui/MobileAppStoreBadges';
 import { ValuationBadge, ConfidenceBadge } from '@shared-ui/ValuationBadges';
 import { formatCompactNaira, formatNaira } from '@shared-ui/tokens';
 import { apiFetch } from '../lib/api';
@@ -106,7 +107,7 @@ const FAQ_ITEMS = [
 export const LandingPage: React.FC = () => {
   const { user } = useAuth();
   const { states: allStates, getLgasForState } = useNigeriaLocations();
-  const { isLiveMode } = useRuntimeMode();
+  const { isLiveMode, googlePlayStoreUrl, appleAppStoreUrl } = useRuntimeMode();
   const [plans, setPlans] = useState<any[]>([]);
   const [creditConfig, setCreditConfig] = useState<any | null>(null);
 
@@ -229,11 +230,23 @@ export const LandingPage: React.FC = () => {
                 Manage Properties <ArrowRight className="w-4 h-4" />
               </Link>
               <Link
-                to="/house-hunting"
+                to={user ? '/tenant?tab=house-hunting' : '/register?role=ProspectiveTenant'}
                 className="inline-flex items-center justify-center gap-2 px-7 py-4 rounded-xl bg-white/10 hover:bg-white/18 border border-white/30 text-white font-semibold text-base transition-colors"
               >
                 Find a Home
               </Link>
+            </div>
+
+            <div className="pt-2 space-y-2.5 border-t border-white/15 max-w-xl">
+              <div className="text-xs font-semibold uppercase tracking-wider text-emerald-100/90">
+                Download the OgaLandLord Mobile App (Android &amp; iOS)
+              </div>
+              <MobileAppStoreBadges
+                googlePlayUrl={googlePlayStoreUrl}
+                appleAppStoreUrl={appleAppStoreUrl}
+                variant="glass"
+                size="md"
+              />
             </div>
           </div>
 
@@ -632,7 +645,7 @@ export const LandingPage: React.FC = () => {
 
             <div className="flex flex-wrap items-center gap-4">
               <Link
-                to="/house-hunting"
+                to={user ? '/tenant?tab=ai-assistant' : '/register?role=ProspectiveTenant'}
                 className="inline-flex items-center gap-2 px-6 py-3.5 rounded-xl bg-[#123D32] hover:bg-[#16845B] text-white text-sm font-semibold transition-colors"
               >
                 Open AI House Hunting <ArrowRight className="w-4 h-4" />
@@ -1025,7 +1038,7 @@ export const LandingPage: React.FC = () => {
                 </ul>
               </div>
               <Link
-                to={user ? '/house-hunting?tab=credits' : '/register?role=ProspectiveTenant'}
+                to={user ? '/tenant?tab=credits' : '/register?role=ProspectiveTenant'}
                 className="mt-8 w-full py-3 rounded-xl bg-[#16845B] hover:bg-[#199969] text-center text-sm font-semibold transition-colors"
               >
                 Buy AI Credits &amp; Search Homes
@@ -1118,8 +1131,8 @@ export const LandingPage: React.FC = () => {
         </div>
       </section>
 
-      {/* 11. FINAL CONVERSION CTA */}
-      <section className="ogl-hero-gradient text-white py-20">
+      {/* 11. FINAL CONVERSION CTA & MOBILE APP DOWNLOAD */}
+      <section id="mobile-app" className="ogl-hero-gradient text-white py-20">
         <div className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 text-center space-y-6">
           <h2 className="text-3xl sm:text-4xl font-extrabold tracking-tight">
             Ready for Smarter Property &amp; Rental Decisions?
@@ -1132,11 +1145,23 @@ export const LandingPage: React.FC = () => {
               Manage Properties <ArrowRight className="w-4 h-4" />
             </Link>
             <Link
-              to="/house-hunting"
+              to={user ? '/tenant?tab=house-hunting' : '/register?role=ProspectiveTenant'}
               className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-8 py-4 rounded-xl bg-white/10 hover:bg-white/18 border border-white/30 text-white font-semibold text-base transition-colors"
             >
               Find a Home
             </Link>
+          </div>
+          <div className="pt-5 border-t border-white/15 flex flex-col items-center gap-3">
+            <p className="text-xs sm:text-sm font-semibold text-emerald-100/90">
+              Install OgaLandLord on Android or iPhone — manage properties, tenancies &amp; chats anywhere:
+            </p>
+            <MobileAppStoreBadges
+              googlePlayUrl={googlePlayStoreUrl}
+              appleAppStoreUrl={appleAppStoreUrl}
+              variant="dark"
+              size="md"
+              className="justify-center"
+            />
           </div>
         </div>
       </section>

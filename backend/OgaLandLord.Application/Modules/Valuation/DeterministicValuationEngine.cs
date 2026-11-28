@@ -120,7 +120,10 @@ public class DeterministicValuationEngine
         _ => "Other"
     };
 
-    public async Task<PropertyValuation> EvaluateAsync(ValuationSubjectInput subject, CancellationToken ct = default)
+    public async Task<PropertyValuation> EvaluateAsync(
+        ValuationSubjectInput subject,
+        CancellationToken ct = default,
+        bool includeExternalMarketSources = true)
     {
         var rule = await _db.ValuationRules.AsNoTracking()
             .Where(r => r.IsActive)
@@ -130,7 +133,7 @@ public class DeterministicValuationEngine
         var cutoffUtc = DateTime.UtcNow.AddDays(-rule.MaxListingFreshnessDays);
         var subjectAnnualRent = AnnualiseRent(subject.AskingRent, subject.RentFrequency);
 
-        // Gather candidates from published internal listings, active external authorised feeds, and verified tenancies
+        // Gather candidates from published internal listings, active external authorised feeds (when enabled), and verified tenancies
         var internalCandidates = await _db.PropertyListings.AsNoTracking()
             .Where(l => l.Status == ListingStatus.Published
                         && l.State.ToLower() == subject.State.ToLower()
@@ -149,29 +152,37 @@ public class DeterministicValuationEngine
                 "OgaLandLord Marketplace", DataPriceBasis.AdvertisedAskingRent))
             .ToListAsync(ct);
 
-        var activeExternalSourceIds = (await (
-            from sc in _db.SourceConnectors.AsNoTracking()
-            join src in _db.ListingSources.AsNoTracking() on sc.ListingSourceId equals src.Id
-            where !sc.IsDisabled && sc.ExtractionEnabled && src.IsEnabled && src.PermissionStatus == "ApprovedAuthorised"
-            select src.Id).Distinct().ToListAsync(ct)).ToHashSet();
+        List<CandidateComparableRecord> externalCandidates;
+        if (includeExternalMarketSources)
+        {
+            var activeExternalSourceIds = (await (
+                from sc in _db.SourceConnectors.AsNoTracking()
+                join src in _db.ListingSources.AsNoTracking() on sc.ListingSourceId equals src.Id
+                where !sc.IsDisabled && sc.ExtractionEnabled && src.IsEnabled && src.PermissionStatus == "ApprovedAuthorised"
+                select src.Id).Distinct().ToListAsync(ct)).ToHashSet();
 
-        var externalCandidates = await _db.ExternalListings.AsNoTracking()
-            .Where(e => e.IsActive
-                        && activeExternalSourceIds.Contains(e.ListingSourceId)
-                        && e.State.ToLower() == subject.State.ToLower()
-                        && e.RetrievedAtUtc >= cutoffUtc
-                        && (subject.ExternalListingId == null || e.Id != subject.ExternalListingId.Value))
-            .Select(e => new CandidateComparableRecord(
-                null, e.Id, null,
-                e.Title, e.State, e.CityOrLga, e.Neighbourhood, e.EstateName,
-                e.PropertyType, e.Condition, e.Furnishing,
-                e.Bedrooms, e.Bathrooms, e.FloorAreaSqm,
-                e.RentFrequency == RentFrequency.Monthly ? e.AskingRent * 12m :
-                e.RentFrequency == RentFrequency.Quarterly ? e.AskingRent * 4m :
-                e.RentFrequency == RentFrequency.Biannual ? e.AskingRent * 2m : e.AskingRent,
-                e.Latitude, e.Longitude, e.RetrievedAtUtc,
-                e.AttributionText, DataPriceBasis.AdvertisedAskingRent))
-            .ToListAsync(ct);
+            externalCandidates = await _db.ExternalListings.AsNoTracking()
+                .Where(e => e.IsActive
+                            && activeExternalSourceIds.Contains(e.ListingSourceId)
+                            && e.State.ToLower() == subject.State.ToLower()
+                            && e.RetrievedAtUtc >= cutoffUtc
+                            && (subject.ExternalListingId == null || e.Id != subject.ExternalListingId.Value))
+                .Select(e => new CandidateComparableRecord(
+                    null, e.Id, null,
+                    e.Title, e.State, e.CityOrLga, e.Neighbourhood, e.EstateName,
+                    e.PropertyType, e.Condition, e.Furnishing,
+                    e.Bedrooms, e.Bathrooms, e.FloorAreaSqm,
+                    e.RentFrequency == RentFrequency.Monthly ? e.AskingRent * 12m :
+                    e.RentFrequency == RentFrequency.Quarterly ? e.AskingRent * 4m :
+                    e.RentFrequency == RentFrequency.Biannual ? e.AskingRent * 2m : e.AskingRent,
+                    e.Latitude, e.Longitude, e.RetrievedAtUtc,
+                    e.AttributionText, DataPriceBasis.AdvertisedAskingRent))
+                .ToListAsync(ct);
+        }
+        else
+        {
+            externalCandidates = new List<CandidateComparableRecord>();
+        }
 
         var verifiedTenancyCandidates = await (
             from t in _db.Tenancies.AsNoTracking()
@@ -362,8 +373,8 @@ public class DeterministicValuationEngine
                 AlgorithmVersion = rule.AlgorithmVersion,
                 MissingAttributesJson = JsonSerializer.Serialize(missingAttributes),
                 MajorPriceFactorsJson = JsonSerializer.Serialize(new[] { $"Only {activeComparables.Count} suitable comparable(s) found; minimum {rule.MinimumComparableSampleCount} required." }),
-                GroundedExplanation = $"Insufficient comparable market evidence in {subject.Neighbourhood}, {subject.CityOrLga} ({activeComparables.Count} valid comparable(s) vs minimum {rule.MinimumComparableSampleCount} required). OgaLandLord does not invent benchmarks when local sample coverage is inadequate.",
-                NegotiationGuidance = "Request recent utility/service-charge breakdowns and physically inspect comparable properties on nearby streets before committing.",
+                GroundedExplanation = $"There are not enough similar properties in {subject.Neighbourhood}, {subject.CityOrLga} yet ({activeComparables.Count} found; at least {rule.MinimumComparableSampleCount} needed) to give a reliable local price rating.",
+                NegotiationGuidance = "Ask for a clear breakdown of service charges and inspect similar homes on nearby streets before making payment.",
                 Comparables = comparables
             };
         }
@@ -540,30 +551,29 @@ public class DeterministicValuationEngine
         List<string> missing)
     {
         string basisLabel = basis == DataPriceBasis.AdvertisedAskingRent
-            ? "advertised asking rents (not confirmed completed lease transactions)"
+            ? "advertised asking prices"
             : basis == DataPriceBasis.VerifiedTransactionRent
-                ? "verified tenancy rent records"
-                : "a mix of advertised asking rents and verified tenancy records";
+                ? "verified tenancy rents"
+                : "verified tenancy rents and advertised listings";
 
         string sign = dev >= 0 ? $"+{dev:0.0}%" : $"{dev:0.0}%";
         string explanation =
-            $"This {s.Bedrooms}-bedroom {s.PropertyType} in {s.Neighbourhood}, {s.CityOrLga} has an annualised asking rent of ₦{askingAnnual:N0}, " +
-            $"which is classified as {cls} ({sign} relative to the comparable weighted median of ₦{median:N0}). " +
-            $"The estimated market range across {count} comparable properties in {scope} is ₦{low:N0} – ₦{high:N0} based on {basisLabel}. " +
-            $"Assessment confidence is {conf}." +
-            (missing.Count > 0 ? $" Note: {string.Join(", ", missing)} was not specified on this listing." : string.Empty);
+            $"This {s.Bedrooms}-bedroom home in {s.Neighbourhood}, {s.CityOrLga} is listed at ₦{askingAnnual:N0}/year, " +
+            $"which is rated {cls} ({sign} compared to the typical local rent of ₦{median:N0}/year). " +
+            $"Similar homes across {count} properties in {scope} typically rent between ₦{low:N0} and ₦{high:N0} based on {basisLabel}." +
+            (missing.Count > 0 ? $" Note: {string.Join(", ", missing)} was not listed." : string.Empty);
 
         string negotiation = cls switch
         {
             PriceClassification.Low =>
-                $"Asking rent is {Math.Abs(dev):0.0}% below the local benchmark (₦{median:N0}). Verify physical property condition, water/power infrastructure, service-charge exclusions, and agent/landlord authorisation carefully before paying.",
+                $"This rent is {Math.Abs(dev):0.0}% below the typical local price (₦{median:N0}). Inspect the property condition, water and power setup, service charges, and landlord/agent authority carefully before paying.",
             PriceClassification.Moderate =>
-                $"Asking rent sits within the expected market band (₦{low:N0} – ₦{high:N0}). Focus negotiation on total package cost (service charge, caution deposit, agency/legal fees) and multi-year rent stability.",
+                $"This rent sits comfortably within the typical local range (₦{low:N0} – ₦{high:N0}). Focus your discussion on total move-in costs (service charge, caution deposit, agency and legal fees).",
             PriceClassification.High =>
-                $"Asking rent is {dev:0.0}% above the comparable median of ₦{median:N0}. Ask what specific upgrades (newly built finish, 24hr power, serviced facilities, or larger floor area) justify the premium, or negotiate closer to ₦{high:N0}.",
+                $"This rent is {dev:0.0}% above the typical local rent of ₦{median:N0}. Ask what extras (new finishes, 24hr power, serviced facilities, or larger space) justify the higher price, or negotiate closer to ₦{high:N0}.",
             PriceClassification.VeryHigh =>
-                $"Asking rent is {dev:0.0}% above similar properties in {scope} (benchmark median ₦{median:N0}). Request clear justification for the significant premium and compare shortlisted alternatives priced within ₦{low:N0} – ₦{high:N0}.",
-            _ => "Verify property facilities and comparable options on the ground before committing."
+                $"This rent is {dev:0.0}% above similar homes nearby (typical rent ₦{median:N0}). Ask for a clear breakdown justifying the higher price and compare other options between ₦{low:N0} and ₦{high:N0}.",
+            _ => "Inspect the property and compare a few nearby options in person before paying."
         };
 
         return (explanation, negotiation);

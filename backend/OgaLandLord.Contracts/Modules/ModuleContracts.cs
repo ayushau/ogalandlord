@@ -276,7 +276,21 @@ public record TenantStartLandlordChatRequest(
     string? InitialMessage = null);
 
 public record TenantJoinPropertyChatRoomRequest(
-    Guid TenancyId);
+    Guid TenancyId,
+    string Scope = "Portfolio"); // Portfolio (all properties under same landlord) | Property (same building)
+
+public record TenantStartPeerChatRequest(
+    Guid TenancyId,
+    Guid TargetTenantUserId,
+    string? InitialMessage = null);
+
+public record LandlordStartTenantChatRequest(
+    Guid TenancyId,
+    string? Subject = null,
+    string? InitialMessage = null);
+
+public record LandlordJoinCommunityChatRoomRequest(
+    Guid? PropertyId = null); // null = All-Properties Portfolio Chat Room; PropertyId = Specific Building Chat Room
 
 public record UpdateRuntimeSettingsRequest(
     string EnvironmentMode, // Development | Live
@@ -286,7 +300,19 @@ public record UpdateRuntimeSettingsRequest(
     string? FlutterwaveLivePublicKey = null,
     string? FlutterwaveLiveSecretKey = null,
     string? FlutterwaveLiveWebhookHash = null,
-    string? PaymentCallbackUrl = null);
+    string? PaymentCallbackUrl = null,
+    string? GooglePlayStoreUrl = null,
+    string? AppleAppStoreUrl = null);
+
+public record UpdateMobileAppLinksRequest(
+    string GooglePlayStoreUrl,
+    string AppleAppStoreUrl);
+
+public record DeactivateTenancyInvitationRequest(
+    string? Reason = null);
+
+public record RegenerateTenancyInvitationRequest(
+    string? Reason = null);
 
 public record SwitchEnvironmentModeRequest(
     string EnvironmentMode); // Development | Live
@@ -316,6 +342,17 @@ public record CreateTenantInvitationRequest(
 
 public record AcceptTenantInvitationRequest(
     string InvitationToken);
+
+public record PreviewTenantInvitationRequest(
+    string InvitationToken);
+
+public record ToggleTenancyDocumentShareRequest(
+    bool IsSharedWithTenant);
+
+public record UpdateUnitPhotoRequest(
+    string? Caption = null,
+    bool? MakePrimary = null,
+    int? MoveDirection = null); // -1 = earlier, +1 = later
 
 public record RenewTenancyRequest(
     DateTime NewStartDateUtc,
@@ -432,9 +469,20 @@ public record CreateConversationRequest(
     Guid? ListingId = null,
     string? InitialMessage = null);
 
+public record ChatAttachmentUploadInput(
+    Guid? StorageFileId,
+    string ObjectKey,
+    string FileName,
+    string ContentType);
+
 public record SendMessageRequest(
-    string Body,
-    List<string>? AttachmentUrls = null);
+    string? Body,
+    List<string>? AttachmentUrls = null,
+    List<ChatAttachmentUploadInput>? Attachments = null);
+
+public record TypingStatusRequest(
+    bool IsTyping,
+    string? SenderName = null);
 
 public record CreateAnnouncementRequest(
     string Title,
@@ -624,11 +672,13 @@ public record UpdatePlatformAiSettingsRequest(
     decimal? TenantPricePerCreditNgn = null,
     decimal? TenantMinCreditPurchase = null,
     string? LandlordAiProvider = null,
-    string? LandlordAiModel = null);
+    string? LandlordAiModel = null,
+    decimal? TenantAiProfitMarginPercent = null);
 
 public record UpdateTenantAiCreditPricingRequest(
     decimal PricePerCreditNgn,
-    decimal MinCreditPurchase = 10m);
+    decimal MinCreditPurchase = 10m,
+    decimal? ProfitMarginPercent = null);
 
 // --- Admin Config ---
 public record UpdateValuationRulesRequest(

@@ -35,6 +35,64 @@ public record AssistantRecommendedAdDto(
     int MatchScorePercent,
     IReadOnlyList<string> Facilities);
 
+public sealed record RephrasedTenantSearchPrompt(
+    string OriginalQuery,
+    string RephrasedPrompt,
+    string PortalSearchKeywords,
+    string? State,
+    string? CityOrArea,
+    string? SubAreaOrRoad,
+    string? EstateName,
+    string? EstateStem,
+    int? ExactBedrooms,
+    int? MinBedrooms,
+    int? MaxBedrooms,
+    string? PropertyCategory, // Duplex | FlatApartment | StudioSelfContain | Bungalow | CommercialPremises
+    string? PropertySubtype,
+    decimal? MinBudgetNgn,
+    decimal? MaxBudgetNgn,
+    string RentFrequency, // Annual | Monthly | ShortLet
+    IReadOnlyList<string> RequiredAmenities,
+    bool IsRentFairnessQuestion = false,
+    int PromptTokensUsed = 0,
+    int CompletionTokensUsed = 0)
+{
+    public string DescribeCriteriaSummary()
+    {
+        var parts = new List<string>();
+        if (ExactBedrooms.HasValue) parts.Add($"{ExactBedrooms}-Bedroom");
+        else if (MinBedrooms.HasValue && MaxBedrooms.HasValue) parts.Add($"{MinBedrooms}–{MaxBedrooms} Bedroom");
+        else if (MinBedrooms.HasValue) parts.Add($"{MinBedrooms}+ Bedroom");
+
+        if (!string.IsNullOrWhiteSpace(PropertySubtype))
+            parts.Add(PropertySubtype);
+        else if (!string.IsNullOrWhiteSpace(PropertyCategory))
+            parts.Add(PropertyCategory == "FlatApartment" ? "Flat / Apartment" : PropertyCategory);
+        else
+            parts.Add("Rental Home");
+
+        var locParts = new[] { EstateName, SubAreaOrRoad, CityOrArea, State }
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (locParts.Length > 0)
+            parts.Add($"in {string.Join(", ", locParts)}");
+
+        string freqLabel = RentFrequency == "Monthly" ? "/month" : RentFrequency == "ShortLet" ? "/night" : "/annum";
+        if (MinBudgetNgn.HasValue && MaxBudgetNgn.HasValue)
+            parts.Add($"(₦{MinBudgetNgn.Value:N0} – ₦{MaxBudgetNgn.Value:N0}{freqLabel})");
+        else if (MaxBudgetNgn.HasValue)
+            parts.Add($"(≤ ₦{MaxBudgetNgn.Value:N0}{freqLabel})");
+        else if (MinBudgetNgn.HasValue)
+            parts.Add($"(≥ ₦{MinBudgetNgn.Value:N0}{freqLabel})");
+
+        if (RequiredAmenities.Count > 0)
+            parts.Add($"with {string.Join(", ", RequiredAmenities)}");
+
+        return string.Join(" ", parts);
+    }
+}
+
 public record AiChartPointDto(
     string Label,
     decimal Value,
@@ -64,7 +122,8 @@ public record AIChatResponseDto(
     string? DeterministicDirectAnswer = null,
     string? ResponseStyle = null,
     IReadOnlyList<AiAssistantChartDto>? Charts = null,
-    IReadOnlyList<string>? FollowUpPrompts = null);
+    IReadOnlyList<string>? FollowUpPrompts = null,
+    bool WebSearchEnabled = false);
 
 public record ResolvedPlatformAiSettings(
     string ActiveAiProvider,
@@ -80,7 +139,8 @@ public record ResolvedPlatformAiSettings(
     decimal TenantMinCreditPurchase = AiCreditCalculator.DefaultMinCreditPurchase,
     string LandlordAiProvider = "OpenAI",
     string LandlordAiModel = "gpt-5-nano",
-    string LandlordSelectionKey = "openai:gpt-5-nano");
+    string LandlordSelectionKey = "openai:gpt-5-nano",
+    decimal TenantAiProfitMarginPercent = AiCreditCalculator.DefaultTenantProfitMarginPercent);
 
 public record PropertyComparisonItemDto(
     Guid ListingId,
@@ -271,12 +331,12 @@ public class GroundedAIOrchestrator
         var compSynth = await TrySynthesiseWithActiveLlmAsync(
             aiSettings,
             "PropertyComparison",
-            "Provide a concise, objective comparison of these shortlisted Nigerian rental properties based strictly on the provided deterministic valuation benchmarks.",
-            $"{summary}\n\nDetailed Evidence:\n{string.Join("\n", tradeOffs)}",
+            "Compare these shortlisted Nigerian rental homes in warm, simple, everyday English using only the numbers below. Never use technical jargon or the word 'deterministic'.",
+            $"{summary}\n\nProperty Details:\n{string.Join("\n", tradeOffs)}",
             ct);
         if (!string.IsNullOrWhiteSpace(compSynth.Content))
         {
-            summary = compSynth.Content;
+            summary = CleanUserFacingAiText(compSynth.Content);
             compModel = compSynth.Model ?? aiSettings.SelectionKey;
             compPromptTok = compSynth.PromptTokens;
             compCompletionTok = compSynth.CompletionTokens;
@@ -342,6 +402,9 @@ public class GroundedAIOrchestrator
         decimal minCredits = rt?.TenantMinCreditPurchase > 0m
             ? rt.TenantMinCreditPurchase
             : AiCreditCalculator.DefaultMinCreditPurchase;
+        decimal profitMarginPct = rt?.TenantAiProfitMarginPercent > 0m
+            ? rt.TenantAiProfitMarginPercent
+            : AiCreditCalculator.DefaultTenantProfitMarginPercent;
 
         string llProv = rt is not null && !string.IsNullOrWhiteSpace(rt.LandlordAiProvider)
             ? (string.Equals(rt.LandlordAiProvider, "Ollama", StringComparison.OrdinalIgnoreCase) ? "Ollama" : "OpenAI")
@@ -374,7 +437,8 @@ public class GroundedAIOrchestrator
                 minCredits,
                 llProv,
                 llMdl,
-                llSel);
+                llSel,
+                profitMarginPct);
         }
 
         var defaultDbModel = await db.AIModels.AsNoTracking()
@@ -391,14 +455,16 @@ public class GroundedAIOrchestrator
             return new ResolvedPlatformAiSettings(
                 prov, mdl, isOl ? $"ollama:{mdl}" : $"openai:{mdl}", cfgFx,
                 TenantPricePerCreditNgn: creditPrice, TenantMinCreditPurchase: minCredits,
-                LandlordAiProvider: llProv, LandlordAiModel: llMdl, LandlordSelectionKey: llSel);
+                LandlordAiProvider: llProv, LandlordAiModel: llMdl, LandlordSelectionKey: llSel,
+                TenantAiProfitMarginPercent: profitMarginPct);
         }
 
         string fallbackCfgModel = NormalizeModelIdentifier(config?["OpenAI:Model"] ?? "gpt-4o-mini", "OpenAI");
         return new ResolvedPlatformAiSettings(
             "OpenAI", fallbackCfgModel, $"openai:{fallbackCfgModel}", cfgFx,
             TenantPricePerCreditNgn: creditPrice, TenantMinCreditPurchase: minCredits,
-            LandlordAiProvider: llProv, LandlordAiModel: llMdl, LandlordSelectionKey: llSel);
+            LandlordAiProvider: llProv, LandlordAiModel: llMdl, LandlordSelectionKey: llSel,
+            TenantAiProfitMarginPercent: profitMarginPct);
     }
 
     private static string NormalizeModelIdentifier(string raw, string provider)
@@ -431,7 +497,8 @@ public class GroundedAIOrchestrator
         IReadOnlyList<AssistantRecommendedAdDto>? liveScrapedAds = null,
         bool bypassPaidHouseHuntingCheck = false,
         int extraPromptTokens = 0,
-        int extraCompletionTokens = 0)
+        int extraCompletionTokens = 0,
+        RephrasedTenantSearchPrompt? preParsedPrompt = null)
     {
         var sw = Stopwatch.StartNew();
         var (cleanMsg, flagged) = SanitiseUntrustedInput(req.Message, userId);
@@ -471,11 +538,30 @@ public class GroundedAIOrchestrator
                 SelectionKey = aiSettings.LandlordSelectionKey
             };
 
-            // 1A. Compute deterministic direct answer & optional charts from authoritative portfolio + anonymized peer records first
-            var detOutcome = await BuildLandlordDeterministicOutcomeAsync(
-                orgId.Value, cleanMsg, req.History, req.IncludeCharts, executedTools, ct);
+            bool landlordSupportsWeb = AiModelPricingCatalog.SupportsWebBrowsing(
+                landlordAiSettings.ActiveAiProvider,
+                landlordAiSettings.ActiveAiModel);
 
-            // 1B. Execute tool-calling LLM loop (defaulting to Admin's Landlord AI setting: OpenAI gpt-5-nano)
+            if (landlordSupportsWeb && liveScrapedAds is { Count: > 0 })
+            {
+                executedTools.Add("search_live_portal_connectors");
+            }
+
+            // 1A. Compute deterministic direct answer & optional charts:
+            // - When Landlord model supports web: includes both OgaLandLord DB + external portal/web market comparables.
+            // - When Landlord model does NOT support web: uses OgaLandLord database ONLY.
+            var detOutcome = await BuildLandlordDeterministicOutcomeAsync(
+                orgId.Value,
+                cleanMsg,
+                req.History,
+                req.IncludeCharts,
+                landlordSupportsWeb,
+                landlordSupportsWeb ? liveScrapedAds : null,
+                executedTools,
+                ct);
+
+            // 1B. Execute tool-calling LLM loop (with OpenAI web_search + external market tools when model supports web;
+            //     otherwise strictly OgaLandLord database tools only)
             var toolAgentReply = await TryRunLandlordToolCallingAgentAsync(
                 landlordAiSettings,
                 orgId.Value,
@@ -483,20 +569,22 @@ public class GroundedAIOrchestrator
                 responseStyle,
                 detOutcome.DirectAnswerMarkdown,
                 req.History,
+                landlordSupportsWeb,
+                landlordSupportsWeb ? liveScrapedAds : null,
                 executedTools,
                 ct);
 
             string composedReply;
             string resolvedMdl;
-            int? loggedPTok = null;
-            int? loggedCTok = null;
+            int? loggedPTok = extraPromptTokens > 0 ? extraPromptTokens : null;
+            int? loggedCTok = extraCompletionTokens > 0 ? extraCompletionTokens : null;
             var mergedFollowUps = new List<string>();
 
             if (!string.IsNullOrWhiteSpace(toolAgentReply.Content))
             {
                 resolvedMdl = toolAgentReply.Model ?? landlordAiSettings.SelectionKey;
-                loggedPTok = toolAgentReply.PromptTokens;
-                loggedCTok = toolAgentReply.CompletionTokens;
+                loggedPTok = (toolAgentReply.PromptTokens ?? 0) + Math.Max(0, extraPromptTokens);
+                loggedCTok = (toolAgentReply.CompletionTokens ?? 0) + Math.Max(0, extraCompletionTokens);
 
                 var (cleanedLlmBody, llmFollowUps) = ExtractAndStripFollowUpPrompts(toolAgentReply.Content);
                 mergedFollowUps.AddRange(llmFollowUps);
@@ -507,8 +595,12 @@ public class GroundedAIOrchestrator
                                            cleanMsg.Contains("benchmark", StringComparison.OrdinalIgnoreCase) ||
                                            cleanMsg.Contains("other landlord", StringComparison.OrdinalIgnoreCase) ||
                                            cleanMsg.Contains("peer", StringComparison.OrdinalIgnoreCase) ||
+                                           cleanMsg.Contains("market", StringComparison.OrdinalIgnoreCase) ||
+                                           cleanMsg.Contains("compare", StringComparison.OrdinalIgnoreCase) ||
                                            executedTools.Contains("evaluate_unit_market_rent") ||
-                                           executedTools.Contains("compare_with_anonymized_peer_landlords");
+                                           executedTools.Contains("compare_with_anonymized_peer_landlords") ||
+                                           executedTools.Contains("compare_external_web_market_rentals") ||
+                                           executedTools.Contains("web_search");
                     composedReply = isBenchmarkOnly && !string.IsNullOrWhiteSpace(cleanedLlmBody)
                         ? $"{detOutcome.DirectAnswerMarkdown}\n\n{cleanedLlmBody}"
                         : detOutcome.DirectAnswerMarkdown;
@@ -517,7 +609,7 @@ public class GroundedAIOrchestrator
                 {
                     string analysisHeader = cleanedLlmBody.StartsWith("#", StringComparison.Ordinal)
                         ? string.Empty
-                        : "### AI Portfolio Analysis & Recommendations\n";
+                        : "### Key Takeaways & Next Steps\n";
                     composedReply = string.IsNullOrWhiteSpace(cleanedLlmBody)
                         ? $"{detOutcome.DirectAnswerMarkdown}\n\n{detOutcome.AnalysisMarkdown}"
                         : $"{detOutcome.DirectAnswerMarkdown}\n\n{analysisHeader}{cleanedLlmBody}";
@@ -525,15 +617,23 @@ public class GroundedAIOrchestrator
             }
             else
             {
-                resolvedMdl = "ogl-deterministic-grounded-v2";
+                resolvedMdl = landlordSupportsWeb
+                    ? $"{landlordAiSettings.SelectionKey} (ogl-deterministic-grounded-v2)"
+                    : "ogl-deterministic-grounded-v2";
                 composedReply = responseStyle == "simple"
                     ? detOutcome.DirectAnswerMarkdown
                     : $"{detOutcome.DirectAnswerMarkdown}\n\n{detOutcome.AnalysisMarkdown}";
             }
 
-            var safeLlmFollowUps = FilterSafeLandlordFollowUps(mergedFollowUps);
+            composedReply = CleanUserFacingAiText(composedReply);
+
+            var safeLlmFollowUps = FilterLandlordFollowUps(mergedFollowUps, allowExternalMarketComparison: landlordSupportsWeb);
             safeLlmFollowUps.AddRange(detOutcome.FollowUpPrompts);
             var finalLandlordFollowUps = FinaliseFollowUpPrompts(safeLlmFollowUps, cleanMsg);
+
+            string landlordDisclaimer = landlordSupportsWeb
+                ? "Based on your property records, similar rentals on OgaLandLord, and public rental listings (other landlords' identities are always kept private)."
+                : "Based on your property records and similar rentals on OgaLandLord (other landlords' identities are always kept private).";
 
             sw.Stop();
             await LogAiInteractionAsync(
@@ -547,11 +647,12 @@ public class GroundedAIOrchestrator
                 resolvedMdl,
                 true,
                 executedTools.Distinct().ToList(),
-                "Grounded in your live portfolio data and anonymized aggregate peer-landlord benchmarks on OgaLandLord (peer identities are never disclosed).",
+                landlordDisclaimer,
                 DeterministicDirectAnswer: detOutcome.DirectAnswerMarkdown,
                 ResponseStyle: responseStyle,
                 Charts: req.IncludeCharts ? detOutcome.Charts : null,
-                FollowUpPrompts: finalLandlordFollowUps);
+                FollowUpPrompts: finalLandlordFollowUps,
+                WebSearchEnabled: landlordSupportsWeb);
         }
 
         // =====================================================================
@@ -579,12 +680,12 @@ public class GroundedAIOrchestrator
                     .Where(o => o.TenancyId == activeTenancy.Id && o.BalanceAmount > 0m)
                     .SumAsync(o => (decimal?)o.BalanceAmount, ct) ?? 0m;
 
-                evidenceBuilder.AppendLine("### Your Tenancy & Agreement Guidance");
-                evidenceBuilder.AppendLine($"- **Current Tenancy Term**: {activeTenancy.StartDateUtc:dd MMM yyyy} to {activeTenancy.EndDateUtc:dd MMM yyyy} (Term v{activeTenancy.CurrentTermVersion})");
-                evidenceBuilder.AppendLine($"- **Contracted Rent**: ₦{activeTenancy.RentAmount:N2} ({activeTenancy.RentFrequency}) | **Service Charge**: ₦{activeTenancy.ServiceChargeAmount:N2}");
-                evidenceBuilder.AppendLine($"- **Outstanding Balance**: ₦{balance:N2} *(settled directly with your landlord off-platform)*");
+                evidenceBuilder.AppendLine("### Your Tenancy Summary");
+                evidenceBuilder.AppendLine($"- **Current Lease Period**: {activeTenancy.StartDateUtc:dd MMM yyyy} to {activeTenancy.EndDateUtc:dd MMM yyyy}");
+                evidenceBuilder.AppendLine($"- **Rent**: ₦{activeTenancy.RentAmount:N2} ({activeTenancy.RentFrequency}) · **Service Charge**: ₦{activeTenancy.ServiceChargeAmount:N2}");
+                evidenceBuilder.AppendLine($"- **Open Balance**: ₦{balance:N2} *(paid directly to your landlord)*");
             }
-            evidenceBuilder.AppendLine("- **Clause Guidance**: Rent covers exclusive use of the demised unit; service charges cover shared security, waste, water treatment, and common lighting; caution deposits are refundable at exit less documented damage beyond fair wear and tear.");
+            evidenceBuilder.AppendLine("- **Helpful Guide**: Your base rent covers your apartment; the service charge covers shared estate needs like security, waste disposal, water treatment, and common lighting; your caution deposit is refundable when moving out if there is no damage beyond normal wear and tear.");
 
             string groundedLeaseText = evidenceBuilder.ToString();
             string leaseModel = "ogl-deterministic-grounded-v2";
@@ -594,10 +695,14 @@ public class GroundedAIOrchestrator
             var leaseSynth = await TrySynthesiseWithActiveLlmAsync(aiSettings, domain, cleanMsg, groundedLeaseText, ct);
             if (!string.IsNullOrWhiteSpace(leaseSynth.Content))
             {
-                groundedLeaseText = leaseSynth.Content;
+                groundedLeaseText = CleanUserFacingAiText(leaseSynth.Content);
                 leaseModel = leaseSynth.Model ?? aiSettings.SelectionKey;
                 leasePTok = leaseSynth.PromptTokens;
                 leaseCTok = leaseSynth.CompletionTokens;
+            }
+            else
+            {
+                groundedLeaseText = CleanUserFacingAiText(groundedLeaseText);
             }
 
             sw.Stop();
@@ -634,32 +739,46 @@ public class GroundedAIOrchestrator
         }
 
         // =====================================================================
-        // 3. TENANT HOUSE-HUNTING AI ASSISTANT (AI CREDITS GATE + TOOLS)
+        // 3. TENANT HOUSE-HUNTING AI ASSISTANT (GPT-5-NANO REPHRASER + STRICT FILTERS)
         // =====================================================================
         if (!bypassPaidHouseHuntingCheck)
         {
             await EnsureTenantHasPositiveCreditsAsync(userId, ct);
         }
 
+        // Invoke gpt-5-nano to rephrase the tenant's raw question into a clean search prompt & capture all tokens
+        bool nanoCalledHere = preParsedPrompt is null;
+        var activeSearchPrompt = preParsedPrompt ?? await RephraseTenantSearchWithNanoAsync(cleanMsg, req.State, req.History, ct);
+        int nanoPTok = nanoCalledHere ? activeSearchPrompt.PromptTokensUsed : 0;
+        int nanoCTok = nanoCalledHere ? activeSearchPrompt.CompletionTokensUsed : 0;
+        string? effectiveLockedState = !string.IsNullOrWhiteSpace(req.State) && !string.Equals(req.State.Trim(), "ALL", StringComparison.OrdinalIgnoreCase)
+            ? NormalizeNigerianStateName(req.State)
+            : activeSearchPrompt.State;
+
         var recommendedAds = new List<AssistantRecommendedAdDto>();
         if (liveScrapedAds is { Count: > 0 })
         {
-            executedTools.Add("search_live_portal_connectors");
-            recommendedAds.AddRange(liveScrapedAds);
+            var strictlyVerifiedLiveAds = FilterRecommendedAdsStrictly(liveScrapedAds, activeSearchPrompt);
+            if (strictlyVerifiedLiveAds.Count > 0)
+            {
+                executedTools.Add("search_live_portal_connectors");
+                recommendedAds.AddRange(strictlyVerifiedLiveAds);
+            }
         }
 
         var hhAgentReply = await TryRunTenantHouseHuntingToolAgentAsync(
-            aiSettings, userId, cleanMsg, req.State, req.History, executedTools, recommendedAds, ct);
+            aiSettings, userId, cleanMsg, effectiveLockedState, activeSearchPrompt, req.History, executedTools, recommendedAds, ct);
 
         if (!string.IsNullOrWhiteSpace(hhAgentReply.Content))
         {
             sw.Stop();
             string resolvedHhMdl = hhAgentReply.Model ?? aiSettings.SelectionKey;
-            var dedupedAds = DeduplicateRecommendedAds(recommendedAds);
-            var (cleanedHhReply, llmHhFollowUps) = ExtractAndStripFollowUpPrompts(hhAgentReply.Content);
-            var hhFollowUps = BuildTenantHouseHuntingFollowUpPrompts(cleanMsg, req.State, dedupedAds, llmHhFollowUps);
-            int combinedPTok = (hhAgentReply.PromptTokens ?? 0) + Math.Max(0, extraPromptTokens);
-            int combinedCTok = (hhAgentReply.CompletionTokens ?? 0) + Math.Max(0, extraCompletionTokens);
+            var dedupedAds = DeduplicateRecommendedAds(FilterRecommendedAdsStrictly(recommendedAds, activeSearchPrompt));
+            var (rawHhReply, llmHhFollowUps) = ExtractAndStripFollowUpPrompts(hhAgentReply.Content);
+            string cleanedHhReply = CleanUserFacingAiText(rawHhReply);
+            var hhFollowUps = BuildTenantHouseHuntingFollowUpPrompts(cleanMsg, effectiveLockedState, dedupedAds, llmHhFollowUps);
+            int combinedPTok = (hhAgentReply.PromptTokens ?? 0) + Math.Max(0, extraPromptTokens) + nanoPTok;
+            int combinedCTok = (hhAgentReply.CompletionTokens ?? 0) + Math.Max(0, extraCompletionTokens) + nanoCTok;
 
             var hhTel = await LogAiInteractionAsync(
                 userId, null, "HouseHunting", string.Join(",", executedTools.Distinct()),
@@ -675,7 +794,7 @@ public class GroundedAIOrchestrator
                 resolvedHhMdl,
                 true,
                 executedTools.Distinct().ToList(),
-                "Grounded in verified OgaLandLord listings, live portal adverts, and neighbourhood comparable rent benchmarks. Always inspect physically before paying a landlord directly.",
+                "Based on verified OgaLandLord listings and local rental prices. Always inspect a property in person before paying.",
                 dedupedAds,
                 hhTel.CreditsUsed,
                 hhTel.CreditsBalanceAfter,
@@ -684,15 +803,17 @@ public class GroundedAIOrchestrator
                 FollowUpPrompts: hhFollowUps);
         }
 
-        // Deterministic House-Hunting Tool Fallback (when OpenAI/Ollama is offline)
-        string fallbackHhMarkdown = await ExecuteDeterministicTenantHouseHuntingFallbackAsync(
-            userId, cleanMsg, req.State, executedTools, recommendedAds, ct);
-        var finalFallbackAds = DeduplicateRecommendedAds(recommendedAds);
-        var fbFollowUps = BuildTenantHouseHuntingFollowUpPrompts(cleanMsg, req.State, finalFallbackAds, null);
+        // House-Hunting Fallback (when external AI provider is unavailable)
+        string fallbackHhMarkdown = CleanUserFacingAiText(await ExecuteDeterministicTenantHouseHuntingFallbackAsync(
+            userId, cleanMsg, effectiveLockedState, activeSearchPrompt, executedTools, recommendedAds, ct));
+        var finalFallbackAds = DeduplicateRecommendedAds(FilterRecommendedAdsStrictly(recommendedAds, activeSearchPrompt));
+        var fbFollowUps = BuildTenantHouseHuntingFollowUpPrompts(cleanMsg, effectiveLockedState, finalFallbackAds, null);
 
         sw.Stop();
-        int? fallbackPTok = extraPromptTokens > 0 ? extraPromptTokens + Math.Max(16, cleanMsg.Length / 4) : null;
-        int? fallbackCTok = extraCompletionTokens > 0 ? extraCompletionTokens + Math.Max(24, fallbackHhMarkdown.Length / 4) : null;
+        int totalExtraPTok = Math.Max(0, extraPromptTokens) + nanoPTok;
+        int totalExtraCTok = Math.Max(0, extraCompletionTokens) + nanoCTok;
+        int? fallbackPTok = totalExtraPTok > 0 ? totalExtraPTok + Math.Max(16, cleanMsg.Length / 4) : null;
+        int? fallbackCTok = totalExtraCTok > 0 ? totalExtraCTok + Math.Max(24, fallbackHhMarkdown.Length / 4) : null;
         var fbTel = await LogAiInteractionAsync(
             userId, null, "HouseHunting", string.Join(",", executedTools.Distinct()),
             cleanMsg, fallbackHhMarkdown, flagged, (int)sw.ElapsedMilliseconds,
@@ -704,7 +825,7 @@ public class GroundedAIOrchestrator
             "ogl-deterministic-grounded-v2",
             true,
             executedTools.Distinct().ToList(),
-            "Grounded in verified OgaLandLord listings, authorised portal adverts, and comparable market benchmarks.",
+            "Based on verified OgaLandLord listings and local rental prices. Always inspect a property in person before paying.",
             finalFallbackAds,
             fbTel.CreditsUsed,
             fbTel.CreditsBalanceAfter,
@@ -714,143 +835,173 @@ public class GroundedAIOrchestrator
     }
 
     // =========================================================================
-    // AUTHORISED LANDLORD PORTFOLIO AI TOOLS (8 TOOLS SCOPED TO ORGANISATION)
+    // AUTHORISED LANDLORD PORTFOLIO AI TOOLS (SCOPED TO ORGANISATION + OPTIONAL WEB TOOLS)
     // =========================================================================
-    private static object[] BuildLandlordToolDefinitions() =>
-    [
-        new
+    private static object[] BuildLandlordToolDefinitions(bool includeExternalWebTools = false)
+    {
+        var list = new List<object>
         {
-            type = "function",
-            function = new
+            new
             {
-                name = "get_landlord_portfolio_summary",
-                description = "Get high-level portfolio KPIs for this landlord: total properties, total/occupied/vacant apartments, occupancy rate %, contracted annual rent roll, potential vacant rent roll, tenancies expiring within 60 days, open maintenance count, and active subscription/AI quota.",
-                parameters = new { type = "object", properties = new { } }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "get_landlord_properties",
-                description = "Get all properties owned or managed by this landlord, including address, neighbourhood, state, amenities, total apartments, occupied apartments, and vacant apartments.",
-                parameters = new
+                type = "function",
+                function = new
                 {
-                    type = "object",
-                    properties = new
+                    name = "get_landlord_portfolio_summary",
+                    description = "Get high-level portfolio KPIs for this landlord: total properties, total/occupied/vacant apartments, occupancy rate %, contracted annual rent roll, potential vacant rent roll, tenancies expiring within 60 days, open maintenance count, and active subscription/AI quota.",
+                    parameters = new { type = "object", properties = new { } }
+                }
+            },
+            new
+            {
+                type = "function",
+                function = new
+                {
+                    name = "get_landlord_properties",
+                    description = "Get all properties owned or managed by this landlord, including address, neighbourhood, state, amenities, total apartments, occupied apartments, and vacant apartments.",
+                    parameters = new
                     {
-                        search = new { type = "string", description = "Optional property name, neighbourhood, or state filter." }
+                        type = "object",
+                        properties = new
+                        {
+                            search = new { type = "string", description = "Optional property name, neighbourhood, or state filter." }
+                        }
+                    }
+                }
+            },
+            new
+            {
+                type = "function",
+                function = new
+                {
+                    name = "get_landlord_apartments",
+                    description = "Get apartments/units across the landlord's properties, including bedroom/bathroom/toilet count, occupancy (Occupied or Vacant), current tenant, lease end date, standard rent, service charge, caution deposit, legal fee, other charges, and recurring utility bills.",
+                    parameters = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            propertyName = new { type = "string", description = "Optional property name filter." },
+                            occupancyFilter = new { type = "string", @enum = new[] { "all", "occupied", "vacant" }, description = "Filter by occupancy status." }
+                        }
+                    }
+                }
+            },
+            new
+            {
+                type = "function",
+                function = new
+                {
+                    name = "get_landlord_tenancies",
+                    description = "Get tenancies (ongoing and expired) across the landlord's portfolio, including tenant name, contact details, property & apartment, start and end dates, days remaining, rent amount, outstanding balance, and tenancy agreement upload/confirmation status.",
+                    parameters = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            statusFilter = new { type = "string", @enum = new[] { "all", "ongoing", "expired" }, description = "Filter tenancies by ongoing or expired status." }
+                        }
+                    }
+                }
+            },
+            new
+            {
+                type = "function",
+                function = new
+                {
+                    name = "get_landlord_tenants_directory",
+                    description = "Get all registered tenants and pending tenancy invitations across the landlord's portfolio, including phone, email, portal consent status, and invitation expiry.",
+                    parameters = new { type = "object", properties = new { } }
+                }
+            },
+            new
+            {
+                type = "function",
+                function = new
+                {
+                    name = "get_landlord_rent_and_arrears",
+                    description = "Get contracted annual rent roll, recorded off-platform payments, expenses, security deposits held, and unpaid rent obligations per tenant/apartment.",
+                    parameters = new { type = "object", properties = new { } }
+                }
+            },
+            new
+            {
+                type = "function",
+                function = new
+                {
+                    name = "get_landlord_maintenance_requests",
+                    description = "Get maintenance and repair requests submitted by tenants across the landlord's apartments, including ticket number, category, priority, safety-critical status, assigned technician, and repair cost.",
+                    parameters = new { type = "object", properties = new { } }
+                }
+            },
+            new
+            {
+                type = "function",
+                function = new
+                {
+                    name = "evaluate_unit_market_rent",
+                    description = includeExternalWebTools
+                        ? "Benchmark an apartment's asking rent against both OgaLandLord internal records and external Nigerian rental market comparables in the same state and neighbourhood."
+                        : "Benchmark an apartment's asking rent strictly against verified OgaLandLord internal database rentals in the same Nigerian state and neighbourhood.",
+                    parameters = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            state = new { type = "string", description = "Nigerian state, e.g. Lagos, FCT, Rivers." },
+                            neighbourhood = new { type = "string", description = "Neighbourhood or estate, e.g. Lekki Phase 1, Wuse 2." },
+                            bedrooms = new { type = "integer", description = "Number of bedrooms (1-10)." },
+                            annualRentNgn = new { type = "number", description = "Annual rent in Naira to benchmark." }
+                        },
+                        required = new[] { "state", "neighbourhood", "bedrooms", "annualRentNgn" }
+                    }
+                }
+            },
+            new
+            {
+                type = "function",
+                function = new
+                {
+                    name = "compare_with_anonymized_peer_landlords",
+                    description = "Compare this landlord's occupancy rate, annual rent, service charges, and caution deposits against strictly anonymized aggregate metrics from other landlords on OgaLandLord (peer landlord names, organisations, and property addresses are never disclosed).",
+                    parameters = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            state = new { type = "string", description = "Optional Nigerian state filter, e.g. Lagos, FCT, Rivers." },
+                            neighbourhood = new { type = "string", description = "Optional neighbourhood filter, e.g. Lekki Phase 1, Wuse 2." },
+                            bedrooms = new { type = "integer", description = "Optional bedroom count filter (1-10)." }
+                        }
                     }
                 }
             }
-        },
-        new
+        };
+
+        if (includeExternalWebTools)
         {
-            type = "function",
-            function = new
+            list.Add(new
             {
-                name = "get_landlord_apartments",
-                description = "Get apartments/units across the landlord's properties, including bedroom/bathroom/toilet count, occupancy (Occupied or Vacant), current tenant, lease end date, standard rent, service charge, caution deposit, legal fee, other charges, and recurring utility bills.",
-                parameters = new
+                type = "function",
+                function = new
                 {
-                    type = "object",
-                    properties = new
+                    name = "compare_external_web_market_rentals",
+                    description = "Compare this landlord's rents and unit specs against external Nigerian property portals and live web rental listings outside the OgaLandLord database (e.g. PrivateProperty.ng, Nigeria Property Centre, PropertyPro.ng, Jiji) for a target state, neighbourhood, and bedroom tier.",
+                    parameters = new
                     {
-                        propertyName = new { type = "string", description = "Optional property name filter." },
-                        occupancyFilter = new { type = "string", @enum = new[] { "all", "occupied", "vacant" }, description = "Filter by occupancy status." }
+                        type = "object",
+                        properties = new
+                        {
+                            state = new { type = "string", description = "Nigerian state, e.g. Lagos, FCT, Rivers." },
+                            neighbourhood = new { type = "string", description = "Optional neighbourhood or estate, e.g. Lekki Phase 1, Orchid, Wuse 2." },
+                            bedrooms = new { type = "integer", description = "Optional bedroom count filter (1-10)." }
+                        }
                     }
                 }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "get_landlord_tenancies",
-                description = "Get tenancies (ongoing and expired) across the landlord's portfolio, including tenant name, contact details, property & apartment, start and end dates, days remaining, rent amount, outstanding balance, and tenancy agreement upload/confirmation status.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        statusFilter = new { type = "string", @enum = new[] { "all", "ongoing", "expired" }, description = "Filter tenancies by ongoing or expired status." }
-                    }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "get_landlord_tenants_directory",
-                description = "Get all registered tenants and pending tenancy invitations across the landlord's portfolio, including phone, email, portal consent status, and invitation expiry.",
-                parameters = new { type = "object", properties = new { } }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "get_landlord_rent_and_arrears",
-                description = "Get contracted annual rent roll, recorded off-platform payments, expenses, security deposits held, and unpaid rent obligations per tenant/apartment.",
-                parameters = new { type = "object", properties = new { } }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "get_landlord_maintenance_requests",
-                description = "Get maintenance and repair requests submitted by tenants across the landlord's apartments, including ticket number, category, priority, safety-critical status, assigned technician, and repair cost.",
-                parameters = new { type = "object", properties = new { } }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "evaluate_unit_market_rent",
-                description = "Benchmark an apartment's asking rent against verified comparable market rentals in the same Nigerian state and neighbourhood.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        state = new { type = "string", description = "Nigerian state, e.g. Lagos, FCT, Rivers." },
-                        neighbourhood = new { type = "string", description = "Neighbourhood or estate, e.g. Lekki Phase 1, Wuse 2." },
-                        bedrooms = new { type = "integer", description = "Number of bedrooms (1-10)." },
-                        annualRentNgn = new { type = "number", description = "Annual rent in Naira to benchmark." }
-                    },
-                    required = new[] { "state", "neighbourhood", "bedrooms", "annualRentNgn" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "compare_with_anonymized_peer_landlords",
-                description = "Compare this landlord's occupancy rate, annual rent, service charges, and caution deposits against strictly anonymized aggregate metrics from other landlords on OgaLandLord (peer landlord names, organisations, and property addresses are never disclosed).",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        state = new { type = "string", description = "Optional Nigerian state filter, e.g. Lagos, FCT, Rivers." },
-                        neighbourhood = new { type = "string", description = "Optional neighbourhood filter, e.g. Lekki Phase 1, Wuse 2." },
-                        bedrooms = new { type = "integer", description = "Optional bedroom count filter (1-10)." }
-                    }
-                }
-            }
+            });
         }
-    ];
+
+        return list.ToArray();
+    }
 
     // =========================================================================
     // AUTHORISED PAID TENANT HOUSE-HUNTING AI TOOLS
@@ -917,35 +1068,71 @@ public class GroundedAIOrchestrator
         string responseStyle,
         string deterministicHeadline,
         IReadOnlyList<AiTestChatTurnDto>? history,
+        bool modelSupportsWeb,
+        IReadOnlyList<AssistantRecommendedAdDto>? liveScrapedAds,
         List<string> executedTools,
         CancellationToken ct)
     {
         string styleInstruction = responseStyle == "simple"
-            ? "RESPONSE MODE: SIMPLE. After calling the relevant portfolio tools, answer the landlord's question in 1–2 concise factual sentences only, without extra sections or commentary."
-            : "RESPONSE MODE: DETAILED ANALYSIS. A verified deterministic direct answer is already displayed right above your section: [" +
+            ? "RESPONSE MODE: SIMPLE. After checking the relevant portfolio and market tools, answer the landlord's question in 1–3 clear, friendly, everyday sentences without extra headings."
+            : "RESPONSE MODE: DETAILED. A summary is already shown right above your section: [" +
               deterministicHeadline.Replace("\n", " ") +
-              "]. After calling the relevant portfolio tools to inspect full unit/tenancy/financial details, DO NOT repeat that headline count verbatim at the top — instead, write a clear '### AI Portfolio Analysis & Recommendations' section analyzing revenue/occupancy impact, pricing or lease-renewal risks, and 2–3 concrete next actions grounded strictly in the tool outputs.";
+              "]. After checking the relevant tools, DO NOT repeat that summary verbatim at the top — instead, write a clear '### Key Takeaways & Next Steps' section explaining what the numbers mean for their rental income, how their pricing compares locally, any upcoming lease renewals, and 2–3 practical next steps in plain, everyday English.";
+
+        string webScopeInstruction = modelSupportsWeb
+            ? "EXTERNAL MARKET COMPARISON ENABLED: You have access to live web search (`web_search_preview`) and `compare_external_web_market_rentals`. " +
+              "Whenever the landlord asks to compare rents, service charges, caution deposits, occupancy, or local pricing, compare against both: " +
+              "(1) `compare_with_anonymized_peer_landlords` for other landlords on OgaLandLord, AND " +
+              "(2) `compare_external_web_market_rentals` and live web search (`web_search_preview`) for public Nigerian property listings outside OgaLandLord (e.g. PrivateProperty.ng, Nigeria Property Centre, PropertyPro.ng, Jiji) in the same area and bedroom size. " +
+              "Clearly separate 'Other Landlords on OgaLandLord' from 'Wider Market Listings', and include simple links `[Source](https://...)` when citing public listings. " +
+              "FOLLOW-UP SCOPE: Append '---FOLLOW_UPS---' followed by 3 short clickable follow-up questions written in natural plain English from the landlord's perspective."
+            : "LOCAL RECORDS MODE: Rely strictly on OgaLandLord tools (`get_landlord_*`, `compare_with_anonymized_peer_landlords`, `evaluate_unit_market_rent`) — never claim to browse external websites. " +
+              "FOLLOW-UP SCOPE: Append '---FOLLOW_UPS---' followed by 3 short clickable follow-up questions written in natural plain English from the landlord's perspective about their properties, tenants, rents, or other landlords on OgaLandLord.";
 
         string systemPrompt =
-            "You are the OgaLandLord AI Assistant for Nigerian landlords and estate managers. " +
-            "Maintain full multi-turn conversation continuity using the prior chat messages when the landlord asks follow-up questions (e.g. 'what about those units?', 'compare them with other landlords'). " +
-            "ALWAYS call the provided tools first to fetch live data from this landlord's portfolio or anonymized peer-landlord comparative benchmarks (`compare_with_anonymized_peer_landlords`, `evaluate_unit_market_rent`) before answering. " +
-            "PRIVACY RULE: When comparing with other landlords, rely strictly on anonymized aggregate metrics (medians, averages, occupancy percentages, sample counts) — NEVER disclose, guess, or mention any other landlord's name, organisation name, email, phone, or property street address. " +
-            "Never invent unit counts, rents, or tenant names — rely 100% on tool outputs. " +
-            "Speak in clear, helpful real-estate Markdown — NEVER mention internal function names, JSON, SQL, or database tables. " +
-            "Format all money in Nigerian Naira (₦). Note that OgaLandLord only processes platform subscriptions online; rent and tenancy charges are settled directly off-platform between tenant and landlord. " +
-            styleInstruction +
-            " Finally, at the very end of your response, append a delimiter line '---FOLLOW_UPS---' followed by 3 short, clickable follow-up prompts written strictly from the LANDLORD'S perspective to ask YOU next. " +
-            "STRICT FOLLOW-UP SCOPE: Every follow-up prompt MUST stay strictly within (1) this landlord's own portfolio data (properties, vacant/occupied apartments, tenancies, agreements, rent roll, arrears, maintenance) OR (2) anonymized comparative intelligence against other landlords' data on OgaLandLord (without disclosing other landlords' identities). " +
-            "NEVER generate follow-up questions that browse the internet, search external websites/portals/news, ask about government/macroeconomic news, or reference external web sources.";
+            "You are the OgaLandLord AI Assistant for Nigerian landlords and property managers. " +
+            "Keep conversation context across messages when the landlord asks follow-ups. " +
+            "Always call the provided tools first so every figure comes from real records. " +
+            "PRIVACY RULE: When comparing with other landlords on OgaLandLord, share only combined averages, typical rents, and occupancy rates — NEVER mention any other landlord's name, company, email, phone, or street address. " +
+            "Never invent unit counts, rents, or tenant names. " +
+            "TONE & PLAIN LANGUAGE RULE: Write in warm, clear, everyday English like a helpful property advisor — NEVER sound robotic or overly technical. NEVER use the word 'deterministic', and NEVER mention AI models, LLMs, tokens, prompts, function/tool names, databases, DBs, JSON, SQL, algorithms, outliers, quartiles, or SLAs. " +
+            "Format all money in Nigerian Naira (₦). Rent and tenancy charges are paid directly between tenant and landlord. " +
+            styleInstruction + " " +
+            webScopeInstruction;
 
+        if (modelSupportsWeb && !string.Equals(aiSettings.ActiveAiProvider, "Ollama", StringComparison.OrdinalIgnoreCase))
+        {
+            string? openAiKey = !string.IsNullOrWhiteSpace(_config["OpenAI:ApiKey"])
+                ? _config["OpenAI:ApiKey"]
+                : Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+            if (!string.IsNullOrWhiteSpace(openAiKey) && !openAiKey.StartsWith("YOUR_", StringComparison.OrdinalIgnoreCase))
+            {
+                var webTools = BuildLandlordToolDefinitions(includeExternalWebTools: true);
+                var webRes = await RunOpenAiResponsesWebAndToolLoopAsync(
+                    openAiKey,
+                    aiSettings.ActiveAiModel,
+                    systemPrompt,
+                    userQuestion,
+                    history,
+                    webTools,
+                    (fnName, fnArgs) => DispatchLandlordToolAsync(orgId, fnName, fnArgs, includeExternalWeb: true, liveScrapedAds, ct),
+                    executedTools,
+                    ct);
+                if (!string.IsNullOrWhiteSpace(webRes.Content))
+                {
+                    return webRes;
+                }
+            }
+        }
+
+        // Non-web model OR fallback when OpenAI Responses web_search is unavailable: strictly OgaLandLord database only
         return await RunMultiProviderToolAgentLoopAsync(
             aiSettings,
             systemPrompt,
             userQuestion,
             history,
-            BuildLandlordToolDefinitions(),
-            (fnName, fnArgs) => DispatchLandlordToolAsync(orgId, fnName, fnArgs, ct),
+            BuildLandlordToolDefinitions(includeExternalWebTools: false),
+            (fnName, fnArgs) => DispatchLandlordToolAsync(orgId, fnName, fnArgs, includeExternalWeb: false, null, ct),
             executedTools,
             ct);
     }
@@ -955,13 +1142,14 @@ public class GroundedAIOrchestrator
         Guid userId,
         string userQuestion,
         string? explicitState,
+        RephrasedTenantSearchPrompt activePrompt,
         IReadOnlyList<AiTestChatTurnDto>? history,
         List<string> executedTools,
         List<AssistantRecommendedAdDto> recommendedAds,
         CancellationToken ct)
     {
         string preloadedContext = recommendedAds.Count > 0
-            ? $" Live portal connector search already matched {recommendedAds.Count} verified external advert(s): " +
+            ? $" Live portal connector search already matched {recommendedAds.Count} strictly verified advert(s): " +
               JsonSerializer.Serialize(recommendedAds.Take(6).Select(a => new
               {
                   a.Title,
@@ -976,23 +1164,46 @@ public class GroundedAIOrchestrator
                   a.Facilities,
                   a.EvidenceUrl
               }))
-            : string.Empty;
+            : " Live portal connector search returned 0 exact matches for all combined filters so far; call `search_verified_and_external_rentals` to check OgaLandLord listings too.";
+
+        string lockedCriteriaContext =
+            $" LOCKED SEARCH CRITERIA: Summary=\"{activePrompt.DescribeCriteriaSummary()}\", " +
+            $"State=\"{activePrompt.State ?? "Any"}\", CityOrArea=\"{activePrompt.CityOrArea ?? "Any"}\", " +
+            $"SubAreaOrRoad=\"{activePrompt.SubAreaOrRoad ?? "Any"}\", Estate=\"{activePrompt.EstateName ?? "Any"}\", " +
+            $"ExactBedrooms={(activePrompt.ExactBedrooms?.ToString() ?? "Any")}, " +
+            $"PropertyType=\"{activePrompt.PropertySubtype ?? activePrompt.PropertyCategory ?? "Any"}\", " +
+            $"MaxBudgetNgn={(activePrompt.MaxBudgetNgn?.ToString("F0") ?? "None")}, " +
+            $"MinBudgetNgn={(activePrompt.MinBudgetNgn?.ToString("F0") ?? "None")}, " +
+            $"RentFrequency=\"{activePrompt.RentFrequency}\", " +
+            $"RequiredAmenities=[{string.Join(", ", activePrompt.RequiredAmenities)}].";
 
         string systemPrompt =
-            "You are the OgaLandLord Paid House-Hunting AI Assistant for prospective tenants in Nigeria. " +
-            "Use the provided tools to search verified listings, benchmark asking rents against neighbourhood medians, and review the tenant's saved alerts or shortlist. " +
-            "Ground every property recommendation, price, and summary strictly in tool outputs and any preloaded live portal matches — NEVER invent listings, prices, or URLs. " +
-            "Format amounts in Nigerian Naira (₦) and highlight standout property features, stated fees, and fair-rent verdicts. " +
-            "At the very end of your response, append '---FOLLOW_UPS---' followed by 3 short, clickable follow-up prompts written strictly from the TENANT'S perspective to ask YOU next (e.g., 'Only show newly built serviced options', 'Check if ₦4.5m is fair in Lekki Phase 1')." +
+            "You are the OgaLandLord House-Hunting Assistant helping tenants find great homes in Nigeria. " +
+            "Use the provided tools to find matching rentals, check whether asking rents are fair for the area, and review saved alerts or shortlisted homes. " +
+            "STRICT ANTI-HALLUCINATION & LOCATION LOCK RULE: " +
+            "1) Base every property recommendation, price, and detail strictly on real listings returned by the tools — NEVER invent listings, prices, or URLs. " +
+            "2) NEVER recommend, mention, or include any listing from another Nigerian state (for example, NEVER return Oyo, Abuja, Rivers, or Ogun listings when the target State is Lagos!). " +
+            "3) Strictly respect the exact bedroom count, house type (e.g. Duplex vs Flat/Apartment), estate/road/area, and maximum/minimum budget. " +
+            "4) If 0 listings match all exact criteria (e.g., none currently listed inside that exact estate under that exact budget), say so clearly and honestly in friendly, plain English and suggest practical adjustments within the SAME state and corridor (e.g. checking nearby estates on Orchid Road, Lekki or slightly adjusting budget) — NEVER pad the answer with properties from other states or wrong property types! " +
+            "TONE & PLAIN LANGUAGE RULE: Write in warm, friendly, everyday English — NEVER sound robotic or overly technical. NEVER use the word 'deterministic', and NEVER mention AI models, LLMs, gpt-5-nano, tokens, prompts, tools, connectors, databases, JSON, algorithms, or technical jargon. " +
+            "Format amounts in Nigerian Naira (₦) and highlight helpful property features, stated fees, and whether the rent is good value. " +
+            "At the very end of your response, append '---FOLLOW_UPS---' followed by 3 short, natural clickable follow-up questions from the tenant's perspective relevant to the locked state and area." +
+            lockedCriteriaContext +
             preloadedContext;
+
+        string enrichedUserPrompt =
+            !string.IsNullOrWhiteSpace(activePrompt.RephrasedPrompt) &&
+            !string.Equals(activePrompt.RephrasedPrompt.Trim(), userQuestion.Trim(), StringComparison.OrdinalIgnoreCase)
+                ? $"{activePrompt.RephrasedPrompt}\n(Tenant's original request: \"{userQuestion}\")"
+                : (string.IsNullOrWhiteSpace(explicitState) ? userQuestion : $"[Selected State: {explicitState}] {userQuestion}");
 
         return await RunMultiProviderToolAgentLoopAsync(
             aiSettings,
             systemPrompt,
-            string.IsNullOrWhiteSpace(explicitState) ? userQuestion : $"[Selected State: {explicitState}] {userQuestion}",
+            enrichedUserPrompt,
             history,
             BuildTenantHouseHuntingToolDefinitions(),
-            (fnName, fnArgs) => DispatchTenantHouseHuntingToolAsync(userId, fnName, fnArgs, explicitState, recommendedAds, ct),
+            (fnName, fnArgs) => DispatchTenantHouseHuntingToolAsync(userId, fnName, fnArgs, explicitState, activeSearchPrompt: activePrompt, recommendedAds, ct),
             executedTools,
             ct);
     }
@@ -1029,11 +1240,229 @@ public class GroundedAIOrchestrator
             return await RunOllamaToolAgentLoopAsync(aiSettings.ActiveAiModel, messages, tools, toolDispatcher, executedTools, ct);
         }
 
-        string? openAiKey = _config["OpenAI:ApiKey"] ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        string? openAiKey = !string.IsNullOrWhiteSpace(_config["OpenAI:ApiKey"])
+            ? _config["OpenAI:ApiKey"]
+            : Environment.GetEnvironmentVariable("OPENAI_API_KEY");
         if (string.IsNullOrWhiteSpace(openAiKey) || openAiKey.StartsWith("YOUR_", StringComparison.OrdinalIgnoreCase))
             return (null, null, null, null);
 
         return await RunOpenAiToolAgentLoopAsync(openAiKey, aiSettings.ActiveAiModel, messages, tools, toolDispatcher, executedTools, ct);
+    }
+
+    private async Task<(string? Content, string? Model, int? PromptTokens, int? CompletionTokens)> RunOpenAiResponsesWebAndToolLoopAsync(
+        string apiKey,
+        string requestedModel,
+        string systemPrompt,
+        string userQuestion,
+        IReadOnlyList<AiTestChatTurnDto>? history,
+        object[] chatCompletionFunctionTools,
+        Func<string, string, Task<string>> toolDispatcher,
+        List<string> executedTools,
+        CancellationToken ct)
+    {
+        try
+        {
+            // Convert Chat Completions function defs ({ type: "function", function: { name, description, parameters } })
+            // into OpenAI Responses API format ({ type: "function", name, description, parameters }) + web_search_preview
+            var responsesTools = new List<object>
+            {
+                new
+                {
+                    type = "web_search_preview",
+                    user_location = new { type = "approximate", country = "NG" }
+                }
+            };
+
+            foreach (var t in chatCompletionFunctionTools)
+            {
+                using var doc = JsonDocument.Parse(JsonSerializer.Serialize(t));
+                if (doc.RootElement.TryGetProperty("function", out var fnEl))
+                {
+                    string name = fnEl.GetProperty("name").GetString() ?? string.Empty;
+                    string desc = fnEl.TryGetProperty("description", out var dEl) ? (dEl.GetString() ?? string.Empty) : string.Empty;
+                    var parameters = fnEl.TryGetProperty("parameters", out var pEl)
+                        ? JsonSerializer.Deserialize<JsonElement>(pEl.GetRawText())
+                        : JsonSerializer.Deserialize<JsonElement>("{\"type\":\"object\",\"properties\":{}}");
+                    responsesTools.Add(new
+                    {
+                        type = "function",
+                        name,
+                        description = desc,
+                        parameters
+                    });
+                }
+            }
+
+            var initialInput = new List<object>();
+            if (history is { Count: > 0 })
+            {
+                foreach (var h in history.TakeLast(12))
+                {
+                    if (string.IsNullOrWhiteSpace(h.Content)) continue;
+                    string role = string.Equals(h.Role, "assistant", StringComparison.OrdinalIgnoreCase) ? "assistant" : "user";
+                    initialInput.Add(new { role, content = h.Content });
+                }
+            }
+            initialInput.Add(new { role = "user", content = userQuestion });
+
+            object currentInput = initialInput;
+            string? previousResponseId = null;
+            int totalPromptTok = 0;
+            int totalCompTok = 0;
+            string? resolvedModel = requestedModel;
+            var citedUrls = new List<(string Title, string Url)>();
+
+            for (int step = 0; step < 5; step++)
+            {
+                object reqPayload = previousResponseId is null
+                    ? new
+                    {
+                        model = requestedModel,
+                        instructions = systemPrompt,
+                        input = currentInput,
+                        tools = responsesTools,
+                        tool_choice = "auto"
+                    }
+                    : new
+                    {
+                        model = requestedModel,
+                        previous_response_id = previousResponseId,
+                        input = currentInput,
+                        tools = responsesTools,
+                        tool_choice = "auto"
+                    };
+
+                using var httpReq = new HttpRequestMessage(HttpMethod.Post, "https://api.openai.com/v1/responses");
+                httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+                httpReq.Content = new StringContent(JsonSerializer.Serialize(reqPayload), Encoding.UTF8, "application/json");
+
+                using var resp = await _http.SendAsync(httpReq, ct);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    return (null, null, null, null);
+                }
+
+                using var respDoc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+                var root = respDoc.RootElement;
+
+                if (root.TryGetProperty("id", out var idEl))
+                    previousResponseId = idEl.GetString();
+                if (root.TryGetProperty("model", out var mEl))
+                    resolvedModel = mEl.GetString();
+                if (root.TryGetProperty("usage", out var uEl))
+                {
+                    if (uEl.TryGetProperty("input_tokens", out var it)) totalPromptTok += it.GetInt32();
+                    if (uEl.TryGetProperty("output_tokens", out var ot)) totalCompTok += ot.GetInt32();
+                }
+
+                var pendingFunctionOutputs = new List<object>();
+                var textBuilder = new StringBuilder();
+
+                if (root.TryGetProperty("output", out var outputArr) && outputArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in outputArr.EnumerateArray())
+                    {
+                        string itemType = item.TryGetProperty("type", out var tpEl) ? (tpEl.GetString() ?? string.Empty) : string.Empty;
+
+                        if (string.Equals(itemType, "web_search_call", StringComparison.OrdinalIgnoreCase))
+                        {
+                            executedTools.Add("web_search");
+                        }
+                        else if (string.Equals(itemType, "function_call", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string callId = item.TryGetProperty("call_id", out var cidEl) ? (cidEl.GetString() ?? string.Empty) : string.Empty;
+                            string fnName = item.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? string.Empty) : string.Empty;
+                            string fnArgs = item.TryGetProperty("arguments", out var aEl) ? (aEl.GetString() ?? "{}") : "{}";
+
+                            executedTools.Add(fnName);
+                            string toolOut = await toolDispatcher(fnName, fnArgs);
+                            pendingFunctionOutputs.Add(new
+                            {
+                                type = "function_call_output",
+                                call_id = callId,
+                                output = toolOut
+                            });
+                        }
+                        else if (string.Equals(itemType, "message", StringComparison.OrdinalIgnoreCase) &&
+                                 item.TryGetProperty("content", out var contentArr) &&
+                                 contentArr.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var cPart in contentArr.EnumerateArray())
+                            {
+                                if (cPart.TryGetProperty("text", out var txtEl) && txtEl.ValueKind == JsonValueKind.String)
+                                {
+                                    textBuilder.Append(txtEl.GetString());
+                                }
+                                if (cPart.TryGetProperty("annotations", out var annArr) && annArr.ValueKind == JsonValueKind.Array)
+                                {
+                                    foreach (var ann in annArr.EnumerateArray())
+                                    {
+                                        string annType = ann.TryGetProperty("type", out var atEl) ? (atEl.GetString() ?? string.Empty) : string.Empty;
+                                        if (string.Equals(annType, "url_citation", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            string? url = ann.TryGetProperty("url", out var urlEl) ? urlEl.GetString() : null;
+                                            string? title = ann.TryGetProperty("title", out var ttlEl) ? ttlEl.GetString() : null;
+                                            if (!string.IsNullOrWhiteSpace(url))
+                                            {
+                                                citedUrls.Add((string.IsNullOrWhiteSpace(title) ? url! : title!, url!));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (pendingFunctionOutputs.Count > 0)
+                {
+                    currentInput = pendingFunctionOutputs;
+                    continue;
+                }
+
+                string finalMarkdown = textBuilder.ToString().Trim();
+                if (string.IsNullOrWhiteSpace(finalMarkdown) &&
+                    root.TryGetProperty("output_text", out var outTxtEl) &&
+                    outTxtEl.ValueKind == JsonValueKind.String)
+                {
+                    finalMarkdown = outTxtEl.GetString()?.Trim() ?? string.Empty;
+                }
+
+                if (!string.IsNullOrWhiteSpace(finalMarkdown) && citedUrls.Count > 0)
+                {
+                    var missingCitations = citedUrls
+                        .GroupBy(c => c.Url, StringComparer.OrdinalIgnoreCase)
+                        .Select(g => g.First())
+                        .Where(c => !finalMarkdown.Contains(c.Url, StringComparison.OrdinalIgnoreCase))
+                        .Take(4)
+                        .ToList();
+
+                    if (missingCitations.Count > 0)
+                    {
+                        var citeBlock = new StringBuilder("\n\n**External Web Sources Consulted:**\n");
+                        foreach (var c in missingCitations)
+                        {
+                            citeBlock.AppendLine($"- [{c.Title}]({c.Url})");
+                        }
+
+                        int followIdx = finalMarkdown.IndexOf("---FOLLOW_UPS---", StringComparison.OrdinalIgnoreCase);
+                        finalMarkdown = followIdx >= 0
+                            ? finalMarkdown[..followIdx].TrimEnd() + citeBlock + "\n" + finalMarkdown[followIdx..]
+                            : finalMarkdown + citeBlock;
+                    }
+                }
+
+                return string.IsNullOrWhiteSpace(finalMarkdown)
+                    ? (null, null, null, null)
+                    : (finalMarkdown, resolvedModel, totalPromptTok, totalCompTok);
+            }
+
+            return (null, null, null, null);
+        }
+        catch
+        {
+            return (null, null, null, null);
+        }
     }
 
     private async Task<(string? Content, string? Model, int? PromptTokens, int? CompletionTokens)> RunOpenAiToolAgentLoopAsync(
@@ -1223,7 +1652,13 @@ public class GroundedAIOrchestrator
         }
     }
 
-    private async Task<string> DispatchLandlordToolAsync(Guid orgId, string toolName, string argsJson, CancellationToken ct)
+    private async Task<string> DispatchLandlordToolAsync(
+        Guid orgId,
+        string toolName,
+        string argsJson,
+        bool includeExternalWeb,
+        IReadOnlyList<AssistantRecommendedAdDto>? liveScrapedAds,
+        CancellationToken ct)
     {
         string? GetStringArg(string key)
         {
@@ -1271,12 +1706,20 @@ public class GroundedAIOrchestrator
                 GetStringArg("neighbourhood") ?? "Lekki Phase 1",
                 (int)(GetDecimalArg("bedrooms") ?? 2m),
                 GetDecimalArg("annualRentNgn") ?? 3500000m,
-                ct),
+                ct,
+                includeExternalMarketSources: includeExternalWeb),
             "compare_with_anonymized_peer_landlords" => await ExecuteAnonymizedPeerLandlordComparisonToolAsync(
                 orgId,
                 GetStringArg("state"),
                 GetStringArg("neighbourhood"),
                 GetDecimalArg("bedrooms") is { } b ? (int)b : null,
+                ct),
+            "compare_external_web_market_rentals" when includeExternalWeb => await ExecuteExternalWebMarketComparisonToolAsync(
+                orgId,
+                GetStringArg("state"),
+                GetStringArg("neighbourhood"),
+                GetDecimalArg("bedrooms") is { } eb ? (int)eb : null,
+                liveScrapedAds,
                 ct),
             _ => "{\"message\":\"No matching tool.\"}"
         };
@@ -1287,6 +1730,7 @@ public class GroundedAIOrchestrator
         string toolName,
         string argsJson,
         string? explicitState,
+        RephrasedTenantSearchPrompt activeSearchPrompt,
         List<AssistantRecommendedAdDto> recommendedAds,
         CancellationToken ct)
     {
@@ -1322,19 +1766,24 @@ public class GroundedAIOrchestrator
             return null;
         }
 
+        string? lockedState = !string.IsNullOrWhiteSpace(explicitState)
+            ? NormalizeNigerianStateName(explicitState)
+            : (activeSearchPrompt.State ?? (GetStringArg("state") is { } s ? NormalizeNigerianStateName(s) : null));
+
         return toolName switch
         {
             "search_verified_and_external_rentals" => await ExecuteTenantSearchRentalsToolAsync(
-                GetStringArg("query") ?? "",
-                GetStringArg("state") ?? explicitState,
-                GetDecimalArg("maxRentNgn"),
+                GetStringArg("query") ?? activeSearchPrompt.RephrasedPrompt,
+                lockedState,
+                activeSearchPrompt.MaxBudgetNgn ?? GetDecimalArg("maxRentNgn"),
+                activeSearchPrompt,
                 recommendedAds,
                 ct),
             "evaluate_fair_rent_benchmark" => await ExecuteEvaluateMarketRentToolAsync(
-                GetStringArg("state") ?? explicitState ?? "Lagos",
-                GetStringArg("neighbourhood") ?? "Lekki Phase 1",
-                (int)(GetDecimalArg("bedrooms") ?? 2m),
-                GetDecimalArg("askingRentNgn") ?? 3500000m,
+                lockedState ?? "Lagos",
+                GetStringArg("neighbourhood") ?? activeSearchPrompt.SubAreaOrRoad ?? activeSearchPrompt.CityOrArea ?? "Lekki Phase 1",
+                (int)(activeSearchPrompt.ExactBedrooms ?? activeSearchPrompt.MinBedrooms ?? GetDecimalArg("bedrooms") ?? 2m),
+                GetDecimalArg("askingRentNgn") ?? activeSearchPrompt.MaxBudgetNgn ?? 3500000m,
                 ct),
             "get_my_house_hunting_alerts_and_shortlist" => await ExecuteTenantAlertsAndShortlistToolAsync(userId, ct),
             _ => "{\"message\":\"No matching tool.\"}"
@@ -1418,7 +1867,8 @@ public class GroundedAIOrchestrator
         string neighbourhood,
         int bedrooms,
         decimal askingRentNgn,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool includeExternalMarketSources = true)
     {
         int beds = Math.Clamp(bedrooms <= 0 ? 2 : bedrooms, 1, 10);
         var val = await _valuationEngine.EvaluateAsync(new ValuationSubjectInput(
@@ -1436,13 +1886,16 @@ public class GroundedAIOrchestrator
             askingRentNgn,
             RentFrequency.Annual,
             null,
-            null), ct);
+            null), ct, includeExternalMarketSources);
 
         return JsonSerializer.Serialize(new
         {
             State = state,
             Neighbourhood = neighbourhood,
             Bedrooms = beds,
+            DataScope = includeExternalMarketSources
+                ? "OgaLandLord Database + External Nigerian Property Portals"
+                : "OgaLandLord Database Only",
             EvaluatedAnnualRentNgn = val.AskingRentAnnualised,
             Classification = val.Classification.ToString(),
             Confidence = val.Confidence.ToString(),
@@ -1453,6 +1906,176 @@ public class GroundedAIOrchestrator
             ComparableSampleCount = val.ComparableSampleCount,
             Explanation = val.GroundedExplanation,
             NegotiationGuidance = val.NegotiationGuidance
+        });
+    }
+
+    private sealed record ExternalMarketComparableSample(
+        string Title,
+        string PortalName,
+        string Location,
+        int Bedrooms,
+        decimal AnnualRentNgn,
+        string? EvidenceUrl);
+
+    private sealed record ExternalWebMarketBenchmarkStats(
+        int ExternalSampleCount,
+        string ScopeDescription,
+        IReadOnlyList<string> PortalSources,
+        decimal MyAvgAnnualRentNgn,
+        decimal ExternalMedianAnnualRentNgn,
+        decimal ExternalAvgAnnualRentNgn,
+        decimal ExternalMinAnnualRentNgn,
+        decimal ExternalMaxAnnualRentNgn,
+        IReadOnlyList<ExternalMarketComparableSample> TopSamples);
+
+    private async Task<ExternalWebMarketBenchmarkStats> ComputeExternalMarketComparisonStatsAsync(
+        Guid orgId,
+        string? stateFilter,
+        string? neighbourhoodFilter,
+        int? bedroomsFilter,
+        IReadOnlyList<AssistantRecommendedAdDto>? liveScrapedAds,
+        CancellationToken ct)
+    {
+        var myProps = await _db.Properties.AsNoTracking()
+            .Where(p => p.OrganisationId == orgId && !p.IsDeleted)
+            .ToListAsync(ct);
+        var myPropIds = myProps.Select(p => p.Id).ToList();
+        var myUnits = myPropIds.Count == 0
+            ? new List<OgaLandLord.Domain.Modules.Properties.Unit>()
+            : await _db.Units.AsNoTracking()
+                .Where(u => u.OrganisationId == orgId && !u.IsDeleted && u.IsEnabled && myPropIds.Contains(u.PropertyId))
+                .ToListAsync(ct);
+
+        string effectiveState = !string.IsNullOrWhiteSpace(stateFilter)
+            ? stateFilter.Trim()
+            : (myProps.FirstOrDefault()?.State ?? "Lagos");
+
+        string? effectiveArea = !string.IsNullOrWhiteSpace(neighbourhoodFilter)
+            ? neighbourhoodFilter.Trim()
+            : myProps.FirstOrDefault()?.Neighbourhood;
+
+        var scopedMyUnits = bedroomsFilter is > 0 && myUnits.Any(u => u.Bedrooms == bedroomsFilter.Value)
+            ? myUnits.Where(u => u.Bedrooms == bedroomsFilter.Value).ToList()
+            : myUnits;
+        decimal myAvgRent = scopedMyUnits.Count > 0
+            ? decimal.Round(scopedMyUnits.Average(u => u.StandardRentAmount), 2)
+            : 0m;
+
+        var samples = new List<ExternalMarketComparableSample>();
+
+        if (liveScrapedAds is { Count: > 0 })
+        {
+            foreach (var ad in liveScrapedAds.Where(a => a.AskingRent > 0m))
+            {
+                if (bedroomsFilter is > 0 && ad.Bedrooms > 0 && Math.Abs(ad.Bedrooms - bedroomsFilter.Value) > 1)
+                    continue;
+                samples.Add(new ExternalMarketComparableSample(
+                    ad.Title,
+                    string.IsNullOrWhiteSpace(ad.SourceName) ? ad.SourceCode : ad.SourceName,
+                    ad.Location,
+                    ad.Bedrooms,
+                    ad.AskingRent,
+                    ad.EvidenceUrl));
+            }
+        }
+
+        var extQuery = _db.ExternalListings.AsNoTracking()
+            .Where(e => e.IsActive && e.AskingRent > 0m && e.State.ToLower() == effectiveState.ToLower());
+
+        var extAllInState = await extQuery
+            .OrderByDescending(e => e.RetrievedAtUtc)
+            .Take(80)
+            .ToListAsync(ct);
+
+        var filteredExt = extAllInState;
+        string scopeDesc = $"External Nigerian property portals in {effectiveState}";
+
+        if (!string.IsNullOrWhiteSpace(effectiveArea))
+        {
+            var areaMatches = filteredExt.Where(e =>
+                e.Neighbourhood.Contains(effectiveArea, StringComparison.OrdinalIgnoreCase) ||
+                e.CityOrLga.Contains(effectiveArea, StringComparison.OrdinalIgnoreCase) ||
+                (e.EstateName != null && e.EstateName.Contains(effectiveArea, StringComparison.OrdinalIgnoreCase))).ToList();
+            if (areaMatches.Count > 0)
+            {
+                filteredExt = areaMatches;
+                scopeDesc = $"External Nigerian property portals in {effectiveArea}, {effectiveState}";
+            }
+        }
+
+        if (bedroomsFilter is > 0)
+        {
+            var bedMatches = filteredExt.Where(e => e.Bedrooms == bedroomsFilter.Value).ToList();
+            if (bedMatches.Count > 0)
+            {
+                filteredExt = bedMatches;
+                scopeDesc += $" ({bedroomsFilter.Value}-Bedroom tier)";
+            }
+        }
+
+        foreach (var e in filteredExt.Take(40))
+        {
+            decimal annual = DeterministicValuationEngine.AnnualiseRent(e.AskingRent, e.RentFrequency);
+            if (annual <= 0m) continue;
+            samples.Add(new ExternalMarketComparableSample(
+                e.Title,
+                string.IsNullOrWhiteSpace(e.AttributionText) ? "External Portal" : e.AttributionText,
+                $"{(string.IsNullOrWhiteSpace(e.EstateName) ? "" : $"{e.EstateName}, ")}{e.Neighbourhood}, {e.State}",
+                e.Bedrooms,
+                annual,
+                e.SourceUrl));
+        }
+
+        var deduped = samples
+            .GroupBy(s => !string.IsNullOrWhiteSpace(s.EvidenceUrl) ? s.EvidenceUrl! : $"{s.PortalName}:{s.Title}:{s.AnnualRentNgn}", StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .ToList();
+
+        var sortedRents = deduped.Select(s => s.AnnualRentNgn).OrderBy(x => x).ToList();
+        decimal median = sortedRents.Count == 0
+            ? 0m
+            : sortedRents.Count % 2 == 1
+                ? sortedRents[sortedRents.Count / 2]
+                : decimal.Round((sortedRents[(sortedRents.Count / 2) - 1] + sortedRents[sortedRents.Count / 2]) / 2m, 2);
+
+        decimal avg = sortedRents.Count > 0 ? decimal.Round(sortedRents.Average(), 2) : 0m;
+        decimal min = sortedRents.Count > 0 ? sortedRents.First() : 0m;
+        decimal max = sortedRents.Count > 0 ? sortedRents.Last() : 0m;
+        var portals = deduped.Select(s => s.PortalName).Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase).Take(6).ToList();
+
+        return new ExternalWebMarketBenchmarkStats(
+            ExternalSampleCount: deduped.Count,
+            ScopeDescription: scopeDesc,
+            PortalSources: portals,
+            MyAvgAnnualRentNgn: myAvgRent,
+            ExternalMedianAnnualRentNgn: median,
+            ExternalAvgAnnualRentNgn: avg,
+            ExternalMinAnnualRentNgn: min,
+            ExternalMaxAnnualRentNgn: max,
+            TopSamples: deduped.Take(8).ToList());
+    }
+
+    private async Task<string> ExecuteExternalWebMarketComparisonToolAsync(
+        Guid orgId,
+        string? state,
+        string? neighbourhood,
+        int? bedrooms,
+        IReadOnlyList<AssistantRecommendedAdDto>? liveScrapedAds,
+        CancellationToken ct)
+    {
+        var extStats = await ComputeExternalMarketComparisonStatsAsync(orgId, state, neighbourhood, bedrooms, liveScrapedAds, ct);
+        return JsonSerializer.Serialize(new
+        {
+            DataScope = "External Nigerian Rental Portals & Live Web Listings Outside OgaLandLord Database",
+            extStats.ScopeDescription,
+            extStats.ExternalSampleCount,
+            extStats.PortalSources,
+            YourAverageAnnualRentNgn = extStats.MyAvgAnnualRentNgn,
+            ExternalMarketMedianAnnualRentNgn = extStats.ExternalMedianAnnualRentNgn,
+            ExternalMarketAverageAnnualRentNgn = extStats.ExternalAvgAnnualRentNgn,
+            ExternalMarketRangeMinNgn = extStats.ExternalMinAnnualRentNgn,
+            ExternalMarketRangeMaxNgn = extStats.ExternalMaxAnnualRentNgn,
+            ComparableExternalListings = extStats.TopSamples
         });
     }
 
@@ -1641,39 +2264,92 @@ public class GroundedAIOrchestrator
         string queryText,
         string? explicitState,
         decimal? explicitMaxRent,
+        RephrasedTenantSearchPrompt? lockedPrompt,
         List<AssistantRecommendedAdDto> recommendedAds,
         CancellationToken ct)
     {
+        var prompt = lockedPrompt ?? ExtractDeterministicTenantSearchPrompt(queryText, explicitState);
         var (parsed, _) = await _houseHunting.ParseNaturalLanguageSearchAsync(queryText, ct);
         var loc = parsed.Locations?.FirstOrDefault();
-        string? targetState = !string.IsNullOrWhiteSpace(explicitState) ? explicitState.Trim() : loc?.State;
-        string? targetArea = loc?.Neighbourhood;
-        decimal? maxBudget = explicitMaxRent ?? parsed.MaxBudget;
 
-        string lower = queryText.ToLowerInvariant();
-        bool wantsDuplex = lower.Contains("duplex") || lower.Contains("terrace") || lower.Contains("semi-detached") || lower.Contains("detached");
-        bool wantsFlat = (lower.Contains("flat") || lower.Contains("apartment")) && !wantsDuplex;
+        string? targetState = !string.IsNullOrWhiteSpace(explicitState)
+            ? NormalizeNigerianStateName(explicitState)
+            : (prompt.State ?? (loc?.State is { } ls ? NormalizeNigerianStateName(ls) : null));
+        string? estateStem = prompt.EstateStem;
+        string? subArea = prompt.SubAreaOrRoad;
+        string? cityOrArea = prompt.CityOrArea ?? loc?.Neighbourhood;
+        int? exactBeds = prompt.ExactBedrooms ?? parsed.MinBedrooms;
+        int? minBeds = prompt.MinBedrooms;
+        int? maxBeds = prompt.MaxBedrooms;
+        decimal? maxBudget = prompt.MaxBudgetNgn ?? explicitMaxRent ?? parsed.MaxBudget;
+        decimal? minBudget = prompt.MinBudgetNgn ?? parsed.MinBudget;
+        string? propCat = prompt.PropertyCategory;
 
-        // 1. Search verified first-party OgaLandLord PropertyListings
+        string lower = $"{queryText} {prompt.RephrasedPrompt}".ToLowerInvariant();
+        bool wantsDuplex = propCat == "Duplex" || lower.Contains("duplex") || lower.Contains("terrace") || lower.Contains("semi-detached") || lower.Contains("detached");
+        bool wantsFlat = propCat == "FlatApartment" || ((lower.Contains("flat") || lower.Contains("apartment")) && !wantsDuplex && propCat != "StudioSelfContain");
+        bool wantsStudio = propCat == "StudioSelfContain";
+        bool wantsBungalow = propCat == "Bungalow";
+        bool wantsCommercial = propCat == "CommercialPremises";
+
+        // 1. Search verified first-party OgaLandLord PropertyListings with strict State, Location, Bedroom, PropertyType & Budget locks
         var mktQuery = _db.PropertyListings.AsNoTracking()
             .Include(l => l.Images)
             .Where(l => l.Status == ListingStatus.Published);
 
         if (!string.IsNullOrWhiteSpace(targetState))
             mktQuery = mktQuery.Where(l => l.State.ToLower() == targetState.ToLower());
-        if (!string.IsNullOrWhiteSpace(targetArea))
+
+        if (!string.IsNullOrWhiteSpace(estateStem))
+        {
+            string es = estateStem.ToLowerInvariant();
             mktQuery = mktQuery.Where(l =>
-                l.Neighbourhood.ToLower().Contains(targetArea.ToLower()) ||
-                l.CityOrLga.ToLower().Contains(targetArea.ToLower()) ||
-                (l.EstateName != null && l.EstateName.ToLower().Contains(targetArea.ToLower())));
-        if (parsed.MinBedrooms.HasValue)
-            mktQuery = mktQuery.Where(l => l.Bedrooms == parsed.MinBedrooms.Value);
+                (l.EstateName != null && l.EstateName.ToLower().Contains(es)) ||
+                l.Title.ToLower().Contains(es) ||
+                l.Neighbourhood.ToLower().Contains(es) ||
+                l.StreetAddress.ToLower().Contains(es));
+        }
+        else if (!string.IsNullOrWhiteSpace(subArea))
+        {
+            string sa = subArea.ToLowerInvariant();
+            mktQuery = mktQuery.Where(l =>
+                l.Neighbourhood.ToLower().Contains(sa) ||
+                l.CityOrLga.ToLower().Contains(sa) ||
+                l.StreetAddress.ToLower().Contains(sa) ||
+                (l.EstateName != null && l.EstateName.ToLower().Contains(sa)));
+        }
+        else if (!string.IsNullOrWhiteSpace(cityOrArea))
+        {
+            string ca = cityOrArea.ToLowerInvariant();
+            mktQuery = mktQuery.Where(l =>
+                l.Neighbourhood.ToLower().Contains(ca) ||
+                l.CityOrLga.ToLower().Contains(ca) ||
+                (l.EstateName != null && l.EstateName.ToLower().Contains(ca)));
+        }
+
+        if (exactBeds.HasValue)
+            mktQuery = mktQuery.Where(l => l.Bedrooms == exactBeds.Value);
+        else
+        {
+            if (minBeds.HasValue) mktQuery = mktQuery.Where(l => l.Bedrooms >= minBeds.Value);
+            if (maxBeds.HasValue) mktQuery = mktQuery.Where(l => l.Bedrooms <= maxBeds.Value);
+        }
+
         if (wantsDuplex)
             mktQuery = mktQuery.Where(l => l.PropertyType == PropertyType.Duplex || l.PropertyType == PropertyType.DetachedHouse || l.PropertyType == PropertyType.SemiDetachedHouse);
         else if (wantsFlat)
             mktQuery = mktQuery.Where(l => l.PropertyType == PropertyType.FlatApartment || l.PropertyType == PropertyType.ServicedApartment);
+        else if (wantsStudio)
+            mktQuery = mktQuery.Where(l => l.PropertyType == PropertyType.StudioSelfContain || l.PropertyType == PropertyType.FlatApartment);
+        else if (wantsBungalow)
+            mktQuery = mktQuery.Where(l => l.PropertyType == PropertyType.Bungalow);
+        else if (wantsCommercial)
+            mktQuery = mktQuery.Where(l => l.PropertyType == PropertyType.CommercialPremises);
+
         if (maxBudget.HasValue)
             mktQuery = mktQuery.Where(l => l.AskingRent <= maxBudget.Value);
+        if (minBudget.HasValue)
+            mktQuery = mktQuery.Where(l => l.AskingRent >= minBudget.Value);
 
         var mktMatches = await mktQuery.OrderBy(l => l.AskingRent).Take(6).ToListAsync(ct);
         var valIds = mktMatches.Where(m => m.LatestValuationId.HasValue).Select(m => m.LatestValuationId!.Value).Distinct().ToList();
@@ -1710,19 +2386,61 @@ public class GroundedAIOrchestrator
                 Facilities: facs.Take(6).ToList()));
         }
 
-        // 2. Search active indexed ExternalListings pool (from authorised portal connectors)
+        // 2. Search active indexed ExternalListings pool with IDENTICAL strict State, Estate/SubArea/Area, Bedroom, PropertyType & Budget locks!
         var extQuery = _db.ExternalListings.AsNoTracking().Where(e => e.IsActive);
         if (!string.IsNullOrWhiteSpace(targetState))
             extQuery = extQuery.Where(e => e.State.ToLower() == targetState.ToLower());
-        if (!string.IsNullOrWhiteSpace(targetArea))
+
+        if (!string.IsNullOrWhiteSpace(estateStem))
+        {
+            string es = estateStem.ToLowerInvariant();
             extQuery = extQuery.Where(e =>
-                e.Neighbourhood.ToLower().Contains(targetArea.ToLower()) ||
-                e.CityOrLga.ToLower().Contains(targetArea.ToLower()) ||
-                (e.EstateName != null && e.EstateName.ToLower().Contains(targetArea.ToLower())));
-        if (parsed.MinBedrooms.HasValue)
-            extQuery = extQuery.Where(e => e.Bedrooms == parsed.MinBedrooms.Value);
+                (e.EstateName != null && e.EstateName.ToLower().Contains(es)) ||
+                e.Title.ToLower().Contains(es) ||
+                e.Neighbourhood.ToLower().Contains(es) ||
+                e.RawDescriptionUntrusted.ToLower().Contains(es));
+        }
+        else if (!string.IsNullOrWhiteSpace(subArea))
+        {
+            string sa = subArea.ToLowerInvariant();
+            extQuery = extQuery.Where(e =>
+                e.Neighbourhood.ToLower().Contains(sa) ||
+                e.CityOrLga.ToLower().Contains(sa) ||
+                e.Title.ToLower().Contains(sa) ||
+                (e.EstateName != null && e.EstateName.ToLower().Contains(sa)));
+        }
+        else if (!string.IsNullOrWhiteSpace(cityOrArea))
+        {
+            string ca = cityOrArea.ToLowerInvariant();
+            extQuery = extQuery.Where(e =>
+                e.Neighbourhood.ToLower().Contains(ca) ||
+                e.CityOrLga.ToLower().Contains(ca) ||
+                (e.EstateName != null && e.EstateName.ToLower().Contains(ca)));
+        }
+
+        if (exactBeds.HasValue)
+            extQuery = extQuery.Where(e => e.Bedrooms == exactBeds.Value);
+        else
+        {
+            if (minBeds.HasValue) extQuery = extQuery.Where(e => e.Bedrooms >= minBeds.Value);
+            if (maxBeds.HasValue) extQuery = extQuery.Where(e => e.Bedrooms <= maxBeds.Value);
+        }
+
+        if (wantsDuplex)
+            extQuery = extQuery.Where(e => e.PropertyType == PropertyType.Duplex || e.PropertyType == PropertyType.DetachedHouse || e.PropertyType == PropertyType.SemiDetachedHouse);
+        else if (wantsFlat)
+            extQuery = extQuery.Where(e => e.PropertyType == PropertyType.FlatApartment || e.PropertyType == PropertyType.ServicedApartment);
+        else if (wantsStudio)
+            extQuery = extQuery.Where(e => e.PropertyType == PropertyType.StudioSelfContain || e.PropertyType == PropertyType.FlatApartment);
+        else if (wantsBungalow)
+            extQuery = extQuery.Where(e => e.PropertyType == PropertyType.Bungalow);
+        else if (wantsCommercial)
+            extQuery = extQuery.Where(e => e.PropertyType == PropertyType.CommercialPremises);
+
         if (maxBudget.HasValue)
             extQuery = extQuery.Where(e => e.AskingRent <= maxBudget.Value);
+        if (minBudget.HasValue)
+            extQuery = extQuery.Where(e => e.AskingRent >= minBudget.Value);
 
         var extMatches = await extQuery.OrderByDescending(e => e.RetrievedAtUtc).Take(6).ToListAsync(ct);
         foreach (var e in extMatches)
@@ -1772,9 +2490,16 @@ public class GroundedAIOrchestrator
                 Facilities: facs.Take(6).ToList()));
         }
 
+        // Final hard filter so zero cross-state, wrong-bedroom, wrong-type, or over-budget items remain
+        var strictlyFiltered = FilterRecommendedAdsStrictly(recommendedAds, prompt with { State = targetState ?? prompt.State });
+        recommendedAds.Clear();
+        recommendedAds.AddRange(strictlyFiltered);
+
         var deduped = DeduplicateRecommendedAds(recommendedAds);
         return JsonSerializer.Serialize(new
         {
+            AppliedSearchCriteria = prompt.DescribeCriteriaSummary(),
+            LockedState = targetState,
             TotalMatchedListings = deduped.Count,
             Matches = deduped.Take(10).Select(m => new
             {
@@ -1882,11 +2607,25 @@ public class GroundedAIOrchestrator
         "disclose"
     ];
 
+    private static readonly string[] IdentityDisclosureKeywords =
+    [
+        "who owns",
+        "which landlord",
+        "name of the landlord",
+        "other landlord's name",
+        "disclose"
+    ];
+
     private static List<string> FilterSafeLandlordFollowUps(IEnumerable<string> candidates) =>
+        FilterLandlordFollowUps(candidates, allowExternalMarketComparison: false);
+
+    private static List<string> FilterLandlordFollowUps(IEnumerable<string> candidates, bool allowExternalMarketComparison) =>
         candidates
             .Where(c => !string.IsNullOrWhiteSpace(c))
             .Select(c => c.Trim())
-            .Where(c => !DisallowedLandlordFollowUpKeywords.Any(bad => c.Contains(bad, StringComparison.OrdinalIgnoreCase)))
+            .Where(c => allowExternalMarketComparison
+                ? !IdentityDisclosureKeywords.Any(bad => c.Contains(bad, StringComparison.OrdinalIgnoreCase))
+                : !DisallowedLandlordFollowUpKeywords.Any(bad => c.Contains(bad, StringComparison.OrdinalIgnoreCase)))
             .ToList();
 
     private static List<string> FinaliseFollowUpPrompts(IEnumerable<string> candidates, string currentQuestion)
@@ -1939,6 +2678,8 @@ public class GroundedAIOrchestrator
             string question,
             IReadOnlyList<AiTestChatTurnDto>? history,
             bool includeCharts,
+            bool modelSupportsWeb,
+            IReadOnlyList<AssistantRecommendedAdDto>? liveScrapedAds,
             List<string> executedTools,
             CancellationToken ct)
     {
@@ -2039,8 +2780,8 @@ public class GroundedAIOrchestrator
             .Where(o => o.OrganisationId == orgId && o.BalanceAmount > 0m && o.Status != ObligationStatus.Waived && o.Status != ObligationStatus.Reversed)
             .SumAsync(o => (decimal?)o.BalanceAmount, ct) ?? 0m;
 
-        // Detect primary landlord intent (supporting multi-turn pronoun follow-ups & anonymized peer comparisons)
-        bool asksPeerComparison = lower.Contains("other landlord") || lower.Contains("peer") || lower.Contains("compare") || lower.Contains("comparative") || lower.Contains("competitive") || lower.Contains("benchmark");
+        // Detect primary landlord intent (supporting multi-turn pronoun follow-ups & internal/external comparisons)
+        bool asksPeerComparison = lower.Contains("other landlord") || lower.Contains("peer") || lower.Contains("compare") || lower.Contains("comparative") || lower.Contains("competitive") || lower.Contains("benchmark") || lower.Contains("market") || lower.Contains("outside ogalandlord") || lower.Contains("external");
         bool asksAvailability = !asksPeerComparison && (contextualLower.Contains("available") || contextualLower.Contains("vacant") || contextualLower.Contains("for rent") || contextualLower.Contains("unoccupied") || contextualLower.Contains("empty"));
         bool asksOccupied = !asksPeerComparison && !asksAvailability && (contextualLower.Contains("occupied") || contextualLower.Contains("occupancy"));
         bool asksTenancies = !asksPeerComparison && (contextualLower.Contains("tenanc") || contextualLower.Contains("lease") || contextualLower.Contains("expir") || contextualLower.Contains("agreement"));
@@ -2050,10 +2791,26 @@ public class GroundedAIOrchestrator
         bool asksProperties = !asksPeerComparison && !asksAvailability && !asksOccupied && (contextualLower.Contains("how many propert") || contextualLower.Contains("my propert") || contextualLower.Contains("list propert"));
 
         AnonymizedPeerBenchmarkStats? peerStats = null;
+        ExternalWebMarketBenchmarkStats? extMarketStats = null;
         if (asksPeerComparison)
         {
             executedTools.Add("compare_with_anonymized_peer_landlords");
             peerStats = await ComputeAnonymizedPeerLandlordStatsAsync(orgId, props.FirstOrDefault()?.State, null, null, ct);
+
+            if (modelSupportsWeb)
+            {
+                extMarketStats = await ComputeExternalMarketComparisonStatsAsync(
+                    orgId,
+                    props.FirstOrDefault()?.State,
+                    props.FirstOrDefault()?.Neighbourhood,
+                    units.FirstOrDefault()?.Bedrooms,
+                    liveScrapedAds,
+                    ct);
+                if (extMarketStats.ExternalSampleCount > 0)
+                {
+                    executedTools.Add("compare_external_web_market_rentals");
+                }
+            }
         }
 
         var directSb = new StringBuilder();
@@ -2062,14 +2819,22 @@ public class GroundedAIOrchestrator
         if (asksPeerComparison && peerStats is not null)
         {
             directSb.AppendLine(
-                $"**Deterministic Answer:** Compared against **{peerStats.PeerLandlordCount}** anonymized peer landlord{(peerStats.PeerLandlordCount == 1 ? "" : "s")} (**{peerStats.PeerUnitSampleCount}** comparable units — *{peerStats.ScopeDescription}*): your occupancy is **{peerStats.MyOccupancyRatePercent}%** vs peer average **{peerStats.PeerOccupancyRatePercent}%**, your average rent is **₦{peerStats.MyAvgAnnualRentNgn:N0}/yr** vs peer median **₦{peerStats.PeerMedianAnnualRentNgn:N0}/yr** (peer avg **₦{peerStats.PeerAvgAnnualRentNgn:N0}/yr**), and your average service charge is **₦{peerStats.MyAvgServiceChargeNgn:N0}/yr** vs peer average **₦{peerStats.PeerAvgServiceChargeNgn:N0}/yr**.");
-            directSb.AppendLine($"- *Privacy Note*: Peer metrics are strictly aggregated across other OgaLandLord portfolios without disclosing any landlord, organisation, or property identity.");
+                $"Compared with **{peerStats.PeerLandlordCount}** other landlord{(peerStats.PeerLandlordCount == 1 ? "" : "s")} in similar areas on OgaLandLord (**{peerStats.PeerUnitSampleCount}** similar apartments — *{peerStats.ScopeDescription}*): your occupancy is **{peerStats.MyOccupancyRatePercent}%** (vs **{peerStats.PeerOccupancyRatePercent}%** average), your average rent is **₦{peerStats.MyAvgAnnualRentNgn:N0}/yr** (vs **₦{peerStats.PeerMedianAnnualRentNgn:N0}/yr** typical local rent and **₦{peerStats.PeerAvgAnnualRentNgn:N0}/yr** average), and your average service charge is **₦{peerStats.MyAvgServiceChargeNgn:N0}/yr** (vs **₦{peerStats.PeerAvgServiceChargeNgn:N0}/yr** average).");
+            if (modelSupportsWeb && extMarketStats is { ExternalSampleCount: > 0 })
+            {
+                string sourcesText = extMarketStats.PortalSources.Count > 0
+                    ? string.Join(", ", extMarketStats.PortalSources)
+                    : "public Nigerian rental portals";
+                directSb.AppendLine(
+                    $"- **Wider Market Listings**: Across **{extMarketStats.ExternalSampleCount}** public listing{(extMarketStats.ExternalSampleCount == 1 ? "" : "s")} ({sourcesText} — *{extMarketStats.ScopeDescription}*), typical rent is **₦{extMarketStats.ExternalMedianAnnualRentNgn:N0}/yr** (average **₦{extMarketStats.ExternalAvgAnnualRentNgn:N0}/yr**, ranging from **₦{extMarketStats.ExternalMinAnnualRentNgn:N0}** to **₦{extMarketStats.ExternalMaxAnnualRentNgn:N0}/yr**).");
+            }
+            directSb.AppendLine($"- *Privacy*: Other landlords' names and property addresses are never shared.");
         }
         else if (asksAvailability)
         {
             executedTools.Add("get_landlord_apartments");
             directSb.AppendLine(
-                $"**Deterministic Answer:** You currently have **{availCount}** apartment{(availCount == 1 ? "" : "s")} available for rent out of **{totalUnits}** total apartment{(totalUnits == 1 ? "" : "s")} (**{availPct}%** available · **{occCount}** occupied at **{occPct}%** occupancy · potential vacant rent roll: **₦{availablePotentialRent:N0}/year**).");
+                $"You currently have **{availCount}** apartment{(availCount == 1 ? "" : "s")} available for rent out of **{totalUnits}** total apartment{(totalUnits == 1 ? "" : "s")} (**{availPct}%** available · **{occCount}** occupied at **{occPct}%** occupancy · up to **₦{availablePotentialRent:N0}/year** in potential rent from vacant units).");
             if (availableUnits.Count > 0)
             {
                 foreach (var u in availableUnits.Take(8))
@@ -2084,14 +2849,14 @@ public class GroundedAIOrchestrator
             }
             if (disabledVacantUnits.Count > 0)
             {
-                directSb.AppendLine($"- *Note*: {disabledVacantUnits.Count} additional unlet unit(s) are currently disabled and excluded from active letting.");
+                directSb.AppendLine($"- *Note*: {disabledVacantUnits.Count} additional vacant unit(s) are currently disabled and not listed for rent.");
             }
         }
         else if (asksOccupied)
         {
             executedTools.Add("get_landlord_apartments");
             directSb.AppendLine(
-                $"**Deterministic Answer:** **{occCount}** of your **{totalUnits}** apartments (**{occPct}%** occupancy) are currently occupied, generating **₦{contractedRent:N0}/year** in contracted rent (**{availCount}** available for rent).");
+                $"**{occCount}** of your **{totalUnits}** apartments (**{occPct}%** occupancy) are currently occupied, bringing in **₦{contractedRent:N0}/year** in active rent (**{availCount}** available for rent).");
             foreach (var at in activeTenancies.Take(8))
             {
                 var p = propsById.GetValueOrDefault(at.PropertyId);
@@ -2105,7 +2870,7 @@ public class GroundedAIOrchestrator
             executedTools.Add("get_landlord_maintenance_requests");
             int safetyCount = mntItems.Count(m => m.IsSafetyCriticalEscalated && m.Status != MaintenanceStatus.Resolved);
             directSb.AppendLine(
-                $"**Deterministic Answer:** You have **{openMntCount}** open maintenance request{(openMntCount == 1 ? "" : "s")} (**{safetyCount}** safety-critical) out of **{mntItems.Count}** total logged ticket{(mntItems.Count == 1 ? "" : "s")}.");
+                $"You have **{openMntCount}** open maintenance request{(openMntCount == 1 ? "" : "s")} (**{safetyCount}** urgent safety issue{(safetyCount == 1 ? "" : "s")}) out of **{mntItems.Count}** total request{(mntItems.Count == 1 ? "" : "s")}.");
             foreach (var m in mntItems.Where(x => x.Status != MaintenanceStatus.Resolved).Take(6))
             {
                 directSb.AppendLine($"- **#{m.TicketNumber} — {m.Title}** ({m.PropertyName} · {m.UnitNumber}) — Priority: **{m.Priority}**, Status: **{m.Status}**");
@@ -2115,21 +2880,21 @@ public class GroundedAIOrchestrator
         {
             executedTools.Add("get_landlord_rent_and_arrears");
             directSb.AppendLine(
-                $"**Deterministic Answer:** Contracted annual rent roll is **₦{contractedRent:N0}** | Recorded off-platform collections: **₦{rentCollected:N0}** | Outstanding arrears: **₦{totalArrears:N0}** | Recorded expenses: **₦{totalExpenses:N0}**.");
+                $"Your total yearly rent from active leases is **₦{contractedRent:N0}** · Recorded payments: **₦{rentCollected:N0}** · Unpaid balance: **₦{totalArrears:N0}** · Recorded expenses: **₦{totalExpenses:N0}**.");
         }
         else if (asksTenancies)
         {
             executedTools.Add("get_landlord_tenancies");
             int expiredCount = allTenancies.Count - activeTenancies.Count;
             directSb.AppendLine(
-                $"**Deterministic Answer:** You have **{activeTenancies.Count}** ongoing tenanc{(activeTenancies.Count == 1 ? "y" : "ies")} (**{expiring60d}** expiring within 60 days) and **{expiredCount}** past/expired tenanc{(expiredCount == 1 ? "y" : "ies")}.");
+                $"You have **{activeTenancies.Count}** active tenanc{(activeTenancies.Count == 1 ? "y" : "ies")} (**{expiring60d}** ending within 60 days) and **{expiredCount}** past/expired tenanc{(expiredCount == 1 ? "y" : "ies")}.");
             foreach (var t in allTenancies.Take(6))
             {
                 var p = propsById.GetValueOrDefault(t.PropertyId);
                 var u = units.FirstOrDefault(x => x.Id == t.UnitId);
                 bool ongoing = activeTenancies.Any(a => a.Id == t.Id);
                 directSb.AppendLine(
-                    $"- **{t.TenantName}** at **{p?.Name ?? "Property"} ({u?.UnitNumber ?? "Unit"})** — {(ongoing ? "Ongoing" : "Expired")} ({t.StartDateUtc:dd MMM yyyy} – {t.EndDateUtc:dd MMM yyyy}) · **₦{t.RentAmount:N0}/{t.RentCycle}**");
+                    $"- **{t.TenantName}** at **{p?.Name ?? "Property"} ({u?.UnitNumber ?? "Unit"})** — {(ongoing ? "Active" : "Expired")} ({t.StartDateUtc:dd MMM yyyy} – {t.EndDateUtc:dd MMM yyyy}) · **₦{t.RentAmount:N0}/{t.RentCycle}**");
             }
         }
         else if (asksTenantsList)
@@ -2138,13 +2903,13 @@ public class GroundedAIOrchestrator
             int tenantCount = await _db.Tenants.CountAsync(t => t.OrganisationId == orgId, ct);
             int inviteCount = await _db.TenantInvitations.CountAsync(i => i.OrganisationId == orgId && !i.IsUsed && i.ExpiresAtUtc > now, ct);
             directSb.AppendLine(
-                $"**Deterministic Answer:** Your portfolio has **{tenantCount}** registered tenant record{(tenantCount == 1 ? "" : "s")} and **{inviteCount}** pending tenancy invitation{(inviteCount == 1 ? "" : "s")}.");
+                $"You have **{tenantCount}** tenant{(tenantCount == 1 ? "" : "s")} on file and **{inviteCount}** pending invitation{(inviteCount == 1 ? "" : "s")}.");
         }
         else if (asksProperties)
         {
             executedTools.Add("get_landlord_properties");
             directSb.AppendLine(
-                $"**Deterministic Answer:** You manage **{totalProps}** active propert{(totalProps == 1 ? "y" : "ies")} comprising **{totalUnits}** apartments (**{occCount}** occupied, **{availCount}** available for rent).");
+                $"You manage **{totalProps}** active propert{(totalProps == 1 ? "y" : "ies")} with **{totalUnits}** apartments (**{occCount}** occupied, **{availCount}** available for rent).");
             foreach (var p in props.Take(8))
             {
                 var pUnits = units.Where(u => u.PropertyId == p.Id).ToList();
@@ -2156,31 +2921,31 @@ public class GroundedAIOrchestrator
         else
         {
             directSb.AppendLine(
-                $"**Deterministic Answer:** Portfolio snapshot across **{totalProps}** propert{(totalProps == 1 ? "y" : "ies")} and **{totalUnits}** apartments: **{availCount}** available for rent, **{occCount}** occupied (**{occPct}%** occupancy), **₦{contractedRent:N0}/year** contracted rent roll, and **{openMntCount}** open maintenance ticket{(openMntCount == 1 ? "" : "s")}.");
+                $"Here is a quick summary across your **{totalProps}** propert{(totalProps == 1 ? "y" : "ies")} and **{totalUnits}** apartments: **{availCount}** available for rent, **{occCount}** occupied (**{occPct}%** occupancy), **₦{contractedRent:N0}/year** in active rent, and **{openMntCount}** open repair request{(openMntCount == 1 ? "" : "s")}.");
         }
 
-        // Build deterministic analysis fallback (used when LLM API is offline and responseStyle == "analysis")
-        analysisSb.AppendLine("### Portfolio Analysis & Recommendations");
+        // Build plain-English analysis summary
+        analysisSb.AppendLine("### Key Takeaways & Next Steps");
         if (availCount > 0)
         {
             analysisSb.AppendLine(
-                $"- **Vacancy Revenue Opportunity**: Filling your **{availCount}** available apartment{(availCount == 1 ? "" : "s")} adds up to **₦{availablePotentialRent:N0}/year** to your **₦{contractedRent:N0}/year** contracted rent roll (lifting full-occupancy gross rent potential to **₦{contractedRent + availablePotentialRent:N0}/year**).");
+                $"- **Income from Vacant Units**: Renting out your **{availCount}** available apartment{(availCount == 1 ? "" : "s")} could add up to **₦{availablePotentialRent:N0}/year** to your current **₦{contractedRent:N0}/year** rent (bringing full occupancy to **₦{contractedRent + availablePotentialRent:N0}/year**).");
         }
         else
         {
-            analysisSb.AppendLine($"- **Full Occupancy Strength**: All enabled apartments are currently occupied (**{occPct}%**), securing **₦{contractedRent:N0}/year** in contracted rent.");
+            analysisSb.AppendLine($"- **Fully Occupied**: All enabled apartments are currently occupied (**{occPct}%**), generating **₦{contractedRent:N0}/year**.");
         }
         if (expiring60d > 0)
         {
-            analysisSb.AppendLine($"- **Upcoming Lease Renewals**: **{expiring60d}** active lease{(expiring60d == 1 ? "" : "s")} will expire within the next 60 days — initiate renewal discussions early to prevent vacancy turnover.");
+            analysisSb.AppendLine($"- **Upcoming Renewals**: **{expiring60d}** active lease{(expiring60d == 1 ? "" : "s")} will end within the next 60 days — reach out early to confirm renewals.");
         }
         if (totalArrears > 0m)
         {
-            analysisSb.AppendLine($"- **Arrears Follow-Up**: **₦{totalArrears:N0}** in unpaid rent obligations remains open across active/past tenancies (settled directly off-platform).");
+            analysisSb.AppendLine($"- **Unpaid Rent**: **₦{totalArrears:N0}** in rent remains unpaid and can be followed up directly with the affected tenants.");
         }
         if (openMntCount > 0)
         {
-            analysisSb.AppendLine($"- **Maintenance SLA**: Resolve the **{openMntCount}** open maintenance request{(openMntCount == 1 ? "" : "s")} promptly to protect tenant retention and asset condition.");
+            analysisSb.AppendLine($"- **Open Repairs**: Attending to your **{openMntCount}** open repair request{(openMntCount == 1 ? "" : "s")} promptly helps keep tenants happy and protects your property.");
         }
 
         // Build deterministic structured charts when requested by Landlord
@@ -2207,19 +2972,27 @@ public class GroundedAIOrchestrator
 
             if (asksPeerComparison && peerStats is not null)
             {
+                var compBars = new List<AiChartPointDto>
+                {
+                    new("Your Avg Rent", peerStats.MyAvgAnnualRentNgn, $"₦{peerStats.MyAvgAnnualRentNgn:N0}/yr", "#123D32"),
+                    new("OgaLandLord Peer Median", peerStats.PeerMedianAnnualRentNgn, $"₦{peerStats.PeerMedianAnnualRentNgn:N0}/yr", "#16845B")
+                };
+                if (modelSupportsWeb && extMarketStats is { ExternalSampleCount: > 0 })
+                {
+                    compBars.Add(new("External Market Median", extMarketStats.ExternalMedianAnnualRentNgn, $"₦{extMarketStats.ExternalMedianAnnualRentNgn:N0}/yr", "#7C3AED"));
+                }
+                compBars.Add(new("Your Avg Service Charge", peerStats.MyAvgServiceChargeNgn, $"₦{peerStats.MyAvgServiceChargeNgn:N0}/yr", "#0EA5E9"));
+                compBars.Add(new("Peer Avg Service Charge", peerStats.PeerAvgServiceChargeNgn, $"₦{peerStats.PeerAvgServiceChargeNgn:N0}/yr", "#D9A441"));
+
                 charts.Add(new AiAssistantChartDto(
                     "peer-rent-comparison-bar",
-                    "Your Portfolio vs Anonymized Peer Landlords (₦)",
+                    modelSupportsWeb && extMarketStats is { ExternalSampleCount: > 0 }
+                        ? "Your Portfolio vs OgaLandLord Peers & External Market (₦)"
+                        : "Your Portfolio vs Anonymized Peer Landlords (₦)",
                     peerStats.ScopeDescription,
                     "bar",
                     "naira",
-                    new List<AiChartPointDto>
-                    {
-                        new("Your Avg Rent", peerStats.MyAvgAnnualRentNgn, $"₦{peerStats.MyAvgAnnualRentNgn:N0}/yr", "#123D32"),
-                        new("Peer Median Rent", peerStats.PeerMedianAnnualRentNgn, $"₦{peerStats.PeerMedianAnnualRentNgn:N0}/yr", "#16845B"),
-                        new("Your Avg Service Charge", peerStats.MyAvgServiceChargeNgn, $"₦{peerStats.MyAvgServiceChargeNgn:N0}/yr", "#0EA5E9"),
-                        new("Peer Avg Service Charge", peerStats.PeerAvgServiceChargeNgn, $"₦{peerStats.PeerAvgServiceChargeNgn:N0}/yr", "#D9A441")
-                    }));
+                    compBars));
             }
             else if (asksMaintenance && mntItems.Count > 0)
             {
@@ -2296,14 +3069,14 @@ public class GroundedAIOrchestrator
         if (!asksPeerComparison)
         {
             string primaryState = props.FirstOrDefault()?.State ?? "Lagos";
-            followUps.Add($"Compare my occupancy rate, rents, and service charges with anonymized peer landlords in {primaryState}");
+            followUps.Add($"How do my rents and service charges compare with similar landlords in {primaryState}?");
         }
         if (availableUnits.Count > 0 && !lower.Contains("competitive") && !lower.Contains("benchmark"))
         {
             var u0 = availableUnits[0];
             var p0 = propsById[u0.PropertyId];
             followUps.Add(
-                $"How does my ₦{u0.StandardRentAmount:N0}/year {u0.Bedrooms}-bedroom unit in {p0.Neighbourhood} compare with anonymized peer landlords?");
+                $"How does my ₦{u0.StandardRentAmount:N0}/year {u0.Bedrooms}-bedroom apartment in {p0.Neighbourhood} compare locally?");
         }
         if (!asksAvailability)
         {
@@ -2332,46 +3105,73 @@ public class GroundedAIOrchestrator
                 : "Are there any open maintenance or safety-critical repair tickets in my portfolio?");
         }
 
-        return (directSb.ToString().Trim(), analysisSb.ToString().Trim(), charts, FilterSafeLandlordFollowUps(followUps));
+        if (modelSupportsWeb && asksPeerComparison && props.Count > 0)
+        {
+            var p0 = props[0];
+            int beds0 = units.FirstOrDefault()?.Bedrooms ?? 3;
+            followUps.Add($"How do my {beds0}-bedroom rents in {p0.Neighbourhood}, {p0.State} compare against external Nigerian rental portals outside OgaLandLord?");
+        }
+
+        return (directSb.ToString().Trim(), analysisSb.ToString().Trim(), charts, FilterLandlordFollowUps(followUps, allowExternalMarketComparison: modelSupportsWeb && extMarketStats is { ExternalSampleCount: > 0 }));
     }
 
     private async Task<string> ExecuteDeterministicTenantHouseHuntingFallbackAsync(
         Guid userId,
         string cleanMsg,
         string? explicitState,
+        RephrasedTenantSearchPrompt activePrompt,
         List<string> executedTools,
         List<AssistantRecommendedAdDto> recommendedAds,
         CancellationToken ct)
     {
         executedTools.Add("search_verified_and_external_rentals");
-        await ExecuteTenantSearchRentalsToolAsync(cleanMsg, explicitState, null, recommendedAds, ct);
+        await ExecuteTenantSearchRentalsToolAsync(
+            !string.IsNullOrWhiteSpace(activePrompt.RephrasedPrompt) ? activePrompt.RephrasedPrompt : cleanMsg,
+            explicitState ?? activePrompt.State,
+            activePrompt.MaxBudgetNgn,
+            activePrompt,
+            recommendedAds,
+            ct);
 
         var (parsed, clarifications) = await _houseHunting.ParseNaturalLanguageSearchAsync(cleanMsg, ct);
         var loc = parsed.Locations?.FirstOrDefault();
+        string? evalState = explicitState ?? activePrompt.State ?? loc?.State;
+        string? evalArea = activePrompt.SubAreaOrRoad ?? activePrompt.CityOrArea ?? loc?.Neighbourhood;
+        int? evalBeds = activePrompt.ExactBedrooms ?? activePrompt.MinBedrooms ?? parsed.MinBedrooms;
+        decimal? evalBudget = activePrompt.MaxBudgetNgn ?? parsed.MaxBudget;
+        PropertyType evalPropType = activePrompt.PropertyCategory switch
+        {
+            "Duplex" => PropertyType.Duplex,
+            "StudioSelfContain" => PropertyType.StudioSelfContain,
+            "Bungalow" => PropertyType.Bungalow,
+            "CommercialPremises" => PropertyType.CommercialPremises,
+            _ => parsed.PropertyType ?? PropertyType.FlatApartment
+        };
+
         var sb = new StringBuilder();
 
-        if (parsed.MaxBudget.HasValue && loc is not null && parsed.MinBedrooms.HasValue)
+        if (evalBudget.HasValue && !string.IsNullOrWhiteSpace(evalState) && !string.IsNullOrWhiteSpace(evalArea) && evalBeds.HasValue)
         {
             executedTools.Add("evaluate_fair_rent_benchmark");
             var eval = await _valuationEngine.EvaluateAsync(new ValuationSubjectInput(
-                $"User Query ({parsed.MinBedrooms}-Bed in {loc.Neighbourhood})",
-                loc.State, loc.CityOrLga, loc.Neighbourhood, null,
-                parsed.PropertyType ?? PropertyType.FlatApartment,
+                $"User Query ({evalBeds}-Bed in {evalArea})",
+                evalState, activePrompt.CityOrArea ?? loc?.CityOrLga ?? evalArea, evalArea, activePrompt.EstateName,
+                evalPropType,
                 PropertyCondition.Good, FurnishingType.Unfurnished,
-                parsed.MinBedrooms.Value, parsed.MinBedrooms.Value, null,
-                parsed.MaxBudget.Value, parsed.PreferredFrequency, null, null), ct);
+                evalBeds.Value, evalBeds.Value, null,
+                evalBudget.Value, parsed.PreferredFrequency, null, null), ct);
 
-            sb.AppendLine($"### Fair-Rent Market Assessment ({loc.Neighbourhood}, {loc.State})");
+            sb.AppendLine($"### Fair-Rent Market Assessment ({evalArea}, {evalState})");
             sb.AppendLine($"- **Target Rent**: ₦{eval.AskingRentAnnualised:N0}/year → **{eval.Classification}** ({eval.Confidence} confidence)");
             if (eval.BenchmarkMedianRent.HasValue)
                 sb.AppendLine($"- **Comparable Median**: ₦{eval.BenchmarkMedianRent:N0}/year (Fair range: ₦{eval.EstimatedRangeLow:N0} – ₦{eval.EstimatedRangeHigh:N0})");
             sb.AppendLine($"- {eval.GroundedExplanation}\n");
         }
 
-        var deduped = DeduplicateRecommendedAds(recommendedAds);
+        var deduped = DeduplicateRecommendedAds(FilterRecommendedAdsStrictly(recommendedAds, activePrompt));
         if (deduped.Count > 0)
         {
-            sb.AppendLine($"### Found {deduped.Count} Verified Matching Rental(s)");
+            sb.AppendLine($"### Found {deduped.Count} Verified Matching Rental(s) for {activePrompt.DescribeCriteriaSummary()}");
             foreach (var ad in deduped.Take(6))
             {
                 sb.AppendLine($"- **{ad.Title}** ({ad.Location}) — **₦{ad.AskingRent:N0}/yr** · {ad.Bedrooms} Bed / {ad.Bathrooms} Bath · **{ad.MatchScorePercent}% Match** ({ad.SourceName})\n  {ad.Summary}");
@@ -2379,10 +3179,11 @@ public class GroundedAIOrchestrator
         }
         else
         {
-            sb.AppendLine("No exact listings matched every filter right now. Try broadening your area, bedroom count, or budget.");
+            string scopeLabel = activePrompt.DescribeCriteriaSummary();
+            sb.AppendLine($"No verified listings currently match all criteria for **{scopeLabel}**. No listings from other states were included — you can broaden the estate to nearby streets in **{evalArea ?? evalState ?? "your selected area"}** or adjust your budget/bedroom filter.");
         }
 
-        if (clarifications.Count > 0)
+        if (clarifications.Count > 0 && string.IsNullOrWhiteSpace(evalState))
             sb.AppendLine($"\n*Tip*: {string.Join(" ", clarifications)}");
 
         return sb.ToString();
@@ -2649,6 +3450,19 @@ public class GroundedAIOrchestrator
         return JsonSerializer.Serialize(items);
     }
 
+    private static string CleanUserFacingAiText(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        string cleaned = Regex.Replace(
+            raw,
+            @"\*\*Deterministic(?:\s+Direct)?\s+Answer:\*\*\s*",
+            string.Empty,
+            RegexOptions.IgnoreCase);
+        cleaned = Regex.Replace(cleaned, @"\bdeterministic(?:ally)?\s+", string.Empty, RegexOptions.IgnoreCase);
+        cleaned = Regex.Replace(cleaned, @"\bDeterministic\b", "Verified", RegexOptions.None);
+        return cleaned.Trim();
+    }
+
     private async Task<(string? Content, string? Model, int? PromptTokens, int? CompletionTokens)> TrySynthesiseWithActiveLlmAsync(
         ResolvedPlatformAiSettings aiSettings,
         string domain,
@@ -2661,12 +3475,12 @@ public class GroundedAIOrchestrator
             new
             {
                 role = "system",
-                content = "You are OgaLandLord AI, a trustworthy Nigerian PropTech assistant. Explain ONLY the deterministic evidence provided below clearly and concisely in Markdown. Never invent benchmarks, property availability, financial figures, or ownership facts. Format money in Nigerian Naira (₦)."
+                content = "You are OgaLandLord AI, a friendly, helpful Nigerian property assistant. Answer in warm, simple, everyday English using ONLY the facts provided below. Never use the word 'deterministic', and never mention AI models, LLMs, tokens, databases, tools, or technical jargon. Never invent prices, property availability, or financial figures. Format money in Nigerian Naira (₦)."
             },
             new
             {
                 role = "user",
-                content = $"Domain: {domain}\nUser Question: {userQuestion}\n\nAuthoritative Platform Evidence:\n{deterministicEvidence}"
+                content = $"Topic: {domain}\nQuestion: {userQuestion}\n\nVerified Details:\n{deterministicEvidence}"
             }
         };
 
@@ -2702,7 +3516,9 @@ public class GroundedAIOrchestrator
             }
         }
 
-        string? apiKey = _config["OpenAI:ApiKey"] ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        string? apiKey = !string.IsNullOrWhiteSpace(_config["OpenAI:ApiKey"])
+            ? _config["OpenAI:ApiKey"]
+            : Environment.GetEnvironmentVariable("OPENAI_API_KEY");
         if (string.IsNullOrWhiteSpace(apiKey) || apiKey.StartsWith("YOUR_", StringComparison.OrdinalIgnoreCase))
             return (null, null, null, null);
 
@@ -2875,6 +3691,7 @@ public class GroundedAIOrchestrator
         decimal creditsUsed = 0m;
         decimal? creditsBalanceAfter = null;
         decimal pricePerCreditNgn = aiSettings.TenantPricePerCreditNgn;
+        decimal profitMarginPercent = aiSettings.TenantAiProfitMarginPercent;
         decimal chargedNgn = 0m;
         decimal chargedUsd = 0m;
         decimal profitNgn = 0m;
@@ -2888,10 +3705,12 @@ public class GroundedAIOrchestrator
                 pricePerCreditNgn,
                 cost.EstimatedCostUsd,
                 cost.EstimatedCostNgn,
-                cost.UsdToNgnRate);
+                cost.UsdToNgnRate,
+                profitMarginPercent);
 
             creditsUsed = econ.CreditsUsed;
             pricePerCreditNgn = econ.PricePerCreditNgn;
+            profitMarginPercent = econ.ProfitMarginPercent;
             chargedNgn = econ.ChargedAmountNgn;
             chargedUsd = econ.ChargedAmountUsd;
             profitNgn = econ.ProfitNgn;
@@ -2930,6 +3749,7 @@ public class GroundedAIOrchestrator
                 BalanceBefore = balanceBefore,
                 BalanceAfter = balanceAfter,
                 PricePerCreditNgn = pricePerCreditNgn,
+                ProfitMarginPercent = profitMarginPercent,
                 ChargedAmountNgn = chargedNgn,
                 ProviderCostNgn = cost.EstimatedCostNgn,
                 ProfitNgn = profitNgn,
@@ -2951,6 +3771,7 @@ public class GroundedAIOrchestrator
             CreditsUsed = creditsUsed,
             CreditsBalanceAfter = creditsBalanceAfter,
             PricePerCreditNgn = string.Equals(requestorType, "Tenant", StringComparison.OrdinalIgnoreCase) ? pricePerCreditNgn : 0m,
+            ProfitMarginPercent = string.Equals(requestorType, "Tenant", StringComparison.OrdinalIgnoreCase) ? profitMarginPercent : 0m,
             ChargedAmountNgn = chargedNgn,
             ChargedAmountUsd = chargedUsd,
             InputCostPer1kTokensUsd = cost.InputCostPer1kTokensUsd,
@@ -2977,5 +3798,938 @@ public class GroundedAIOrchestrator
 
         await _db.SaveChangesAsync(ct);
         return (creditsUsed, creditsBalanceAfter, pTokens, cTokens);
+    }
+
+    // =========================================================================
+    // GPT-5-NANO TENANT SEARCH PROMPT REPHRASER, TOKEN PARSER & STRICT AD GATE
+    // =========================================================================
+    private static readonly HashSet<string> TenantQueryStopWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "what", "which", "where", "who", "are", "is", "was", "were", "available", "currently",
+        "in", "at", "on", "inside", "within", "around", "for", "rent", "to", "let", "lease",
+        "please", "show", "me", "find", "search", "looking", "need", "want", "can", "i", "get",
+        "any", "some", "the", "a", "an", "of", "and", "or", "with", "that", "have", "has",
+        "list", "give", "tell", "about", "there", "now", "good", "nice", "affordable",
+        "check", "checking", "decent", "clean", "neat", "modern", "luxury", "standard",
+        "executive", "tastefully", "finished", "built", "newly", "brand", "new",
+        "per", "annum", "pa", "yearly", "annual", "annually", "month", "monthly",
+        "naira", "ngn", "million", "millions", "thousand", "thousands",
+        "below", "under", "less", "than", "maximum", "max", "minimum", "min",
+        "above", "over", "budget", "price", "amount", "cost", "between", "from", "up", "most", "least"
+    };
+
+    private static readonly string[] CanonicalNigerianStates =
+    [
+        "Abia", "Adamawa", "Akwa Ibom", "Anambra", "Bauchi", "Bayelsa", "Benue", "Borno",
+        "Cross River", "Delta", "Ebonyi", "Edo", "Ekiti", "Enugu", "FCT", "Gombe", "Imo",
+        "Jigawa", "Kaduna", "Kano", "Katsina", "Kebbi", "Kogi", "Kwara", "Lagos", "Nasarawa",
+        "Niger", "Ogun", "Ondo", "Osun", "Oyo", "Plateau", "Rivers", "Sokoto", "Taraba",
+        "Yobe", "Zamfara"
+    ];
+
+    private static readonly (string SubArea, string ParentArea, string StateName, string[] Aliases)[] KnownNigerianSubAreas =
+    [
+        ("Orchid", "Lekki", "Lagos", ["orchid road", "orchid"]),
+        ("Ikate", "Lekki", "Lagos", ["ikate elegushi", "ikate"]),
+        ("Chevron", "Lekki", "Lagos", ["chevron drive", "chevron toll", "chevron alternative", "chevron"]),
+        ("Osapa", "Lekki", "Lagos", ["osapa london", "osapa"]),
+        ("Agungi", "Lekki", "Lagos", ["agungi"]),
+        ("Ologolo", "Lekki", "Lagos", ["ologolo"]),
+        ("Igbo Efon", "Lekki", "Lagos", ["igbo efon", "igbo-efon"]),
+        ("Jakande", "Lekki", "Lagos", ["jakande"]),
+        ("Ikota", "Lekki", "Lagos", ["ikota", "ikota villa"]),
+        ("VGC", "Lekki", "Lagos", ["victoria garden city", "vgc"]),
+        ("Conservation", "Lekki", "Lagos", ["conservation road", "lekki conservation"]),
+        ("Lekki Phase 1", "Lekki", "Lagos", ["lekki phase 1", "lekki phase i", "phase 1 lekki"]),
+        ("Lekki Phase 2", "Lekki", "Lagos", ["lekki phase 2", "lekki phase ii"]),
+        ("Oniru", "Victoria Island", "Lagos", ["oniru"]),
+        ("Banana Island", "Ikoyi", "Lagos", ["banana island"]),
+        ("Old Ikoyi", "Ikoyi", "Lagos", ["old ikoyi"]),
+        ("Parkview", "Ikoyi", "Lagos", ["parkview"]),
+        ("Sangotedo", "Ajah", "Lagos", ["sangotedo"]),
+        ("Badore", "Ajah", "Lagos", ["badore"]),
+        ("Abraham Adesanya", "Ajah", "Lagos", ["abraham adesanya"]),
+        ("Awoyaya", "Ajah", "Lagos", ["awoyaya", "abijo"]),
+        ("Ikeja GRA", "Ikeja", "Lagos", ["ikeja gra"]),
+        ("Opebi", "Ikeja", "Lagos", ["opebi", "allen avenue", "adeniyi jones"]),
+        ("Omole", "Ikeja", "Lagos", ["omole phase 1", "omole phase 2", "omole", "ojodu berger"]),
+        ("Wuse 2", "Wuse", "FCT", ["wuse 2", "wuse ii"]),
+        ("Bodija", "Ibadan", "Oyo", ["bodija", "old bodija", "new bodija"]),
+        ("Akobo", "Ibadan", "Oyo", ["akobo", "kolapo ishola"]),
+        ("Oluyole", "Ibadan", "Oyo", ["oluyole", "alao akala"]),
+        ("Jericho", "Ibadan", "Oyo", ["jericho", "iyaganku"]),
+        ("Peter Odili", "Port Harcourt", "Rivers", ["peter odili"]),
+        ("Woji", "Port Harcourt", "Rivers", ["woji"]),
+        ("Ada George", "Port Harcourt", "Rivers", ["ada george"]),
+        ("Independence Layout", "Enugu", "Enugu", ["independence layout"]),
+        ("New Haven", "Enugu", "Enugu", ["new haven"])
+    ];
+
+    private static readonly (string AreaName, string StateName, string[] Aliases)[] KnownNigerianMacroAreas =
+    [
+        ("Lekki", "Lagos", ["lekki"]),
+        ("Ikoyi", "Lagos", ["ikoyi"]),
+        ("Victoria Island", "Lagos", ["victoria island"]),
+        ("Ajah", "Lagos", ["ajah"]),
+        ("Ikeja", "Lagos", ["ikeja", "alausa"]),
+        ("Yaba", "Lagos", ["yaba", "akoka", "alagomeji", "sabo yaba"]),
+        ("Surulere", "Lagos", ["surulere", "bode thomas", "adeniran ogunsanya"]),
+        ("Magodo", "Lagos", ["magodo"]),
+        ("Gbagada", "Lagos", ["gbagada"]),
+        ("Maryland", "Lagos", ["maryland"]),
+        ("Ogudu", "Lagos", ["ogudu"]),
+        ("Ilupeju", "Lagos", ["ilupeju"]),
+        ("Festac", "Lagos", ["festac"]),
+        ("Ikorodu", "Lagos", ["ikorodu"]),
+        ("Epe", "Lagos", ["epe"]),
+        ("Maitama", "FCT", ["maitama"]),
+        ("Wuse", "FCT", ["wuse"]),
+        ("Asokoro", "FCT", ["asokoro"]),
+        ("Gwarinpa", "FCT", ["gwarinpa"]),
+        ("Jabi", "FCT", ["jabi"]),
+        ("Utako", "FCT", ["utako"]),
+        ("Katampe", "FCT", ["katampe"]),
+        ("Guzape", "FCT", ["guzape"]),
+        ("Jahi", "FCT", ["jahi"]),
+        ("Mabushi", "FCT", ["mabushi"]),
+        ("Life Camp", "FCT", ["life camp", "lifecamp"]),
+        ("Garki", "FCT", ["garki"]),
+        ("Apo", "FCT", ["apo"]),
+        ("Lokogoma", "FCT", ["lokogoma"]),
+        ("Lugbe", "FCT", ["lugbe"]),
+        ("Kubwa", "FCT", ["kubwa"]),
+        ("Port Harcourt", "Rivers", ["port harcourt", "trans amadi"]),
+        ("Ibadan", "Oyo", ["ibadan", "ring road ibadan"]),
+        ("Abeokuta", "Ogun", ["abeokuta", "mowe", "arepo", "sango ota"]),
+        ("Enugu", "Enugu", ["enugu"]),
+        ("Benin City", "Edo", ["benin city", "benin"]),
+        ("Asaba", "Delta", ["asaba", "warri"]),
+        ("Uyo", "Akwa Ibom", ["uyo"]),
+        ("Owerri", "Imo", ["owerri"]),
+        ("Kano", "Kano", ["kano"]),
+        ("Kaduna", "Kaduna", ["kaduna"]),
+        ("Ilorin", "Kwara", ["ilorin"]),
+        ("Akure", "Ondo", ["akure"]),
+        ("Osogbo", "Osun", ["osogbo", "ile-ife"])
+    ];
+
+    public static string NormalizeNigerianStateName(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        string t = raw.Trim();
+        if (t.Contains("Abuja", StringComparison.OrdinalIgnoreCase) || t.Equals("FCT", StringComparison.OrdinalIgnoreCase))
+            return "FCT";
+        if (t.EndsWith(" State", StringComparison.OrdinalIgnoreCase))
+            t = t[..^6].Trim();
+
+        foreach (var canonical in CanonicalNigerianStates)
+        {
+            if (string.Equals(canonical, t, StringComparison.OrdinalIgnoreCase))
+                return canonical;
+        }
+        return System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(t.ToLowerInvariant());
+    }
+
+    public static RephrasedTenantSearchPrompt ExtractDeterministicTenantSearchPrompt(
+        string? rawQuery,
+        string? explicitState,
+        RephrasedTenantSearchPrompt? priorTurn = null)
+    {
+        string q = (rawQuery ?? string.Empty).Trim();
+        string lower = Regex.Replace(q.ToLowerInvariant(), @"\s+", " ");
+
+        // 1. Bedrooms
+        int? exactBeds = null;
+        int? minBeds = null;
+        int? maxBeds = null;
+
+        var rangeBed = Regex.Match(lower, @"\b(\d+)\s*(?:to|-|–)\s*(\d+)\s*(?:bed(?:room)?s?|bdrms?|br\b)");
+        if (rangeBed.Success &&
+            int.TryParse(rangeBed.Groups[1].Value, out int bMin) &&
+            int.TryParse(rangeBed.Groups[2].Value, out int bMax))
+        {
+            minBeds = bMin;
+            maxBeds = bMax;
+        }
+        else
+        {
+            var bedMatch = Regex.Match(lower, @"\b(\d+)\s*(?:-\s*)?(?:bed(?:room)?s?|bdrms?|br\b)");
+            if (bedMatch.Success && int.TryParse(bedMatch.Groups[1].Value, out int b) && b is >= 1 and <= 12)
+            {
+                if (Regex.IsMatch(lower, $@"(?:at\s+least|minimum|min)\s+{b}\s*bed"))
+                    minBeds = b;
+                else
+                    exactBeds = b;
+            }
+            else
+            {
+                var wordBeds = new Dictionary<string, int>
+                {
+                    ["one"] = 1, ["two"] = 2, ["three"] = 3, ["four"] = 4, ["five"] = 5, ["six"] = 6
+                };
+                foreach (var kv in wordBeds)
+                {
+                    if (Regex.IsMatch(lower, $@"\b{kv.Key}\s*(?:-\s*)?bed(?:room)?s?\b"))
+                    {
+                        exactBeds = kv.Value;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. House Type & Subtype
+        string? propCategory = null;
+        string? propSubtype = null;
+        if (Regex.IsMatch(lower, @"\b(?:fully\s+detached|detached\s+duplex)\b"))
+        {
+            propCategory = "Duplex";
+            propSubtype = "Fully Detached Duplex";
+        }
+        else if (Regex.IsMatch(lower, @"\b(?:semi[\s-]+detached)\b"))
+        {
+            propCategory = "Duplex";
+            propSubtype = "Semi-Detached Duplex";
+        }
+        else if (Regex.IsMatch(lower, @"\b(?:terrace|terraced|townhouse)\b"))
+        {
+            propCategory = "Duplex";
+            propSubtype = "Terraced Duplex";
+        }
+        else if (Regex.IsMatch(lower, @"\b(?:duplex|duplexes|maisonette|triplex)\b"))
+        {
+            propCategory = "Duplex";
+            propSubtype = lower.Contains("maisonette") ? "Maisonette" : "Duplex";
+        }
+        else if (Regex.IsMatch(lower, @"\b(?:mini\s*flat|miniflat|room\s+and\s+parlour)\b"))
+        {
+            propCategory = "StudioSelfContain";
+            propSubtype = "Mini Flat";
+            exactBeds ??= 1;
+        }
+        else if (Regex.IsMatch(lower, @"\b(?:self[\s-]*contain|studio)\b"))
+        {
+            propCategory = "StudioSelfContain";
+            propSubtype = "Self Contain / Studio";
+            exactBeds ??= 1;
+        }
+        else if (Regex.IsMatch(lower, @"\b(?:bungalow|bungalows)\b"))
+        {
+            propCategory = "Bungalow";
+            propSubtype = "Bungalow";
+        }
+        else if (Regex.IsMatch(lower, @"\b(?:office|shop|warehouse|plaza|commercial)\b"))
+        {
+            propCategory = "CommercialPremises";
+            propSubtype = "Commercial Property";
+        }
+        else if (Regex.IsMatch(lower, @"\b(?:penthouse)\b"))
+        {
+            propCategory = "FlatApartment";
+            propSubtype = "Penthouse Apartment";
+        }
+        else if (Regex.IsMatch(lower, @"\b(?:flat|flats|apartment|apartments)\b"))
+        {
+            propCategory = "FlatApartment";
+            propSubtype = lower.Contains("serviced") ? "Serviced Apartment" : "Flat / Apartment";
+        }
+
+        // 3. Budget / Amount & Rent Frequency
+        decimal? minBudget = null;
+        decimal? maxBudget = null;
+
+        var rangePrice = Regex.Match(
+            lower,
+            @"(?:between|from)\s*(?:₦|ngn|naira)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|millions|k|thousand)?\s*(?:and|to|-|–)\s*(?:₦|ngn|naira)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|millions|k|thousand)?\b");
+        if (rangePrice.Success)
+        {
+            string sharedUnit = string.IsNullOrWhiteSpace(rangePrice.Groups[2].Value) ? rangePrice.Groups[4].Value : rangePrice.Groups[2].Value;
+            minBudget = ParseTenantBudgetMagnitude(rangePrice.Groups[1].Value, sharedUnit);
+            maxBudget = ParseTenantBudgetMagnitude(rangePrice.Groups[3].Value, rangePrice.Groups[4].Value);
+        }
+        else
+        {
+            var inlineDash = Regex.Match(
+                lower,
+                @"(?:₦|ngn|naira)\s*([\d,]+(?:\.\d+)?)\s*(m|million|millions|k|thousand)?\s*(?:to|-|–)\s*(?:₦|ngn|naira)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|millions|k|thousand)?\b");
+            if (inlineDash.Success)
+            {
+                string sharedUnit = string.IsNullOrWhiteSpace(inlineDash.Groups[2].Value) ? inlineDash.Groups[4].Value : inlineDash.Groups[2].Value;
+                minBudget = ParseTenantBudgetMagnitude(inlineDash.Groups[1].Value, sharedUnit);
+                maxBudget = ParseTenantBudgetMagnitude(inlineDash.Groups[3].Value, inlineDash.Groups[4].Value);
+            }
+        }
+
+        if (!maxBudget.HasValue)
+        {
+            var maxM = Regex.Match(
+                lower,
+                @"(?:under|below|less\s+than|max(?:imum)?(?:\s+of)?|up\s+to|at\s+most|not\s+(?:more\s+than|above|exceeding)|within)\s*(?:₦|ngn|naira)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|millions|k|thousand)?\b");
+            if (maxM.Success)
+                maxBudget = ParseTenantBudgetMagnitude(maxM.Groups[1].Value, maxM.Groups[2].Value);
+        }
+
+        if (!minBudget.HasValue)
+        {
+            var minM = Regex.Match(
+                lower,
+                @"(?:above|over|more\s+than|min(?:imum)?(?:\s+of|\s+price|\s+budget)?|starting\s+from|from)\s*(?:₦|ngn|naira)?\s*([\d,]+(?:\.\d+)?)\s*(m|million|millions|k|thousand)?\b");
+            if (minM.Success)
+            {
+                var pm = ParseTenantBudgetMagnitude(minM.Groups[1].Value, minM.Groups[2].Value);
+                if (pm >= 50_000m) minBudget = pm;
+            }
+        }
+
+        // Catch standalone quoted rent e.g. "at 10 million naira per annum" or "Is ₦3.5m fair..."
+        if (!maxBudget.HasValue && !minBudget.HasValue)
+        {
+            var standaloneMoney = Regex.Match(
+                lower,
+                @"(?:₦|ngn)\s*([\d,]+(?:\.\d+)?)\s*(m|million|millions|k|thousand)?\b|\b([\d,]+(?:\.\d+)?)\s*(m|million|millions)\s*(?:naira|ngn|per\s+annum|yearly|/\s*yr|pa\b)?");
+            if (standaloneMoney.Success)
+            {
+                string numStr = !string.IsNullOrWhiteSpace(standaloneMoney.Groups[1].Value) ? standaloneMoney.Groups[1].Value : standaloneMoney.Groups[3].Value;
+                string unitStr = !string.IsNullOrWhiteSpace(standaloneMoney.Groups[2].Value) ? standaloneMoney.Groups[2].Value : standaloneMoney.Groups[4].Value;
+                maxBudget = ParseTenantBudgetMagnitude(numStr, unitStr);
+            }
+        }
+
+        string rentFrequency = Regex.IsMatch(lower, @"\b(?:short[\s-]*let|per\s+night|per\s+day|daily)\b")
+            ? "ShortLet"
+            : Regex.IsMatch(lower, @"\b(?:per\s+month|monthly|/\s*month)\b")
+                ? "Monthly"
+                : "Annual";
+
+        // 4. Location: Explicit State Dropdown Lock -> Sub-Area -> Macro-Area -> State mention
+        bool hasDropdownState = !string.IsNullOrWhiteSpace(explicitState) &&
+                                !string.Equals(explicitState.Trim(), "ALL", StringComparison.OrdinalIgnoreCase);
+        string? state = hasDropdownState ? NormalizeNigerianStateName(explicitState!) : null;
+        string? cityOrArea = null;
+        string? subArea = null;
+
+        foreach (var sa in KnownNigerianSubAreas)
+        {
+            if (sa.Aliases.Any(a => Regex.IsMatch(lower, $@"\b{Regex.Escape(a)}\b")))
+            {
+                if (!hasDropdownState || string.Equals(sa.StateName, state, StringComparison.OrdinalIgnoreCase))
+                {
+                    subArea = sa.SubArea;
+                    cityOrArea = sa.ParentArea;
+                    state ??= sa.StateName;
+                    break;
+                }
+            }
+        }
+
+        foreach (var ma in KnownNigerianMacroAreas)
+        {
+            if (ma.Aliases.Any(a => Regex.IsMatch(lower, $@"\b{Regex.Escape(a)}\b")))
+            {
+                if (!hasDropdownState || string.Equals(ma.StateName, state, StringComparison.OrdinalIgnoreCase))
+                {
+                    cityOrArea ??= ma.AreaName;
+                    state ??= ma.StateName;
+                    break;
+                }
+            }
+        }
+
+        if (state is null)
+        {
+            if (Regex.IsMatch(lower, @"\babuja\b|\bfct\b")) state = "FCT";
+            else
+            {
+                foreach (var st in CanonicalNigerianStates)
+                {
+                    if (string.Equals(st, "Niger", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (Regex.IsMatch(lower, @"\bniger\s+state\b")) { state = "Niger"; break; }
+                        continue;
+                    }
+                    if (Regex.IsMatch(lower, $@"\b{Regex.Escape(st.ToLowerInvariant())}\b"))
+                    {
+                        state = st;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 5. Specific Estate / Court / Gardens extraction (cleaned of conversational prefix words!)
+        string? estateName = null;
+        string? estateStem = null;
+        var estateRegex = new Regex(
+            @"(?:(?:\bin|\bat|\binside|\bwithin|\baround|\boff|\balong|,|\.)\s+)?(?<stem>[a-z0-9][a-z0-9\s'-]{1,42}?)\s+(?<kind>estates?|courts?|gardens?|villas?|residences?|mews|manor|heights)\b",
+            RegexOptions.IgnoreCase);
+
+        foreach (Match em in estateRegex.Matches(lower))
+        {
+            string rawStem = CleanTenantEstateStem(em.Groups["stem"].Value);
+            if (string.IsNullOrWhiteSpace(rawStem) || rawStem.Length < 3) continue;
+            if (IsGenericTenantPropertyStem(rawStem)) continue;
+            if (string.Equals(rawStem, "victoria garden", StringComparison.OrdinalIgnoreCase)) continue;
+
+            string kindSingular = em.Groups["kind"].Value.TrimEnd('s', 'S');
+            if (kindSingular.Equals("estat", StringComparison.OrdinalIgnoreCase)) kindSingular = "Estate";
+            estateStem = rawStem.ToLowerInvariant();
+            string titleInfo = System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(rawStem.ToLowerInvariant());
+            string kindTitle = System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(kindSingular.ToLowerInvariant());
+            estateName = $"{titleInfo} {kindTitle}";
+            break;
+        }
+
+        // Follow-up context carry-over when user refines an active conversation
+        if (priorTurn is not null && cityOrArea is null && subArea is null && estateStem is null &&
+            (Regex.IsMatch(lower, @"\b(?:those|them|there|ones|same|instead|filter|only|under|below|above|with|what\s+about|how\s+about)\b") ||
+             maxBudget.HasValue || minBudget.HasValue))
+        {
+            state ??= priorTurn.State;
+            cityOrArea ??= priorTurn.CityOrArea;
+            subArea ??= priorTurn.SubAreaOrRoad;
+            estateName ??= priorTurn.EstateName;
+            estateStem ??= priorTurn.EstateStem;
+            exactBeds ??= priorTurn.ExactBedrooms;
+            propCategory ??= priorTurn.PropertyCategory;
+            propSubtype ??= priorTurn.PropertySubtype;
+        }
+
+        // 6. Amenities & Feature Tokens
+        var amenities = new List<string>();
+        if (Regex.IsMatch(lower, @"\bbq\b|\bboys?\s*quarters?\b")) amenities.Add("Boys Quarters (BQ)");
+        if (Regex.IsMatch(lower, @"\bswimming\s*pool\b|\bpool\b")) amenities.Add("Swimming Pool");
+        if (Regex.IsMatch(lower, @"\bgym\b")) amenities.Add("Gym");
+        if (Regex.IsMatch(lower, @"\bserviced\b")) amenities.Add("Serviced");
+        if (Regex.IsMatch(lower, @"\bfurnished\b") && !lower.Contains("unfurnished")) amenities.Add("Furnished");
+        if (Regex.IsMatch(lower, @"\bnewly\s*built\b|\bbrand\s*new\b")) amenities.Add("Newly Built");
+        if (Regex.IsMatch(lower, @"\b24\s*(?:hr|hrs|hour|hours)\b|\b24/7\b|\binverter\b|\bsolar\b")) amenities.Add("24hr Power");
+        if (Regex.IsMatch(lower, @"\bgated\b")) amenities.Add("Gated Security");
+
+        bool isFairnessQuestion =
+            Regex.IsMatch(lower, @"\bis\s+(?:₦|ngn|\d).*?\bfair\b|\bfair\s+(?:rent|price)\b|\boverpriced\b|\bgood\s+deal\b") &&
+            !Regex.IsMatch(lower, @"\b(?:find|show|check|search|list|looking\s+for)\b");
+
+        string portalKeywords = !string.IsNullOrWhiteSpace(estateStem)
+            ? (!string.IsNullOrWhiteSpace(subArea) ? $"{estateStem} {subArea.ToLowerInvariant()}" : estateStem)
+            : (!string.IsNullOrWhiteSpace(subArea)
+                ? subArea.ToLowerInvariant()
+                : (cityOrArea?.ToLowerInvariant() ?? string.Empty));
+
+        string rephrased = SynthesiseStructuredSearchPromptText(
+            q, isFairnessQuestion, exactBeds, minBeds, maxBeds, propCategory, propSubtype,
+            estateName, subArea, cityOrArea, state, minBudget, maxBudget, rentFrequency, amenities);
+
+        return new RephrasedTenantSearchPrompt(
+            OriginalQuery: q,
+            RephrasedPrompt: rephrased,
+            PortalSearchKeywords: portalKeywords,
+            State: state,
+            CityOrArea: cityOrArea,
+            SubAreaOrRoad: subArea,
+            EstateName: estateName,
+            EstateStem: estateStem,
+            ExactBedrooms: exactBeds,
+            MinBedrooms: minBeds,
+            MaxBedrooms: maxBeds,
+            PropertyCategory: propCategory,
+            PropertySubtype: propSubtype,
+            MinBudgetNgn: minBudget,
+            MaxBudgetNgn: maxBudget,
+            RentFrequency: rentFrequency,
+            RequiredAmenities: amenities,
+            IsRentFairnessQuestion: isFairnessQuestion,
+            PromptTokensUsed: 0,
+            CompletionTokensUsed: 0);
+    }
+
+    /// <summary>
+    /// Uses OpenAI gpt-5-nano (with deterministic Nigerian geography &amp; regex guardrails) to rephrase the tenant's
+    /// raw conversational question into a crisp, unambiguous search prompt and extract every structured token
+    /// (state, area, sub-area, estate, bedroom count, house type, budget, frequency, and amenities).
+    /// </summary>
+    public async Task<RephrasedTenantSearchPrompt> RephraseTenantSearchWithNanoAsync(
+        string? rawQuery,
+        string? explicitState,
+        IReadOnlyList<AiTestChatTurnDto>? history = null,
+        CancellationToken ct = default)
+    {
+        RephrasedTenantSearchPrompt? priorTurn = null;
+        if (history is { Count: > 0 })
+        {
+            var prevUser = history.LastOrDefault(h => string.Equals(h.Role, "user", StringComparison.OrdinalIgnoreCase));
+            if (prevUser is not null && !string.IsNullOrWhiteSpace(prevUser.Content))
+                priorTurn = ExtractDeterministicTenantSearchPrompt(prevUser.Content, explicitState);
+        }
+
+        var det = ExtractDeterministicTenantSearchPrompt(rawQuery, explicitState, priorTurn);
+        if (string.IsNullOrWhiteSpace(rawQuery))
+            return det;
+
+        string? openAiKey = !string.IsNullOrWhiteSpace(_config["OpenAI:ApiKey"])
+            ? _config["OpenAI:ApiKey"]
+            : Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        if (string.IsNullOrWhiteSpace(openAiKey) || openAiKey.StartsWith("YOUR_", StringComparison.OrdinalIgnoreCase))
+            return det;
+
+        bool hasDropdownState = !string.IsNullOrWhiteSpace(explicitState) &&
+                                !string.Equals(explicitState.Trim(), "ALL", StringComparison.OrdinalIgnoreCase);
+        string? lockedDropdownState = hasDropdownState ? NormalizeNigerianStateName(explicitState!) : null;
+
+        string sysPrompt =
+            "You are a Nigerian real-estate query rephraser and strict search-token extractor. " +
+            "Read the tenant's raw message, any `selectedState` chosen in the UI dropdown, and recent conversation turns. " +
+            "1) Rewrite the tenant's request into `rephrasedPrompt`: a crystal-clear, specific Nigerian rental search prompt that strips conversational filler (like 'check a decent...') while explicitly preserving EVERY constraint: exact bedroom count, house type/subtype (e.g. Duplex, Flat/Apartment, Bungalow, Mini Flat), specific estate name, road/sub-area (e.g. Orchid Road), city/macro-area (e.g. Lekki), exact Nigerian State (e.g. Lagos — NEVER confuse Lagos estates/corridors like Orchid, Ikate, Chevron, Osapa, Lekki with Oyo or other states!), maximum/minimum budget in Naira (₦), rent cycle (per annum / monthly / short-let), and requested amenities. " +
+            "If `selectedState` is provided, `state` and `rephrasedPrompt` MUST be strictly locked to `selectedState` and exclude all other states. " +
+            "2) Output ONLY a JSON object with keys: " +
+            "rephrasedPrompt (string), " +
+            "portalSearchKeywords (string, 2-5 clean location/estate keywords without stop-words, e.g. 'royal pine orchid'), " +
+            "state (string|null, canonical Nigerian state e.g. 'Lagos', 'FCT', 'Rivers', 'Oyo'), " +
+            "cityOrArea (string|null, e.g. 'Lekki', 'Ikoyi', 'Victoria Island', 'Ikeja', 'Wuse', 'Ibadan'), " +
+            "subAreaOrRoad (string|null, e.g. 'Orchid', 'Ikate', 'Chevron', 'Osapa', 'Wuse 2'), " +
+            "estateName (string|null, e.g. 'Royal Pine Estate'), " +
+            "estateStem (string|null, lowercase core estate name without 'estate'/'court', e.g. 'royal pine'), " +
+            "exactBedrooms (integer|null), minBedrooms (integer|null), maxBedrooms (integer|null), " +
+            "propertyCategory (string|null: Duplex | FlatApartment | StudioSelfContain | Bungalow | CommercialPremises), " +
+            "propertySubtype (string|null, e.g. 'Detached Duplex', 'Semi-Detached Duplex', 'Terraced Duplex', 'Mini Flat'), " +
+            "minBudgetNgn (number|null), maxBudgetNgn (number|null), " +
+            "rentFrequency (string: Annual | Monthly | ShortLet), " +
+            "requiredAmenities (array of strings), " +
+            "isRentFairnessQuestion (boolean).";
+
+        string usrPrompt = JsonSerializer.Serialize(new
+        {
+            selectedState = lockedDropdownState,
+            recentConversation = history?.TakeLast(4).Select(h => new { h.Role, h.Content }),
+            tenantRawQuestion = rawQuery.Trim()
+        });
+
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(12));
+
+            var payload = new
+            {
+                model = "gpt-5-nano",
+                response_format = new { type = "json_object" },
+                messages = new[]
+                {
+                    new { role = "system", content = sysPrompt },
+                    new { role = "user", content = usrPrompt }
+                }
+            };
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.openai.com/v1/chat/completions");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", openAiKey);
+            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+
+            using var resp = await _http.SendAsync(req, cts.Token);
+            if (!resp.IsSuccessStatusCode)
+                return det;
+
+            string body = await resp.Content.ReadAsStringAsync(cts.Token);
+            using var outer = JsonDocument.Parse(body);
+
+            int pTok = 0;
+            int cTok = 0;
+            if (outer.RootElement.TryGetProperty("usage", out var uEl))
+            {
+                if (uEl.TryGetProperty("prompt_tokens", out var pt)) pTok = pt.GetInt32();
+                if (uEl.TryGetProperty("completion_tokens", out var ctEl)) cTok = ctEl.GetInt32();
+            }
+
+            string? content = outer.RootElement
+                .GetProperty("choices")[0]
+                .GetProperty("message")
+                .GetProperty("content")
+                .GetString();
+
+            if (string.IsNullOrWhiteSpace(content))
+                return det with { PromptTokensUsed = pTok, CompletionTokensUsed = cTok };
+
+            using var inner = JsonDocument.Parse(content);
+            var root = inner.RootElement;
+
+            string? ReadStr(string key) =>
+                root.TryGetProperty(key, out var p) && p.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(p.GetString())
+                    ? p.GetString()!.Trim()
+                    : null;
+
+            int? ReadInt(string key) =>
+                root.TryGetProperty(key, out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out int v) && v > 0
+                    ? v
+                    : null;
+
+            decimal? ReadDec(string key) =>
+                root.TryGetProperty(key, out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetDecimal(out decimal v) && v > 0m
+                    ? v
+                    : null;
+
+            bool? ReadBool(string key) =>
+                root.TryGetProperty(key, out var p) && (p.ValueKind == JsonValueKind.True || p.ValueKind == JsonValueKind.False)
+                    ? p.GetBoolean()
+                    : null;
+
+            string? finalState = lockedDropdownState
+                                 ?? det.State
+                                 ?? (ReadStr("state") is { } ns ? NormalizeNigerianStateName(ns) : null);
+
+            string? finalArea = det.CityOrArea ?? ReadStr("cityOrArea");
+            string? finalSubArea = det.SubAreaOrRoad ?? ReadStr("subAreaOrRoad");
+
+            string? nanoEstateName = ReadStr("estateName");
+            string? nanoEstateStem = ReadStr("estateStem");
+            if (!string.IsNullOrWhiteSpace(nanoEstateStem))
+                nanoEstateStem = CleanTenantEstateStem(nanoEstateStem).ToLowerInvariant();
+            else if (!string.IsNullOrWhiteSpace(nanoEstateName))
+                nanoEstateStem = CleanTenantEstateStem(nanoEstateName).ToLowerInvariant();
+
+            if (!string.IsNullOrWhiteSpace(nanoEstateStem) && IsGenericTenantPropertyStem(nanoEstateStem))
+            {
+                nanoEstateStem = null;
+                nanoEstateName = null;
+            }
+
+            string? finalEstateStem = det.EstateStem ?? nanoEstateStem;
+            string? finalEstateName = det.EstateName ?? nanoEstateName;
+
+            int? finalExactBeds = det.ExactBedrooms ?? ReadInt("exactBedrooms");
+            int? finalMinBeds = det.MinBedrooms ?? ReadInt("minBedrooms");
+            int? finalMaxBeds = det.MaxBedrooms ?? ReadInt("maxBedrooms");
+
+            string? nanoCat = NormalizeTenantPropertyCategory(ReadStr("propertyCategory"));
+            string? finalPropCat = det.PropertyCategory ?? nanoCat;
+            string? finalPropSub = det.PropertySubtype ?? ReadStr("propertySubtype");
+
+            decimal? finalMinBud = det.MinBudgetNgn ?? ReadDec("minBudgetNgn");
+            decimal? finalMaxBud = det.MaxBudgetNgn ?? ReadDec("maxBudgetNgn");
+            string finalFreq = ReadStr("rentFrequency") is "Monthly" or "ShortLet" or "Annual"
+                ? ReadStr("rentFrequency")!
+                : det.RentFrequency;
+
+            var nanoAmenities = new List<string>();
+            if (root.TryGetProperty("requiredAmenities", out var amArr) && amArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in amArr.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                        nanoAmenities.Add(item.GetString()!.Trim());
+                }
+            }
+            var finalAmenities = det.RequiredAmenities.Concat(nanoAmenities).Distinct(StringComparer.OrdinalIgnoreCase).Take(8).ToList();
+            bool finalIsFairness = det.IsRentFairnessQuestion || (ReadBool("isRentFairnessQuestion") == true && finalEstateStem is null);
+
+            string? nanoKeywords = ReadStr("portalSearchKeywords");
+            string finalPortalKeywords = !string.IsNullOrWhiteSpace(finalEstateStem)
+                ? finalEstateStem
+                : (!string.IsNullOrWhiteSpace(nanoKeywords) ? nanoKeywords : det.PortalSearchKeywords);
+
+            string finalRephrased = ReadStr("rephrasedPrompt") ?? SynthesiseStructuredSearchPromptText(
+                rawQuery.Trim(), finalIsFairness, finalExactBeds, finalMinBeds, finalMaxBeds,
+                finalPropCat, finalPropSub, finalEstateName, finalSubArea, finalArea, finalState,
+                finalMinBud, finalMaxBud, finalFreq, finalAmenities);
+
+            if (!string.IsNullOrWhiteSpace(finalState) &&
+                !finalRephrased.Contains(finalState, StringComparison.OrdinalIgnoreCase) &&
+                !(finalState == "FCT" && finalRephrased.Contains("Abuja", StringComparison.OrdinalIgnoreCase)))
+            {
+                finalRephrased = $"{finalRephrased.TrimEnd('.')} strictly in {finalState} State.";
+            }
+
+            return new RephrasedTenantSearchPrompt(
+                OriginalQuery: rawQuery.Trim(),
+                RephrasedPrompt: finalRephrased,
+                PortalSearchKeywords: finalPortalKeywords,
+                State: finalState,
+                CityOrArea: finalArea,
+                SubAreaOrRoad: finalSubArea,
+                EstateName: finalEstateName,
+                EstateStem: finalEstateStem,
+                ExactBedrooms: finalExactBeds,
+                MinBedrooms: finalMinBeds,
+                MaxBedrooms: finalMaxBeds,
+                PropertyCategory: finalPropCat,
+                PropertySubtype: finalPropSub,
+                MinBudgetNgn: finalMinBud,
+                MaxBudgetNgn: finalMaxBud,
+                RentFrequency: finalFreq,
+                RequiredAmenities: finalAmenities,
+                IsRentFairnessQuestion: finalIsFairness,
+                PromptTokensUsed: pTok,
+                CompletionTokensUsed: cTok);
+        }
+        catch
+        {
+            return det;
+        }
+    }
+
+    public static List<AssistantRecommendedAdDto> FilterRecommendedAdsStrictly(
+        IEnumerable<AssistantRecommendedAdDto> ads,
+        RephrasedTenantSearchPrompt prompt)
+    {
+        var results = new List<AssistantRecommendedAdDto>();
+        string? lockedState = !string.IsNullOrWhiteSpace(prompt.State) ? NormalizeNigerianStateName(prompt.State) : null;
+
+        foreach (var ad in ads)
+        {
+            string titleAndUrl = $"{ad.Title} {ad.EvidenceUrl}".ToLowerInvariant();
+            string locAndTitle = $"{ad.Location} {ad.Title} {ad.EvidenceUrl}".ToLowerInvariant();
+            string fullText = $"{ad.Title} {ad.Location} {ad.Summary} {ad.EvidenceUrl} {string.Join(" ", ad.Facilities)}".ToLowerInvariant();
+
+            // 1. Strict State Lock (zero cross-state leakage e.g. Oyo/Ibadan when Lagos is requested)
+            if (!string.IsNullOrWhiteSpace(lockedState))
+            {
+                if (HasConflictingNigerianState(locAndTitle, lockedState))
+                    continue;
+
+                bool matchesTargetState =
+                    ContainsPromptPhrase(locAndTitle, lockedState) ||
+                    (lockedState == "FCT" && locAndTitle.Contains("abuja", StringComparison.Ordinal)) ||
+                    KnownNigerianMacroAreas.Any(a =>
+                        string.Equals(a.StateName, lockedState, StringComparison.OrdinalIgnoreCase) &&
+                        ContainsPromptPhrase(locAndTitle, a.AreaName)) ||
+                    KnownNigerianSubAreas.Any(s =>
+                        string.Equals(s.StateName, lockedState, StringComparison.OrdinalIgnoreCase) &&
+                        ContainsPromptPhrase(locAndTitle, s.SubArea));
+
+                if (!matchesTargetState)
+                    continue;
+            }
+
+            // 2. Strict Bedroom Lock
+            if (prompt.ExactBedrooms.HasValue && ad.Bedrooms > 0 && ad.Bedrooms != prompt.ExactBedrooms.Value)
+                continue;
+            if (prompt.MinBedrooms.HasValue && ad.Bedrooms > 0 && ad.Bedrooms < prompt.MinBedrooms.Value)
+                continue;
+            if (prompt.MaxBedrooms.HasValue && ad.Bedrooms > 0 && ad.Bedrooms > prompt.MaxBedrooms.Value)
+                continue;
+
+            // 3. Strict Budget Lock
+            if (prompt.MaxBudgetNgn.HasValue && ad.AskingRent > prompt.MaxBudgetNgn.Value)
+                continue;
+            if (prompt.MinBudgetNgn.HasValue && ad.AskingRent > 0m && ad.AskingRent < prompt.MinBudgetNgn.Value)
+                continue;
+
+            // 4. Strict Property Category Lock (e.g. Duplex vs Flat/Apartment)
+            if (!string.IsNullOrWhiteSpace(prompt.PropertyCategory))
+            {
+                if (prompt.PropertyCategory == "Duplex")
+                {
+                    bool contradictsDuplex =
+                        Regex.IsMatch(titleAndUrl, @"\b(?:mini[\s-]*flat|miniflat|self[\s-]*contain|studio|bungalow|office|shop|warehouse|bedroom[\s-]+flat|bedroom[\s-]+apartment|flat[\s-]+for[\s-]+rent)\b") &&
+                        !Regex.IsMatch(titleAndUrl, @"\b(?:duplex|terrace|detached|maisonette)\b");
+                    bool mentionsDuplex = Regex.IsMatch(fullText, @"\b(?:duplex|duplexes|terrace|terraced|semi[\s-]+detached|detached|maisonette|triplex|townhouse|bedroom\s+house|house\s+for\s+rent)\b");
+                    if (contradictsDuplex || !mentionsDuplex)
+                        continue;
+                }
+                else if (prompt.PropertyCategory == "FlatApartment")
+                {
+                    bool contradictsFlat =
+                        Regex.IsMatch(titleAndUrl, @"\b(?:duplex|bungalow|warehouse|shop)\b") &&
+                        !Regex.IsMatch(titleAndUrl, @"\b(?:flat|apartment|penthouse)\b");
+                    if (contradictsFlat)
+                        continue;
+                }
+                else if (prompt.PropertyCategory == "Bungalow" && !fullText.Contains("bungalow", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+            }
+
+            // 5. Strict Estate / Sub-Area / City Lock
+            if (!string.IsNullOrWhiteSpace(prompt.EstateStem))
+            {
+                string escStem = Regex.Escape(prompt.EstateStem.ToLowerInvariant());
+                bool isOutsideEstate = Regex.IsMatch(fullText, $@"\b(?:opposite|opp|beside|behind|near|close[\s-]+to|adjacent[\s-]+to)\s+{escStem}s?\b");
+                if (isOutsideEstate || !ContainsPromptPhrase(fullText, prompt.EstateStem))
+                    continue;
+            }
+            else if (!string.IsNullOrWhiteSpace(prompt.SubAreaOrRoad))
+            {
+                if (!ContainsPromptPhrase(fullText, prompt.SubAreaOrRoad))
+                    continue;
+            }
+            else if (!string.IsNullOrWhiteSpace(prompt.CityOrArea))
+            {
+                if (!ContainsPromptPhrase(fullText, prompt.CityOrArea))
+                    continue;
+            }
+
+            results.Add(ad);
+        }
+
+        return results;
+    }
+
+    private static bool HasConflictingNigerianState(string lowerLocAndTitle, string lockedState)
+    {
+        foreach (var st in CanonicalNigerianStates)
+        {
+            if (string.Equals(st, lockedState, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (string.Equals(st, "Niger", StringComparison.OrdinalIgnoreCase))
+            {
+                if (Regex.IsMatch(lowerLocAndTitle, @"\bniger\s+state\b|/niger/|,\s*niger\b"))
+                    return true;
+                continue;
+            }
+
+            string slug = st.ToLowerInvariant().Replace(' ', '-');
+            string esc = Regex.Escape(st.ToLowerInvariant());
+            if (lowerLocAndTitle.Contains($"/{slug}/", StringComparison.Ordinal) ||
+                Regex.IsMatch(lowerLocAndTitle, $@"(?:,\s*|\bin\s+){esc}(?:\s+state)?\b") ||
+                Regex.IsMatch(lowerLocAndTitle, $@"\b{esc}\s+state\b"))
+            {
+                return true;
+            }
+        }
+
+        if (!string.Equals(lockedState, "FCT", StringComparison.OrdinalIgnoreCase) &&
+            (lowerLocAndTitle.Contains("/abuja/", StringComparison.Ordinal) || Regex.IsMatch(lowerLocAndTitle, @"\babuja\b")))
+            return true;
+
+        if (!string.Equals(lockedState, "Oyo", StringComparison.OrdinalIgnoreCase) &&
+            (lowerLocAndTitle.Contains("/ibadan/", StringComparison.Ordinal) || Regex.IsMatch(lowerLocAndTitle, @"\b(?:ibadan|bodija|oluyole|akobo|ogbomoso)\b")))
+            return true;
+
+        if (!string.Equals(lockedState, "Rivers", StringComparison.OrdinalIgnoreCase) &&
+            (lowerLocAndTitle.Contains("/port-harcourt/", StringComparison.Ordinal) || Regex.IsMatch(lowerLocAndTitle, @"\bport[\s-]+harcourt\b")))
+            return true;
+
+        return false;
+    }
+
+    private static bool ContainsPromptPhrase(string haystack, string phrase)
+    {
+        if (string.IsNullOrWhiteSpace(phrase)) return true;
+        string normHay = Regex.Replace(haystack.ToLowerInvariant(), @"[^a-z0-9]+", " ");
+        string normNeedle = Regex.Replace(phrase.ToLowerInvariant(), @"[^a-z0-9]+", " ").Trim();
+        if (string.IsNullOrWhiteSpace(normNeedle)) return true;
+        if (normHay.Contains(normNeedle, StringComparison.Ordinal)) return true;
+        if (normNeedle.EndsWith('s') && normHay.Contains(normNeedle[..^1], StringComparison.Ordinal)) return true;
+        if (normHay.Contains($"{normNeedle}s", StringComparison.Ordinal)) return true;
+        string compactHay = normHay.Replace(" ", "");
+        string compactNeedle = normNeedle.Replace(" ", "");
+        return compactNeedle.Length >= 5 && compactHay.Contains(compactNeedle, StringComparison.Ordinal);
+    }
+
+    private static string CleanTenantEstateStem(string rawStem)
+    {
+        string cleaned = Regex.Replace(rawStem, @"\b(?:estates?|courts?|gardens?|villas?|residences?|mews|manor|heights)\b$", "", RegexOptions.IgnoreCase);
+        cleaned = Regex.Replace(cleaned, @"^.*?\b(?:inside|within|in|at|around|along|off)\s+", "", RegexOptions.IgnoreCase);
+        cleaned = Regex.Replace(cleaned, @"\b\d+\s*(?:-\s*)?(?:bed(?:room)?s?|bdrms?|br)\b", " ", RegexOptions.IgnoreCase);
+        cleaned = Regex.Replace(cleaned, @"\b(?:semi[\s-]+detached|fully[\s-]+detached|detached|terraced?|duplex(?:es)?|flats?|apartments?|bungalows?|maisonettes?|houses?|studios?|miniflats?|self[\s-]+contain)\b", " ", RegexOptions.IgnoreCase);
+        cleaned = Regex.Replace(cleaned, @"[^a-zA-Z0-9\s'-]", " ");
+        var tokens = cleaned.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
+        int lastPrepIdx = tokens.FindLastIndex(t =>
+            t.Equals("in", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals("at", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals("inside", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals("within", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals("around", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals("off", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals("along", StringComparison.OrdinalIgnoreCase));
+        if (lastPrepIdx >= 0 && lastPrepIdx + 1 < tokens.Count)
+            tokens = tokens[(lastPrepIdx + 1)..];
+        while (tokens.Count > 0 && TenantQueryStopWords.Contains(tokens[0]))
+            tokens.RemoveAt(0);
+        while (tokens.Count > 0 && TenantQueryStopWords.Contains(tokens[^1]))
+            tokens.RemoveAt(tokens.Count - 1);
+        return string.Join(" ", tokens).Trim();
+    }
+
+    private static bool IsGenericTenantPropertyStem(string stem)
+    {
+        string l = stem.ToLowerInvariant();
+        return Regex.IsMatch(l, @"\b(?:bedroom|duplex|duplexes|flat|flats|apartment|house|houses|available|rent|what|which|gated|serviced|newly|decent|check)\b") ||
+               KnownNigerianMacroAreas.Any(a => string.Equals(a.AreaName, stem, StringComparison.OrdinalIgnoreCase)) ||
+               KnownNigerianSubAreas.Any(s => string.Equals(s.SubArea, stem, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string? NormalizeTenantPropertyCategory(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string l = raw.Trim().ToLowerInvariant();
+        if (l.Contains("duplex") || l.Contains("detached") || l.Contains("terrace") || l.Contains("maisonette")) return "Duplex";
+        if (l.Contains("studio") || l.Contains("self") || l.Contains("mini")) return "StudioSelfContain";
+        if (l.Contains("bungalow")) return "Bungalow";
+        if (l.Contains("commercial") || l.Contains("office") || l.Contains("shop")) return "CommercialPremises";
+        if (l.Contains("flat") || l.Contains("apartment") || l.Contains("penthouse")) return "FlatApartment";
+        return null;
+    }
+
+    private static decimal? ParseTenantBudgetMagnitude(string numText, string unitText)
+    {
+        if (!decimal.TryParse(numText.Replace(",", ""), out decimal val) || val <= 0m)
+            return null;
+        string u = (unitText ?? string.Empty).Trim().ToLowerInvariant();
+        if (u is "m" or "million" or "millions") return val * 1_000_000m;
+        if (u is "k" or "thousand" or "thousands") return val * 1_000m;
+        if (val < 1000m) return val * 1_000_000m;
+        return val;
+    }
+
+    private static string SynthesiseStructuredSearchPromptText(
+        string originalQuery,
+        bool isFairnessQuestion,
+        int? exactBeds,
+        int? minBeds,
+        int? maxBeds,
+        string? propCategory,
+        string? propSubtype,
+        string? estateName,
+        string? subArea,
+        string? cityOrArea,
+        string? state,
+        decimal? minBudget,
+        decimal? maxBudget,
+        string rentFrequency,
+        IReadOnlyList<string> amenities)
+    {
+        if (isFairnessQuestion)
+            return originalQuery;
+
+        var sb = new StringBuilder("Search verified residential rentals for ");
+        if (exactBeds.HasValue) sb.Append($"an exact {exactBeds.Value}-bedroom ");
+        else if (minBeds.HasValue && maxBeds.HasValue) sb.Append($"a {minBeds.Value} to {maxBeds.Value}-bedroom ");
+        else if (minBeds.HasValue) sb.Append($"at least a {minBeds.Value}-bedroom ");
+        else sb.Append("a ");
+
+        string houseLabel = !string.IsNullOrWhiteSpace(propSubtype)
+            ? propSubtype.ToLowerInvariant()
+            : propCategory switch
+            {
+                "Duplex" => "duplex",
+                "FlatApartment" => "flat / apartment",
+                "StudioSelfContain" => "mini flat / studio",
+                "Bungalow" => "bungalow",
+                "CommercialPremises" => "commercial space",
+                _ => "rental home"
+            };
+        sb.Append(houseLabel);
+
+        var locParts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(estateName)) locParts.Add($"inside {estateName}");
+        if (!string.IsNullOrWhiteSpace(subArea)) locParts.Add(subArea);
+        if (!string.IsNullOrWhiteSpace(cityOrArea)) locParts.Add(cityOrArea);
+        if (!string.IsNullOrWhiteSpace(state)) locParts.Add(state == "FCT" ? "Abuja (FCT)" : $"{state} State");
+
+        if (locParts.Count > 0)
+            sb.Append($" located in {string.Join(", ", locParts.Distinct(StringComparer.OrdinalIgnoreCase))}");
+
+        string freqWord = rentFrequency == "Monthly" ? "per month" : rentFrequency == "ShortLet" ? "per night" : "per annum";
+        if (minBudget.HasValue && maxBudget.HasValue)
+            sb.Append($" with rent between ₦{minBudget.Value:N0} and ₦{maxBudget.Value:N0} {freqWord}");
+        else if (maxBudget.HasValue)
+            sb.Append($" with rent at or below ₦{maxBudget.Value:N0} {freqWord}");
+        else if (minBudget.HasValue)
+            sb.Append($" with rent from ₦{minBudget.Value:N0} {freqWord}");
+
+        if (amenities.Count > 0)
+            sb.Append($" featuring {string.Join(", ", amenities)}");
+
+        sb.Append('.');
+        return sb.ToString();
     }
 }

@@ -20,6 +20,7 @@ interface AiSetupViewProps {
   onBanner: (msg: string) => void;
   onSaved?: () => void | Promise<void>;
   onOpenUsage?: () => void;
+  onOpenProfit?: () => void;
 }
 
 function formatPer1mUsd(val: number | undefined | null): string {
@@ -43,6 +44,7 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
   onBanner,
   onSaved,
   onOpenUsage,
+  onOpenProfit,
 }) => {
   const [aiSettingsLoading, setAiSettingsLoading] = useState<boolean>(false);
   const [savingAiSettings, setSavingAiSettings] = useState<boolean>(false);
@@ -62,6 +64,8 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
 
   const [tenantPricePerCreditNgn, setTenantPricePerCreditNgn] = useState<number>(50);
   const [tenantMinCreditPurchase, setTenantMinCreditPurchase] = useState<number>(10);
+  const [tenantProfitMarginPercent, setTenantProfitMarginPercent] = useState<number>(500);
+  const [sampleRequestSpendNgn, setSampleRequestSpendNgn] = useState<number>(1);
 
   const [openAiCatalog, setOpenAiCatalog] = useState<any[]>([
     {
@@ -135,6 +139,13 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
     }
     if (cfg?.tenantMinCreditPurchase !== undefined && cfg?.tenantMinCreditPurchase !== null) {
       setTenantMinCreditPurchase(Number(cfg.tenantMinCreditPurchase));
+    }
+    if (
+      cfg?.tenantAiProfitMarginPercent !== undefined &&
+      cfg?.tenantAiProfitMarginPercent !== null &&
+      Number(cfg.tenantAiProfitMarginPercent) > 0
+    ) {
+      setTenantProfitMarginPercent(Number(cfg.tenantAiProfitMarginPercent));
     }
   };
 
@@ -215,6 +226,7 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
           landlordAiModel: landlordModel.trim(),
           tenantPricePerCreditNgn: Number(tenantPricePerCreditNgn),
           tenantMinCreditPurchase: Number(tenantMinCreditPurchase),
+          tenantAiProfitMarginPercent: Number(tenantProfitMarginPercent),
         }),
       });
       applySettingsMetadata(saved);
@@ -223,10 +235,12 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
       onBanner(
         `Saved AI Setup — Tenant LLM (${activeProvider} · ${activeModel.trim()}), Landlord LLM (${landlordProvider} · ${
           saved?.landlordAiModel || landlordModel.trim()
-        }), Credit Rate ₦${Number(tenantPricePerCreditNgn).toLocaleString()}/credit, and OANDA FX ₦${updatedFx.toLocaleString(
-          undefined,
-          { minimumFractionDigits: 2, maximumFractionDigits: 2 }
-        )}/$1.`
+        }), Profit Margin ${Number(tenantProfitMarginPercent).toLocaleString()}%, Credit Rate ₦${Number(
+          tenantPricePerCreditNgn
+        ).toLocaleString()}/credit, and OANDA FX ₦${updatedFx.toLocaleString(undefined, {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        })}/$1.`
       );
       if (onSaved) await onSaved();
     } catch (err: any) {
@@ -246,19 +260,50 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
     (m) => String(m.modelName).toLowerCase() === landlordModel.trim().toLowerCase()
   );
 
-  // Wholesale cost of 1 Tenant Credit (1,000 input tokens OR 250 output tokens) on the active Tenant LLM
+  const doesModelSupportWebBrowsing = (provider: string, rawModel: string): boolean => {
+    if (!rawModel || String(provider).toLowerCase() === 'ollama') return false;
+    const lower = rawModel.trim().toLowerCase().replace(/^openai:/, '');
+    if (
+      lower.includes('gpt-4.1-nano') ||
+      lower.startsWith('gpt-3.5') ||
+      lower.startsWith('gpt-4-turbo') ||
+      lower === 'gpt-4' ||
+      lower.startsWith('o1') ||
+      lower.startsWith('o3-mini') ||
+      lower.includes('noweb') ||
+      lower.includes('offline')
+    ) {
+      return false;
+    }
+    return (
+      lower.startsWith('gpt-5') ||
+      lower.startsWith('gpt-4o') ||
+      lower.startsWith('gpt-4.1') ||
+      lower.startsWith('gpt-6') ||
+      lower.startsWith('o3') ||
+      lower.startsWith('o4') ||
+      lower.includes('search') ||
+      lower.includes('web')
+    );
+  };
+
+  const landlordSupportsWeb =
+    selectedLandlordCatalogEntry?.supportsWebBrowsing !== undefined
+      ? Boolean(selectedLandlordCatalogEntry.supportsWebBrowsing)
+      : doesModelSupportWebBrowsing(landlordProvider, landlordModel);
+
   const tenantIn1mUsd =
     activeProvider === 'Ollama' ? 0 : Number(selectedCatalogEntry?.inputCostPer1mUsd ?? 0.15);
   const tenantOut1mUsd =
     activeProvider === 'Ollama' ? 0 : Number(selectedCatalogEntry?.outputCostPer1mUsd ?? 0.6);
-  const wholesalePerCreditInNgn = (tenantIn1mUsd / 1000) * persistedFxRate;
-  const wholesalePerCreditOutNgn = (tenantOut1mUsd / 4000) * persistedFxRate;
-  const worstCaseWholesalePerCreditNgn = Math.max(
-    wholesalePerCreditInNgn,
-    wholesalePerCreditOutNgn
-  );
-  const estimatedNetProfitPerCreditNgn =
-    Number(tenantPricePerCreditNgn || 0) - worstCaseWholesalePerCreditNgn;
+
+  // Live per-request example (e.g. ₦1.00 provider spend at 500% margin -> ₦5.00 charge -> 0.10 credits deducted)
+  const safeSampleSpendNgn = Math.max(0, Number(sampleRequestSpendNgn) || 0);
+  const safeMarginPct = Math.max(0, Number(tenantProfitMarginPercent) || 0);
+  const safeCreditPrice = Math.max(0.01, Number(tenantPricePerCreditNgn) || 50);
+  const sampleChargedNgn = safeSampleSpendNgn * (safeMarginPct / 100);
+  const sampleDeductedCredits = sampleChargedNgn / safeCreditPrice;
+  const sampleNetProfitNgn = sampleChargedNgn - safeSampleSpendNgn;
 
   const fullCatalog = [...openAiCatalog, ...ollamaCatalog];
 
@@ -286,14 +331,19 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onOpenProfit && (
+              <ActionButton type="button" variant="mint" size="sm" onClick={onOpenProfit}>
+                View AI Profit <ArrowUpRight className="w-3.5 h-3.5 ml-1 inline" />
+              </ActionButton>
+            )}
             {onOpenUsage && (
               <ActionButton
                 type="button"
-                variant="mint"
+                variant="outline"
                 size="sm"
                 onClick={onOpenUsage}
               >
-                View AI Usage &amp; Telemetry <ArrowUpRight className="w-3.5 h-3.5 ml-1 inline" />
+                Token Telemetry <ArrowUpRight className="w-3.5 h-3.5 ml-1 inline" />
               </ActionButton>
             )}
             <ActionButton
@@ -330,13 +380,11 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
 
           <div className="rounded-2xl bg-white/10 border border-white/15 px-4 py-3">
             <div className="text-[10.5px] text-emerald-200 font-semibold flex items-center gap-1.5">
-              <Coins className="w-3.5 h-3.5 text-[#34D399]" /> Tenant AI Credit Price
+              <Coins className="w-3.5 h-3.5 text-[#34D399]" /> Margin &amp; Credit Price
             </div>
             <div className="font-extrabold text-sm text-white mt-1">
-              ₦{Number(tenantPricePerCreditNgn || 50).toLocaleString()} / Credit{' '}
-              <span className="text-[10.5px] font-normal text-emerald-200">
-                (Min {tenantMinCreditPurchase})
-              </span>
+              {Number(tenantProfitMarginPercent || 500).toLocaleString()}% Margin · ₦
+              {Number(tenantPricePerCreditNgn || 50).toLocaleString()}/cr
             </div>
           </div>
 
@@ -373,8 +421,8 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
                   Tenant House-Hunting, Advisor &amp; Scraper LLM
                 </h3>
                 <p className="text-[11.5px] text-[#65716B] leading-relaxed">
-                  Powers Tenant AI House-Hunting search, property comparisons, tenancy agreement
-                  summaries, and live connector scraping (billed via Tenant AI Credits).
+                  Powers Tenant AI House-Hunting search, property comparisons, and live connector
+                  scraping (billed via Tenant AI Credits).
                 </p>
               </div>
               <span className="font-mono text-[11px] px-2.5 py-1 rounded-lg bg-[#EAF6EE] text-[#123D32] font-bold">
@@ -477,9 +525,22 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
                   ).
                 </p>
               </div>
-              <span className="font-mono text-[11px] px-2.5 py-1 rounded-lg bg-[#FEF3C7] text-[#92400E] font-bold">
-                {landlordProvider}:{landlordModel}
-              </span>
+              <div className="flex flex-col items-end gap-1.5">
+                <span className="font-mono text-[11px] px-2.5 py-1 rounded-lg bg-[#FEF3C7] text-[#92400E] font-bold">
+                  {landlordProvider}:{landlordModel}
+                </span>
+                <span
+                  className={`text-[10.5px] px-2.5 py-0.5 rounded-full font-extrabold ${
+                    landlordSupportsWeb
+                      ? 'bg-[#EAF6EE] text-[#16845B] border border-[#16845B]/30'
+                      : 'bg-slate-100 text-slate-700 border border-slate-300'
+                  }`}
+                >
+                  {landlordSupportsWeb
+                    ? 'Web Tools + External Market Comparison'
+                    : 'OgaLandLord Database Only (No Web)'}
+                </span>
+              </div>
             </div>
 
             <div className="grid sm:grid-cols-2 gap-3.5">
@@ -563,27 +624,47 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
 
         {/* 2. TENANT AI CREDIT PRICING & DAILY OANDA USD → NGN RATE */}
         <div className="grid lg:grid-cols-2 gap-5 text-xs">
-          {/* TENANT AI CREDIT PRICING CARD */}
+          {/* TENANT AI PROFIT MARGIN (%) & CREDIT PRICING CARD */}
           <div className="bg-white rounded-3xl border border-[#E2E7E4] p-6 space-y-4 shadow-2xs">
             <div className="space-y-1">
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#EAF6EE] text-[#123D32] text-[10.5px] font-extrabold uppercase tracking-wider">
-                <Coins className="w-3.5 h-3.5 text-[#16845B]" /> Tenant Pay-As-You-Go AI Pricing
+                <Coins className="w-3.5 h-3.5 text-[#16845B]" /> Tenant AI Profit Margin &amp; Pricing
               </span>
               <h3 className="text-base font-extrabold text-[#17211D]">
-                Tenant AI Credit Rate &amp; Bundle Pricing (4:1 Token Weight)
+                Provider Profit Margin (%) on Total Request Spend &amp; Credit Value
               </h3>
               <p className="text-[11.5px] text-[#65716B] leading-relaxed">
-                <strong>1 Credit</strong> equals <strong>1,000 input tokens</strong> or{' '}
-                <strong>250 output tokens</strong> (1 output token = 4 input tokens). Every Tenant
-                AI call deducts exact credits used and records net profit against provider token
-                spend.
+                Set the <strong>Provider Profit Margin (%)</strong> applied to the total Naira
+                amount spent on the AI provider for every tenant request. For example, if a tenant
+                request spends <strong>₦1.00</strong> and the margin is <strong>500%</strong>, the
+                tenant is charged <strong>₦5.00</strong> and the equivalent in credits is deducted.
               </p>
             </div>
 
-            <div className="grid sm:grid-cols-2 gap-3.5">
+            <div className="grid sm:grid-cols-3 gap-3.5">
               <div>
                 <label className="block text-[11px] font-bold text-[#4A5550] mb-1">
-                  Charge per 1 Credit (₦ / 1,000 In or 250 Out Tokens)
+                  Provider Profit Margin (%)
+                </label>
+                <div className="relative">
+                  <input
+                    type="number"
+                    required
+                    min={1}
+                    step="1"
+                    value={tenantProfitMarginPercent}
+                    onChange={(e) => setTenantProfitMarginPercent(Number(e.target.value) || 0)}
+                    className="w-full rounded-xl border border-[#D8DFDC] bg-white text-[#17211D] px-3.5 py-2.5 pr-8 text-sm font-extrabold tabular-nums outline-none focus:border-[#16845B]"
+                  />
+                  <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-extrabold text-[#16845B]">
+                    %
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-[#4A5550] mb-1">
+                  Value of 1 Credit (₦)
                 </label>
                 <input
                   type="number"
@@ -598,7 +679,7 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
 
               <div>
                 <label className="block text-[11px] font-bold text-[#4A5550] mb-1">
-                  Minimum Credit Purchase Quantity
+                  Min Credit Purchase
                 </label>
                 <input
                   type="number"
@@ -612,25 +693,38 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
               </div>
             </div>
 
-            {/* Unit Margin & Bundle Price Preview */}
-            <div className="rounded-2xl bg-[#F6F7F3] border border-[#E2E7E4] p-3.5 space-y-2.5 tabular-nums">
+            {/* Live Per-Request Spend -> Margin % -> Charge -> Credits Deducted Simulator */}
+            <div className="rounded-2xl bg-[#F6F7F3] border border-[#E2E7E4] p-4 space-y-2.5 tabular-nums">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-bold text-[#123D32]">
+                  Live Request Charge Preview (Test Provider Spend in ₦):
+                </span>
+                <input
+                  type="number"
+                  min={0.01}
+                  step="0.5"
+                  value={sampleRequestSpendNgn}
+                  onChange={(e) => setSampleRequestSpendNgn(Number(e.target.value) || 0)}
+                  className="w-24 rounded-lg border border-[#D8DFDC] bg-white px-2.5 py-1 text-right font-extrabold text-xs text-[#17211D]"
+                />
+              </div>
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="text-[#65716B]">
-                  Wholesale Cost / Credit ({activeProvider} · {activeModel}):
+                  Provider Spend ({formatNgnPrecise(safeSampleSpendNgn)}) ×{' '}
+                  <strong>{safeMarginPct.toLocaleString()}%</strong> Margin:
                 </span>
-                <strong className="text-[#17211D] font-mono">
-                  {formatNgnPrecise(worstCaseWholesalePerCreditNgn)}
+                <strong className="text-[#17211D] font-extrabold">
+                  {formatNgnPrecise(sampleChargedNgn)} charged ({sampleDeductedCredits.toFixed(4)} cr
+                  deducted)
                 </strong>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <span className="text-[#65716B]">Estimated Net Profit per Credit:</span>
+                <span className="text-[#65716B]">Provider Profit on Request:</span>
                 <strong
-                  className={
-                    estimatedNetProfitPerCreditNgn >= 0 ? 'text-[#16845B]' : 'text-[#C94B4B]'
-                  }
+                  className={sampleNetProfitNgn >= 0 ? 'text-[#16845B]' : 'text-[#C94B4B]'}
                 >
-                  {estimatedNetProfitPerCreditNgn >= 0 ? '+' : ''}
-                  {formatNgnPrecise(estimatedNetProfitPerCreditNgn)} / credit
+                  {sampleNetProfitNgn >= 0 ? '+' : ''}
+                  {formatNgnPrecise(sampleNetProfitNgn)} profit
                 </strong>
               </div>
               <div className="pt-2 border-t border-[#E2E7E4] flex flex-wrap gap-1.5">
@@ -859,31 +953,41 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
           },
           {
             key: 'creditMargin',
-            header: 'Wholesale / 1 Credit & Profit',
+            header: 'Provider Profit Margin & Sample Call (1k In / 500 Out)',
             headerClassName: 'text-right',
             cellClassName: 'text-right tabular-nums whitespace-nowrap',
             accessor: (m: any) => {
-              const inNgn = (Number(m.inputCostPer1mUsd || 0) / 1000) * persistedFxRate;
-              const outNgn = (Number(m.outputCostPer1mUsd || 0) / 4000) * persistedFxRate;
-              return Number(tenantPricePerCreditNgn || 0) - Math.max(inNgn, outNgn);
+              const spendUsd =
+                (1000 / 1_000_000) * Number(m.inputCostPer1mUsd || 0) +
+                (500 / 1_000_000) * Number(m.outputCostPer1mUsd || 0);
+              const spendNgn = spendUsd * persistedFxRate;
+              return spendNgn * (safeMarginPct / 100) - spendNgn;
             },
             render: (m: any) => {
-              const inNgn = (Number(m.inputCostPer1mUsd || 0) / 1000) * persistedFxRate;
-              const outNgn = (Number(m.outputCostPer1mUsd || 0) / 4000) * persistedFxRate;
-              const wholesale = Math.max(inNgn, outNgn);
-              const net = Number(tenantPricePerCreditNgn || 0) - wholesale;
+              const spendUsd =
+                (1000 / 1_000_000) * Number(m.inputCostPer1mUsd || 0) +
+                (500 / 1_000_000) * Number(m.outputCostPer1mUsd || 0);
+              const spendNgn = spendUsd * persistedFxRate;
+              const chargedNgn = spendNgn * (safeMarginPct / 100);
+              const credits = safeCreditPrice > 0 ? chargedNgn / safeCreditPrice : 0;
+              const profitNgn = chargedNgn - spendNgn;
+              if (spendNgn === 0) {
+                return (
+                  <div>
+                    <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-900 font-bold text-[10.5px]">
+                      $0 Local Spend
+                    </span>
+                  </div>
+                );
+              }
               return (
                 <div>
-                  <div
-                    className={`font-extrabold ${
-                      net >= 0 ? 'text-[#16845B]' : 'text-[#C94B4B]'
-                    }`}
-                  >
-                    {net >= 0 ? '+' : ''}
-                    {formatNgnPrecise(net)} / cr
+                  <div className="font-extrabold text-[#16845B]">
+                    {safeMarginPct.toLocaleString()}% Margin → +{formatNgnPrecise(profitNgn)}
                   </div>
                   <div className="text-[10px] font-mono text-[#65716B]">
-                    Cost: {formatNgnPrecise(wholesale)}
+                    Spend {formatNgnPrecise(spendNgn)} → Charge {formatNgnPrecise(chargedNgn)} (
+                    {credits.toFixed(4)} cr)
                   </div>
                 </div>
               );

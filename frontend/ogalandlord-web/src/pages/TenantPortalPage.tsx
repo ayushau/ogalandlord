@@ -2,7 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import * as signalR from '@microsoft/signalr';
 import {
+  ArrowLeft,
   ArrowUp,
+  Bath,
+  BedDouble,
   Bell,
   Bot,
   Building2,
@@ -19,13 +22,18 @@ import {
   Home,
   Images,
   KeyRound,
+  Lock,
   LogOut,
+  MapPin,
   Megaphone,
   Menu,
   MessageSquare,
+  Paperclip,
   PanelLeft,
   Plus,
   RefreshCw,
+  Scale,
+  Search,
   Send,
   ShieldCheck,
   Sparkles,
@@ -40,6 +48,20 @@ import {
 import { BrandLogo } from '@shared-ui/BrandLogo';
 import { ActionButton } from '@shared-ui/ActionButton';
 import { ImageSlideLightbox } from '@shared-ui/ImageSlideLightbox';
+import { ChatGptMarkdownStream } from '@shared-ui/ChatGptMarkdownStream';
+import {
+  CHAT_ALLOWED_ACCEPT,
+  ChatMessageAttachmentsList,
+  ChatStagedAttachmentsTray,
+  ChatTypingIndicatorBanner,
+  revokeStagedChatFiles,
+  StagedChatAttachment,
+  uploadStagedChatAttachments,
+  validateAndStageChatFiles,
+} from '@shared-ui/ChatAttachmentWidgets';
+import { ModalErrorAlert, StatusBanner, formatErrorMessage, parseApiErrorResponse } from '@shared-ui/StatusBanner';
+import { useWarningConfirm } from '@shared-ui/WarningConfirmDialog';
+import { ValuationBadge, ConfidenceBadge } from '@shared-ui/ValuationBadges';
 import { formatNaira } from '@shared-ui/tokens';
 import {
   formatAgreementStatus,
@@ -51,9 +73,12 @@ import { API_BASE, apiFetch, HUB_URL } from '../lib/api';
 import { performPlatformCheckout } from '../lib/checkout';
 import { useAuth } from '../context/AuthContext';
 import { useRuntimeMode } from '../hooks/useRuntimeMode';
+import { useNigeriaLocations } from '../hooks/useNigeriaLocations';
 
 interface UploadedPhotoDraft {
-  objectKey: string;
+  localId: string;
+  file?: File;
+  objectKey?: string;
   previewUrl: string;
   fileName: string;
 }
@@ -61,6 +86,7 @@ interface UploadedPhotoDraft {
 type TenantSection =
   | 'dashboard'
   | 'my-tenancy'
+  | 'activate-invitation'
   | 'agreements'
   | 'payments'
   | 'maintenance'
@@ -69,6 +95,7 @@ type TenantSection =
   | 'messages'
   | 'notifications'
   | 'ai-assistant'
+  | 'house-hunting'
   | 'credits';
 
 interface TenantNavItem {
@@ -76,6 +103,7 @@ interface TenantNavItem {
   icon: React.ComponentType<{ className?: string }>;
   label: string;
   pageTitle: string;
+  requiresTenancy?: boolean;
 }
 
 interface TenantNavGroup {
@@ -98,16 +126,24 @@ const TENANT_NAV_GROUPS: TenantNavGroup[] = [
         pageTitle: 'Tenant Dashboard',
       },
       {
+        id: 'activate-invitation',
+        icon: KeyRound,
+        label: 'Activate Invitation Code',
+        pageTitle: 'Activate Tenancy Invitation Code',
+      },
+      {
         id: 'my-tenancy',
         icon: Building2,
         label: 'My Tenancy & Property',
         pageTitle: 'My Tenancy & Apartment Details',
+        requiresTenancy: true,
       },
       {
         id: 'agreements',
         icon: FileText,
         label: 'Tenancy Agreements',
         pageTitle: 'My Tenancy Agreements',
+        requiresTenancy: true,
       },
     ],
   },
@@ -121,6 +157,7 @@ const TENANT_NAV_GROUPS: TenantNavGroup[] = [
         icon: CreditCard,
         label: 'Payments & Receipts',
         pageTitle: 'Rent Schedule, Payment History & Official Receipts',
+        requiresTenancy: true,
       },
     ],
   },
@@ -134,24 +171,28 @@ const TENANT_NAV_GROUPS: TenantNavGroup[] = [
         icon: Wrench,
         label: 'Maintenance Requests',
         pageTitle: 'Maintenance & Repair Requests',
+        requiresTenancy: true,
       },
       {
         id: 'announcements',
         icon: Megaphone,
         label: 'Announcements',
         pageTitle: 'Property & Estate Announcements',
+        requiresTenancy: true,
       },
       {
         id: 'chat-room',
         icon: Users,
         label: 'Property Chat Room',
         pageTitle: 'Property Residents & Management Chat Room',
+        requiresTenancy: true,
       },
       {
         id: 'messages',
         icon: MessageSquare,
         label: 'Message Landlord',
         pageTitle: 'Direct Messages with Landlord / Manager',
+        requiresTenancy: true,
       },
       {
         id: 'notifications',
@@ -170,13 +211,19 @@ const TENANT_NAV_GROUPS: TenantNavGroup[] = [
         id: 'ai-assistant',
         icon: Bot,
         label: 'AI Assistant',
-        pageTitle: 'AI Assistant (Lease Guidance & House Hunting)',
+        pageTitle: 'AI House-Hunting Assistant',
+      },
+      {
+        id: 'house-hunting',
+        icon: Compass,
+        label: 'House Hunting & Rent Check',
+        pageTitle: 'Verified Rentals & Fair-Rent Check',
       },
       {
         id: 'credits',
         icon: Coins,
-        label: 'AI Credits & Usage',
-        pageTitle: 'Pay-As-You-Go AI Credits & Token Ledger',
+        label: 'AI Credits',
+        pageTitle: 'AI Credits & Usage History',
       },
     ],
   },
@@ -206,8 +253,9 @@ interface TenantAiThread {
 }
 
 export const TenantPortalPage: React.FC = () => {
-  const { user, logout } = useAuth();
+  const { user, logout, refreshMe } = useAuth();
   const { isLiveMode } = useRuntimeMode();
+  const { states: nigeriaStates, getLgasForState } = useNigeriaLocations();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -220,11 +268,14 @@ export const TenantPortalPage: React.FC = () => {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
 
-  // Profile Dropdown in Top-Right Header
+  // Notification & Profile Dropdowns in Top-Right Header
+  const [tenantNotifOpen, setTenantNotifOpen] = useState<boolean>(false);
+  const tenantNotifMenuRef = useRef<HTMLDivElement | null>(null);
   const [profileOpen, setProfileOpen] = useState<boolean>(false);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [summary, setSummary] = useState<any | null>(null);
+  const [summaryLoaded, setSummaryLoaded] = useState<boolean>(false);
   const [selectedTenancyId, setSelectedTenancyId] = useState<string>('');
   const [banner, setBanner] = useState<string | null>(null);
 
@@ -253,7 +304,29 @@ export const TenantPortalPage: React.FC = () => {
   const [chatRoomConv, setChatRoomConv] = useState<any | null>(null);
   const [chatRoomMessages, setChatRoomMessages] = useState<any[]>([]);
   const [chatRoomInput, setChatRoomInput] = useState('');
+  const [chatRoomScope, setChatRoomScope] = useState<'Portfolio' | 'Property'>('Portfolio');
   const [joiningRoom, setJoiningRoom] = useState(false);
+  const [fellowTenants, setFellowTenants] = useState<any[]>([]);
+  const [loadingFellows, setLoadingFellows] = useState(false);
+  const [startingPeerId, setStartingPeerId] = useState<string | null>(null);
+  const selectedConvIdRef = useRef<string | null>(null);
+  const chatRoomConvIdRef = useRef<string | null>(null);
+  const tenantHubConnRef = useRef<signalR.HubConnection | null>(null);
+  const directMessagesEndRef = useRef<HTMLDivElement | null>(null);
+  const roomMessagesEndRef = useRef<HTMLDivElement | null>(null);
+  const directFileInputRef = useRef<HTMLInputElement | null>(null);
+  const roomFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [directStagedFiles, setDirectStagedFiles] = useState<StagedChatAttachment[]>([]);
+  const [roomStagedFiles, setRoomStagedFiles] = useState<StagedChatAttachment[]>([]);
+  const [sendingDirectMsg, setSendingDirectMsg] = useState(false);
+  const [sendingRoomMsg, setSendingRoomMsg] = useState(false);
+  const [tenantMobileThreadOpen, setTenantMobileThreadOpen] = useState(false);
+  const [roomNeighborsOpen, setRoomNeighborsOpen] = useState(false);
+  const [tenantTypingByConv, setTenantTypingByConv] = useState<
+    Record<string, Record<string, { name: string; expiresAt: number }>>
+  >({});
+  const tenantLastTypingRef = useRef<Record<string, number>>({});
+  const tenantTypingStopTimersRef = useRef<Record<string, number>>({});
 
   // Notifications & Preferences
   const [notifications, setNotifications] = useState<any[]>([]);
@@ -265,13 +338,15 @@ export const TenantPortalPage: React.FC = () => {
     whatsAppEnabled: false,
   });
 
-  // ChatGPT-Style Multi-Thread Tenant AI Assistant State
+  // Multi-Thread Tenant AI House-Hunting Assistant State
   const aiStorageKey = `ogl_tenant_portal_ai_threads_${user?.id || 'guest'}`;
   const [aiThreads, setAiThreads] = useState<TenantAiThread[]>(() => {
     try {
       const saved = localStorage.getItem(aiStorageKey);
       const parsed = saved ? JSON.parse(saved) : null;
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.map((t: any) => ({ ...t, domain: 'HouseHunting' as const }));
+      }
     } catch {
       // ignore
     }
@@ -280,17 +355,41 @@ export const TenantPortalPage: React.FC = () => {
         id: `t-thread-${Date.now()}`,
         title: 'New conversation',
         updatedAt: 'Just now',
-        domain: 'Agreement',
+        domain: 'HouseHunting',
         messages: [],
       },
     ];
   });
   const [activeAiThreadId, setActiveAiThreadId] = useState<string>('');
   const [aiSidebarOpen, setAiSidebarOpen] = useState<boolean>(true);
-  const [aiDomain, setAiDomain] = useState<'Agreement' | 'HouseHunting'>('Agreement');
+  const [aiDomain, setAiDomain] = useState<'Agreement' | 'HouseHunting'>('HouseHunting');
+  const [aiSelectedState, setAiSelectedState] = useState<string>(
+    () => sessionStorage.getItem('ogl_tenant_ai_selected_state') || ''
+  );
   const [aiInput, setAiInput] = useState<string>('');
   const [aiLoading, setAiLoading] = useState<boolean>(false);
+  const [aiStatusText, setAiStatusText] = useState<string>('Thinking…');
+  const [typingBotId, setTypingBotId] = useState<string | null>(null);
+  const [sseBotId, setSseBotId] = useState<string | null>(null);
+  const { requestWarningConfirm, warningDialogNode } = useWarningConfirm();
   const aiEndRef = useRef<HTMLDivElement | null>(null);
+
+  // House Hunting & Fair-Rent Check State (Consolidated into Tenant Portal)
+  const [hhQuery, setHhQuery] = useState<string>(() => searchParams.get('query') || '');
+  const [hhState, setHhState] = useState<string>(() => searchParams.get('state') || '');
+  const [hhBedrooms, setHhBedrooms] = useState<string>(() => searchParams.get('bedrooms') || '');
+  const [hhMaxRent, setHhMaxRent] = useState<string>('');
+  const [hhListings, setHhListings] = useState<any[]>([]);
+  const [hhTotalCount, setHhTotalCount] = useState<number>(0);
+  const [hhSearching, setHhSearching] = useState<boolean>(false);
+
+  const [evalState, setEvalState] = useState<string>('Lagos');
+  const [evalCity, setEvalCity] = useState<string>('Eti-Osa');
+  const [evalNeighbourhood, setEvalNeighbourhood] = useState<string>('Lekki Phase 1');
+  const [evalBedrooms, setEvalBedrooms] = useState<number>(2);
+  const [evalRent, setEvalRent] = useState<number>(3500000);
+  const [evalResult, setEvalResult] = useState<any | null>(null);
+  const [evalLoading, setEvalLoading] = useState<boolean>(false);
 
   const [lightbox, setLightbox] = useState<{
     open: boolean;
@@ -316,9 +415,15 @@ export const TenantPortalPage: React.FC = () => {
       if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
         setProfileOpen(false);
       }
+      if (tenantNotifMenuRef.current && !tenantNotifMenuRef.current.contains(e.target as Node)) {
+        setTenantNotifOpen(false);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setProfileOpen(false);
+      if (e.key === 'Escape') {
+        setProfileOpen(false);
+        setTenantNotifOpen(false);
+      }
     };
     document.addEventListener('mousedown', onDocClick);
     document.addEventListener('keydown', onKey);
@@ -350,6 +455,7 @@ export const TenantPortalPage: React.FC = () => {
         apiFetch<any>('/notifications/preferences').catch(() => null),
       ]);
       setSummary(res);
+      setSummaryLoaded(true);
       setCreditWallet(walletRes);
       setCreditConfig(cfgRes);
       const directConvs = (convsRes || []).filter(
@@ -365,11 +471,16 @@ export const TenantPortalPage: React.FC = () => {
       setNotifications(notifsRes || []);
       if (prefsRes) setNotifPrefs(prefsRes);
 
-      if (res?.tenancies?.length > 0 && !selectedTenancyId) {
-        const ongoing = res.tenancies.find((t: any) =>
-          isTenancyOngoing(t.status, t.endDateUtc)
-        );
-        setSelectedTenancyId((ongoing || res.tenancies[0]).id);
+      const activeList = (res?.tenancies || []).filter(
+        (t: any) =>
+          (t.status === 'Active' || t.status === 'ExpiringSoon') &&
+          (!t.endDateUtc || new Date(t.endDateUtc).getTime() >= Date.now())
+      );
+      if (activeList.length > 0 && !selectedTenancyId) {
+        setSelectedTenancyId(activeList[0].id);
+      } else if (activeList.length === 0) {
+        setSelectedTenancyId('');
+        setAiDomain('HouseHunting');
       }
     } catch (err: any) {
       setBanner(err.message);
@@ -381,65 +492,295 @@ export const TenantPortalPage: React.FC = () => {
       navigate(isLiveMode ? '/login' : '/login?demo=tenant');
       return;
     }
+    if (user.organisations && user.organisations.length > 0) {
+      navigate('/landlord', { replace: true });
+      return;
+    }
     loadAllTenantData();
   }, [user, isLiveMode]);
 
   const allTenancies: any[] = summary?.tenancies || [];
+  const ongoingTenancies: any[] = allTenancies.filter(
+    (t) =>
+      (t.status === 'Active' || t.status === 'ExpiringSoon') &&
+      (!t.endDateUtc || new Date(t.endDateUtc).getTime() >= Date.now())
+  );
+  const hasActiveTenancy: boolean = summaryLoaded
+    ? Boolean(summary?.hasActiveTenancy ?? ongoingTenancies.length > 0)
+    : Boolean(user?.hasActiveTenancy);
   const pendingInvitations: any[] = summary?.pendingInvitations || [];
-  const activeTenancy =
-    allTenancies.find((t) => t.id === selectedTenancyId) || allTenancies[0] || null;
+  const activeTenancy = hasActiveTenancy
+    ? ongoingTenancies.find((t) => t.id === selectedTenancyId) || ongoingTenancies[0] || null
+    : null;
   const activeUnitBills: any[] = (summary?.unitBills || []).filter(
     (b: any) => activeTenancy && b.unitId === activeTenancy.unitId
   );
+
+  useEffect(() => {
+    if (!hasActiveTenancy && aiDomain === 'Agreement') {
+      setAiDomain('HouseHunting');
+    }
+  }, [hasActiveTenancy, aiDomain]);
 
   const [inviteCodeInput, setInviteCodeInput] = useState(
     () => sessionStorage.getItem('ogl_pending_invite_code') || ''
   );
 
-  // Real-time SignalR for Direct Landlord Conversations
   useEffect(() => {
-    if (!selectedConvId) return;
-    apiFetch<any[]>(`/conversations/${selectedConvId}/messages`)
-      .then((m) => setConvMessages(m || []))
-      .catch(() => {});
+    selectedConvIdRef.current = selectedConvId;
+  }, [selectedConvId]);
 
+  useEffect(() => {
+    chatRoomConvIdRef.current = chatRoomConv?.id || null;
+  }, [chatRoomConv?.id]);
+
+  useEffect(() => {
+    if (section === 'messages') {
+      directMessagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [convMessages.length, section]);
+
+  useEffect(() => {
+    if (section === 'chat-room') {
+      roomMessagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [chatRoomMessages.length, section]);
+
+  const refreshDirectConversations = async () => {
+    try {
+      const convsRes = await apiFetch<any[]>('/conversations');
+      const directConvs = (convsRes || []).filter(
+        (c: any) =>
+          c.conversationType !== 'GroupChatroom' &&
+          c.conversationType !== 3 &&
+          c.conversationType !== 'PropertyChatRoom'
+      );
+      setConversations(directConvs);
+      if (directConvs.length > 0 && !selectedConvIdRef.current) {
+        setSelectedConvId(directConvs[0].id);
+      }
+      return directConvs;
+    } catch {
+      return [];
+    }
+  };
+
+  const loadFellowTenants = async (tenancyId: string) => {
+    setLoadingFellows(true);
+    try {
+      const peers = await apiFetch<any[]>(
+        `/tenant-portal/fellow-tenants?tenancyId=${encodeURIComponent(tenancyId)}`
+      );
+      setFellowTenants(Array.isArray(peers) ? peers : []);
+    } catch {
+      setFellowTenants([]);
+    } finally {
+      setLoadingFellows(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTenancy?.id && hasActiveTenancy) {
+      loadFellowTenants(activeTenancy.id);
+    } else {
+      setFellowTenants([]);
+    }
+  }, [activeTenancy?.id, hasActiveTenancy]);
+
+  // Unified Real-time SignalR for Tenant (Landlord Direct, Fellow Tenant 1-on-1, Community Rooms & Live Notifications)
+  useEffect(() => {
+    if (!user) return;
     const token = localStorage.getItem('ogl_access_token') || '';
     const conn = new signalR.HubConnectionBuilder()
       .withUrl(HUB_URL, { accessTokenFactory: () => token })
       .withAutomaticReconnect()
       .build();
+    tenantHubConnRef.current = conn;
 
-    conn.on('ReceiveConversationMessage', (msg: any) => {
-      if (msg.conversationId === selectedConvId) {
-        setConvMessages((prev) =>
-          prev.some((x) => x.id === msg.id) ? prev : [...prev, msg]
-        );
+    const onIncoming = (msg: any) => {
+      if (!msg?.id) return;
+      if (msg.conversationId === selectedConvIdRef.current) {
+        setConvMessages((prev) => (prev.some((x) => x.id === msg.id) ? prev : [...prev, msg]));
       }
-    });
+      if (msg.conversationId === chatRoomConvIdRef.current) {
+        setChatRoomMessages((prev) => (prev.some((x) => x.id === msg.id) ? prev : [...prev, msg]));
+      }
+      if (msg.conversationId && msg.senderUserId) {
+        setTenantTypingByConv((prev) => {
+          const convMap = prev[msg.conversationId];
+          if (!convMap || !convMap[msg.senderUserId]) return prev;
+          const nextConv = { ...convMap };
+          delete nextConv[msg.senderUserId];
+          return { ...prev, [msg.conversationId]: nextConv };
+        });
+      }
+      if (msg.conversationId !== chatRoomConvIdRef.current) {
+        refreshDirectConversations();
+      }
+    };
+
+    const onUserTyping = (evt: any) => {
+      const cId = evt?.conversationId;
+      const sId = evt?.senderUserId;
+      if (!cId || !sId || sId === user?.id) return;
+      setTenantTypingByConv((prev) => {
+        const nextConv = { ...(prev[cId] || {}) };
+        if (evt.isTyping) {
+          nextConv[sId] = {
+            name: evt.senderName || 'Participant',
+            expiresAt: Date.now() + 4500,
+          };
+        } else {
+          delete nextConv[sId];
+        }
+        return { ...prev, [cId]: nextConv };
+      });
+    };
+
+    const onReceiveNotification = () => {
+      apiFetch<any[]>('/notifications')
+        .then((list) => {
+          if (Array.isArray(list)) setNotifications(list);
+        })
+        .catch(() => {});
+    };
+
+    conn.on('ReceiveConversationMessage', onIncoming);
+    conn.on('ReceiveMessage', onIncoming);
+    conn.on('UserTyping', onUserTyping);
+    conn.on('ReceiveNotification', onReceiveNotification);
 
     conn
       .start()
-      .then(() => conn.invoke('JoinConversation', selectedConvId))
+      .then(() => {
+        if (hasActiveTenancy && selectedConvIdRef.current) {
+          conn.invoke('JoinConversation', selectedConvIdRef.current).catch(() => {});
+        }
+        if (hasActiveTenancy && chatRoomConvIdRef.current) {
+          conn.invoke('JoinConversation', chatRoomConvIdRef.current).catch(() => {});
+        }
+      })
       .catch(() => {});
 
     return () => {
+      tenantHubConnRef.current = null;
       conn.stop();
     };
-  }, [selectedConvId]);
+  }, [user?.id, hasActiveTenancy]);
 
-  // Auto-join Property Residents Chat Room when opening chat-room section
-  const ensurePropertyChatRoom = async (tenancyToJoin?: any) => {
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setTenantTypingByConv((prev) => {
+        let changed = false;
+        const next: typeof prev = {};
+        for (const [cid, map] of Object.entries(prev)) {
+          const kept: Record<string, { name: string; expiresAt: number }> = {};
+          for (const [uidKey, entry] of Object.entries(map)) {
+            if (entry.expiresAt > now) {
+              kept[uidKey] = entry;
+            } else {
+              changed = true;
+            }
+          }
+          if (Object.keys(kept).length > 0) next[cid] = kept;
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const emitTenantTyping = (convId: string | null | undefined, isTyping: boolean) => {
+    if (!convId || !hasActiveTenancy) return;
+    const now = Date.now();
+    if (isTyping && now - (tenantLastTypingRef.current[convId] || 0) < 1600) return;
+    if (isTyping) tenantLastTypingRef.current[convId] = now;
+
+    const myName =
+      activeTenancy?.tenantName ||
+      `${user?.firstName || ''} ${user?.lastName || ''}`.trim() ||
+      'Tenant';
+
+    if (tenantHubConnRef.current?.state === signalR.HubConnectionState.Connected) {
+      tenantHubConnRef.current.invoke('SendTyping', convId, myName, isTyping).catch(() => {});
+    } else {
+      apiFetch(`/conversations/${convId}/typing`, {
+        method: 'POST',
+        body: JSON.stringify({ isTyping, senderName: myName }),
+      }).catch(() => {});
+    }
+  };
+
+  const handleOpenTenantChatAttachment = async (conversationId: string, att: any) => {
+    try {
+      if (att?.id) {
+        const res = await apiFetch<any>(
+          `/conversations/${conversationId}/attachments/${att.id}/url`
+        ).catch(() => null);
+        if (res?.url) {
+          window.open(res.url, '_blank', 'noopener,noreferrer');
+          return;
+        }
+      }
+      const fallback = att?.viewUrl || att?.fileUrl;
+      if (fallback) window.open(fallback, '_blank', 'noopener,noreferrer');
+    } catch (err: any) {
+      setBanner(err.message || 'Unable to open chat attachment.');
+    }
+  };
+
+  useEffect(() => {
+    if (!selectedConvId || !hasActiveTenancy) {
+      setConvMessages([]);
+      return;
+    }
+    if (tenantHubConnRef.current?.state === signalR.HubConnectionState.Connected) {
+      tenantHubConnRef.current.invoke('JoinConversation', selectedConvId).catch(() => {});
+    }
+    // Only mark conversation read when Tenant is viewing the Direct Messages section
+    if (section !== 'messages') return;
+
+    apiFetch<any[]>(`/conversations/${selectedConvId}/messages`)
+      .then((m) => {
+        setConvMessages(m || []);
+        setConversations((prev) =>
+          prev.map((c) => (c.id === selectedConvId ? { ...c, hasUnread: false } : c))
+        );
+        apiFetch<any[]>('/notifications')
+          .then((list) => {
+            if (Array.isArray(list)) setNotifications(list);
+          })
+          .catch(() => {});
+      })
+      .catch(() => {});
+  }, [selectedConvId, hasActiveTenancy, section]);
+
+  // Auto-join Community Chat Room (Portfolio-wide across same Landlord OR Building-only)
+  const ensurePropertyChatRoom = async (
+    tenancyToJoin?: any,
+    scopeOverride?: 'Portfolio' | 'Property'
+  ) => {
     const target = tenancyToJoin || activeTenancy;
-    if (!target) return;
+    const targetScope = scopeOverride || chatRoomScope;
+    if (!target || !hasActiveTenancy) return;
     setJoiningRoom(true);
     try {
       const room = await apiFetch<any>('/tenant-portal/join-property-chatroom', {
         method: 'POST',
-        body: JSON.stringify({ tenancyId: target.id }),
+        body: JSON.stringify({ tenancyId: target.id, scope: targetScope }),
       });
       setChatRoomConv(room);
       const msgs = await apiFetch<any[]>(`/conversations/${room.id}/messages`).catch(() => []);
       setChatRoomMessages(msgs || []);
+      apiFetch<any[]>('/notifications')
+        .then((list) => {
+          if (Array.isArray(list)) setNotifications(list);
+        })
+        .catch(() => {});
+      if (tenantHubConnRef.current?.state === signalR.HubConnectionState.Connected) {
+        tenantHubConnRef.current.invoke('JoinConversation', room.id).catch(() => {});
+      }
     } catch (err: any) {
       setBanner(err.message);
     } finally {
@@ -448,37 +789,33 @@ export const TenantPortalPage: React.FC = () => {
   };
 
   useEffect(() => {
-    if (section === 'chat-room' && activeTenancy) {
-      ensurePropertyChatRoom(activeTenancy);
+    if (section === 'chat-room' && activeTenancy && hasActiveTenancy) {
+      ensurePropertyChatRoom(activeTenancy, chatRoomScope);
     }
-  }, [section, activeTenancy?.id]);
+  }, [section, activeTenancy?.id, chatRoomScope, hasActiveTenancy]);
 
-  // Real-time SignalR for Property Chat Room
   useEffect(() => {
-    if (!chatRoomConv?.id) return;
-    const token = localStorage.getItem('ogl_access_token') || '';
-    const conn = new signalR.HubConnectionBuilder()
-      .withUrl(HUB_URL, { accessTokenFactory: () => token })
-      .withAutomaticReconnect()
-      .build();
-
-    conn.on('ReceiveConversationMessage', (msg: any) => {
-      if (msg.conversationId === chatRoomConv.id) {
-        setChatRoomMessages((prev) =>
-          prev.some((x) => x.id === msg.id) ? prev : [...prev, msg]
-        );
+    if (!hasActiveTenancy || (section !== 'messages' && section !== 'chat-room')) return;
+    const timer = window.setInterval(() => {
+      if (section === 'messages') {
+        refreshDirectConversations();
+        if (selectedConvIdRef.current) {
+          apiFetch<any[]>(`/conversations/${selectedConvIdRef.current}/messages`)
+            .then((m) => {
+              if (Array.isArray(m)) setConvMessages(m);
+            })
+            .catch(() => {});
+        }
+      } else if (section === 'chat-room' && chatRoomConvIdRef.current) {
+        apiFetch<any[]>(`/conversations/${chatRoomConvIdRef.current}/messages`)
+          .then((m) => {
+            if (Array.isArray(m)) setChatRoomMessages(m);
+          })
+          .catch(() => {});
       }
-    });
-
-    conn
-      .start()
-      .then(() => conn.invoke('JoinConversation', chatRoomConv.id))
-      .catch(() => {});
-
-    return () => {
-      conn.stop();
-    };
-  }, [chatRoomConv?.id]);
+    }, 6000);
+    return () => window.clearInterval(timer);
+  }, [section, hasActiveTenancy]);
 
   const handleInlineAcceptInvite = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -490,12 +827,69 @@ export const TenantPortalPage: React.FC = () => {
       });
       sessionStorage.removeItem('ogl_pending_invite_code');
       setInviteCodeInput('');
-      setBanner('Tenancy invitation accepted! Your apartment and agreement are now active.');
+      setBanner(
+        `Tenancy invitation accepted! Your tenancy email has been updated to ${
+          user?.email || 'your account email'
+        }, and all tenancy features are now unlocked.`
+      );
+      await refreshMe().catch(() => {});
       await loadAllTenantData();
+      if (section === 'activate-invitation') {
+        switchSection('my-tenancy');
+      }
     } catch (err: any) {
       setBanner(err.message);
     }
   };
+
+  const runHouseHuntingDirectorySearch = async () => {
+    setHhSearching(true);
+    try {
+      const qs = new URLSearchParams();
+      if (hhQuery.trim()) qs.set('query', hhQuery.trim());
+      if (hhState) qs.set('state', hhState);
+      if (hhBedrooms) qs.set('minBedrooms', hhBedrooms);
+      if (hhMaxRent) qs.set('maxRent', hhMaxRent);
+      qs.set('pageSize', '24');
+      const res = await apiFetch<any>(`/listings?${qs.toString()}`);
+      const items = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
+      setHhListings(items);
+      setHhTotalCount(Number(res?.totalCount ?? items.length));
+    } catch (err: any) {
+      setBanner(err.message || 'Unable to search verified rental listings.');
+    } finally {
+      setHhSearching(false);
+    }
+  };
+
+  const handleEvaluateRentBenchmark = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEvalLoading(true);
+    try {
+      const res = await apiFetch<any>('/valuations/evaluate', {
+        method: 'POST',
+        body: JSON.stringify({
+          state: evalState,
+          cityOrLga: evalCity,
+          neighbourhood: evalNeighbourhood.trim(),
+          propertyType: 'FlatApartment',
+          bedrooms: Number(evalBedrooms),
+          askingRent: Number(evalRent),
+        }),
+      });
+      setEvalResult(res);
+    } catch (err: any) {
+      setBanner(err.message || 'Unable to evaluate rent benchmark.');
+    } finally {
+      setEvalLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (section === 'house-hunting' && hhListings.length === 0) {
+      runHouseHuntingDirectorySearch();
+    }
+  }, [section]);
 
   const handleOpenLandlordDirectChat = async () => {
     if (!activeTenancy) {
@@ -507,17 +901,50 @@ export const TenantPortalPage: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({ tenancyId: activeTenancy.id }),
       });
-      await loadAllTenantData();
+      await refreshDirectConversations();
       setSelectedConvId(conv.id);
+      setTenantMobileThreadOpen(true);
+      setNewThreadOpen(false);
+      const msgs = await apiFetch<any[]>(`/conversations/${conv.id}/messages`).catch(() => []);
+      setConvMessages(msgs || []);
       switchSection('messages');
     } catch (err: any) {
       setBanner(err.message);
     }
   };
 
+  const handleStartPeerTenantChat = async (peerUserId: string) => {
+    if (!activeTenancy) return;
+    setStartingPeerId(peerUserId);
+    try {
+      const conv = await apiFetch<any>('/tenant-portal/message-peer-tenant', {
+        method: 'POST',
+        body: JSON.stringify({
+          tenancyId: activeTenancy.id,
+          targetTenantUserId: peerUserId,
+        }),
+      });
+      await refreshDirectConversations();
+      setSelectedConvId(conv.id);
+      setTenantMobileThreadOpen(true);
+      setNewThreadOpen(false);
+      setRoomNeighborsOpen(false);
+      const msgs = await apiFetch<any[]>(`/conversations/${conv.id}/messages`).catch(() => []);
+      setConvMessages(msgs || []);
+      switchSection('messages');
+    } catch (err: any) {
+      setBanner(err.message || 'Unable to open chat with fellow tenant.');
+    } finally {
+      setStartingPeerId(null);
+    }
+  };
+
+  const [newThreadError, setNewThreadError] = useState<string | null>(null);
+
   const handleCreateNewLandlordThread = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeTenancy || !newInitialMsg.trim()) return;
+    setNewThreadError(null);
     try {
       const conv = await apiFetch<any>('/tenant-portal/message-landlord', {
         method: 'POST',
@@ -529,47 +956,114 @@ export const TenantPortalPage: React.FC = () => {
       });
       setNewSubject('');
       setNewInitialMsg('');
+      setNewThreadError(null);
       setNewThreadOpen(false);
       await loadAllTenantData();
       setSelectedConvId(conv.id);
     } catch (err: any) {
-      setBanner(err.message);
+      setNewThreadError(formatErrorMessage(err, 'Unable to start conversation with your landlord.'));
     }
   };
 
   const handleSendDirectMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedConvId || !msgText.trim()) return;
+    if (
+      !selectedConvId ||
+      (!msgText.trim() && directStagedFiles.length === 0) ||
+      sendingDirectMsg
+    )
+      return;
     const text = msgText.trim();
+    const filesToSend = [...directStagedFiles];
     setMsgText('');
+    setDirectStagedFiles([]);
+    setSendingDirectMsg(true);
+    if (tenantTypingStopTimersRef.current[selectedConvId]) {
+      window.clearTimeout(tenantTypingStopTimersRef.current[selectedConvId]);
+    }
+    emitTenantTyping(selectedConvId, false);
     try {
+      const token = localStorage.getItem('ogl_access_token') || '';
+      const uploadedAtts =
+        filesToSend.length > 0
+          ? await uploadStagedChatAttachments(
+              API_BASE,
+              selectedConvId,
+              filesToSend,
+              { Authorization: `Bearer ${token}` },
+              parseApiErrorResponse
+            )
+          : [];
+
       const sent = await apiFetch<any>(`/conversations/${selectedConvId}/messages`, {
         method: 'POST',
-        body: JSON.stringify({ body: text }),
+        body: JSON.stringify({
+          body: text,
+          attachments: uploadedAtts.length > 0 ? uploadedAtts : undefined,
+        }),
       });
+      revokeStagedChatFiles(filesToSend);
       setConvMessages((prev) =>
         prev.some((x) => x.id === sent.id) ? prev : [...prev, sent]
       );
+      refreshDirectConversations();
     } catch (err: any) {
+      setMsgText(text);
+      setDirectStagedFiles(filesToSend);
       setBanner(err.message);
+    } finally {
+      setSendingDirectMsg(false);
     }
   };
 
   const handleSendChatRoomMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!chatRoomConv?.id || !chatRoomInput.trim()) return;
+    if (
+      !chatRoomConv?.id ||
+      (!chatRoomInput.trim() && roomStagedFiles.length === 0) ||
+      sendingRoomMsg
+    )
+      return;
     const text = chatRoomInput.trim();
+    const filesToSend = [...roomStagedFiles];
+    const roomId = chatRoomConv.id;
     setChatRoomInput('');
+    setRoomStagedFiles([]);
+    setSendingRoomMsg(true);
+    if (tenantTypingStopTimersRef.current[roomId]) {
+      window.clearTimeout(tenantTypingStopTimersRef.current[roomId]);
+    }
+    emitTenantTyping(roomId, false);
     try {
-      const sent = await apiFetch<any>(`/conversations/${chatRoomConv.id}/messages`, {
+      const token = localStorage.getItem('ogl_access_token') || '';
+      const uploadedAtts =
+        filesToSend.length > 0
+          ? await uploadStagedChatAttachments(
+              API_BASE,
+              roomId,
+              filesToSend,
+              { Authorization: `Bearer ${token}` },
+              parseApiErrorResponse
+            )
+          : [];
+
+      const sent = await apiFetch<any>(`/conversations/${roomId}/messages`, {
         method: 'POST',
-        body: JSON.stringify({ body: text }),
+        body: JSON.stringify({
+          body: text,
+          attachments: uploadedAtts.length > 0 ? uploadedAtts : undefined,
+        }),
       });
+      revokeStagedChatFiles(filesToSend);
       setChatRoomMessages((prev) =>
         prev.some((x) => x.id === sent.id) ? prev : [...prev, sent]
       );
     } catch (err: any) {
+      setChatRoomInput(text);
+      setRoomStagedFiles(filesToSend);
       setBanner(err.message);
+    } finally {
+      setSendingRoomMsg(false);
     }
   };
 
@@ -591,18 +1085,42 @@ export const TenantPortalPage: React.FC = () => {
     }
   };
 
-  const handlePhotoFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePhotoFilesSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     if (files.length === 0 || !activeTenancy) return;
+
+    const stagedBatch: UploadedPhotoDraft[] = files.map((file, idx) => ({
+      localId: `mnt-draft-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      file,
+      previewUrl: URL.createObjectURL(file),
+      fileName: file.name,
+    }));
+
+    setMntPhotos((prev) => [...prev, ...stagedBatch]);
+    setBanner(
+      `Staged ${stagedBatch.length} photo(s) for local preview. They will be published to Google Cloud only when you submit your request.`
+    );
+    e.target.value = '';
+  };
+
+  const handleSubmitMaintenance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeTenancy) return;
 
     setUploadingPhoto(true);
     try {
       const token = localStorage.getItem('ogl_access_token') || '';
-      const uploadedBatch: UploadedPhotoDraft[] = [];
+      const publishedObjectKeys: string[] = [];
 
-      for (const file of files) {
+      for (const draft of mntPhotos) {
+        if (draft.objectKey) {
+          publishedObjectKeys.push(draft.objectKey);
+          continue;
+        }
+        if (!draft.file) continue;
+
         const fd = new FormData();
-        fd.append('file', file);
+        fd.append('file', draft.file);
         const resp = await fetch(
           `${API_BASE}/maintenance/upload-photo?tenancyId=${activeTenancy.id}`,
           {
@@ -613,48 +1131,47 @@ export const TenantPortalPage: React.FC = () => {
         );
         const json = await resp.json().catch(() => null);
         if (!resp.ok || (json && json.success === false)) {
-          throw new Error(json?.message || 'Could not upload image.');
+          throw new Error(
+            parseApiErrorResponse(json, resp.status, `Could not publish image "${draft.fileName}".`)
+          );
         }
         const d = json?.data ?? json;
-        uploadedBatch.push({
-          objectKey: d.objectKey,
-          previewUrl: d.previewUrl,
-          fileName: d.fileName,
-        });
+        if (d?.objectKey) {
+          publishedObjectKeys.push(d.objectKey);
+        }
       }
 
-      setMntPhotos((prev) => [...prev, ...uploadedBatch]);
+      const res = await apiFetch<any>('/maintenance', {
+        method: 'POST',
+        body: JSON.stringify({
+          tenancyId: activeTenancy.id,
+          category: mntCategory,
+          priority: 'Medium',
+          title: mntTitle,
+          description: mntDesc,
+          photoUrls: publishedObjectKeys,
+        }),
+      });
+
+      mntPhotos.forEach((p) => {
+        if (p.file && p.previewUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(p.previewUrl);
+        }
+      });
+      setMntTitle('');
+      setMntDesc('');
+      setMntPhotos([]);
+      setBanner(
+        res.isSafetyCriticalEscalated
+          ? `Urgent Safety Issue Reported: ${res.aiUrgencyRationale}`
+          : `Maintenance request #${res.ticketNumber} published and submitted to your landlord.`
+      );
+      await loadAllTenantData();
     } catch (err: any) {
-      setBanner(err.message);
+      setBanner(err.message || 'Unable to submit maintenance request.');
     } finally {
       setUploadingPhoto(false);
-      e.target.value = '';
     }
-  };
-
-  const handleSubmitMaintenance = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeTenancy) return;
-    const res = await apiFetch<any>('/maintenance', {
-      method: 'POST',
-      body: JSON.stringify({
-        tenancyId: activeTenancy.id,
-        category: mntCategory,
-        priority: 'Medium',
-        title: mntTitle,
-        description: mntDesc,
-        photoUrls: mntPhotos.map((p) => p.objectKey),
-      }),
-    });
-    setMntTitle('');
-    setMntDesc('');
-    setMntPhotos([]);
-    setBanner(
-      res.isSafetyCriticalEscalated
-        ? `Urgent Safety Issue Reported: ${res.aiUrgencyRationale}`
-        : `Maintenance request #${res.ticketNumber} submitted to your landlord.`
-    );
-    await loadAllTenantData();
   };
 
   const handleOpenAgreement = async (agreementId: string) => {
@@ -705,38 +1222,50 @@ export const TenantPortalPage: React.FC = () => {
     };
     setAiThreads((prev) => [next, ...prev]);
     setActiveAiThreadId(next.id);
+    setTypingBotId(null);
+    setSseBotId(null);
   };
 
-  const handleDeleteTenantAiThread = (threadId: string) => {
-    setAiThreads((prev) => {
-      const rem = prev.filter((t) => t.id !== threadId);
-      if (rem.length === 0) {
-        const fresh: TenantAiThread = {
-          id: `t-thread-${Date.now()}`,
-          title: 'New conversation',
-          updatedAt: 'Just now',
-          domain: aiDomain,
-          messages: [],
-        };
-        setActiveAiThreadId(fresh.id);
-        return [fresh];
-      }
-      if (activeAiThreadId === threadId) setActiveAiThreadId(rem[0].id);
-      return rem;
+  const handleDeleteTenantAiThread = (threadId: string, threadTitle?: string) => {
+    requestWarningConfirm({
+      title: 'Delete AI Conversation',
+      itemLabel: threadTitle || 'Conversation Thread',
+      description: 'Are you sure you want to delete this AI Assistant conversation?',
+      warningNote:
+        'All messages and property recommendations in this conversation thread will be permanently removed.',
+      confirmText: 'Delete Conversation',
+      onConfirm: () => {
+        setAiThreads((prev) => {
+          const rem = prev.filter((t) => t.id !== threadId);
+          if (rem.length === 0) {
+            const fresh: TenantAiThread = {
+              id: `t-thread-${Date.now()}`,
+              title: 'New conversation',
+              updatedAt: 'Just now',
+              domain: aiDomain,
+              messages: [],
+            };
+            setActiveAiThreadId(fresh.id);
+            return [fresh];
+          }
+          if (activeAiThreadId === threadId) setActiveAiThreadId(rem[0].id);
+          return rem;
+        });
+      },
     });
   };
 
   const handleSendTenantAiPrompt = async (
     overridePrompt?: string,
-    overrideDomain?: 'Agreement' | 'HouseHunting'
+    _overrideDomain?: 'Agreement' | 'HouseHunting'
   ) => {
     const msg = (overridePrompt ?? aiInput).trim();
     if (!msg || aiLoading) return;
 
-    const effectiveDomain = overrideDomain ?? aiDomain;
+    const effectiveDomain: 'HouseHunting' = 'HouseHunting';
     const balance = Number(creditWallet?.balanceCredits ?? 0);
-    if (effectiveDomain === 'HouseHunting' && balance <= 0) {
-      setBanner('Please top up AI Credits first to run AI House-Hunting searches.');
+    if (balance <= 0) {
+      setBanner('Please top up AI Credits first to use the AI Assistant.');
       switchSection('credits');
       return;
     }
@@ -785,42 +1314,145 @@ export const TenantPortalPage: React.FC = () => {
 
     if (!overridePrompt) setAiInput('');
     setAiLoading(true);
+    setAiStatusText('Finding matching homes and checking local rents…');
+
+    const botTurnId = `bot-${Date.now() + 1}`;
+    const upsertBotTurn = (updater: (existing?: TenantAiTurn) => TenantAiTurn) => {
+      setAiThreads((prev) =>
+        prev.map((t) => {
+          if (t.id !== threadId) return t;
+          const hasBot = t.messages.some((m) => m.id === botTurnId);
+          const nextBot = updater(t.messages.find((m) => m.id === botTurnId));
+          return {
+            ...t,
+            updatedAt: nextBot.createdAt,
+            messages: hasBot
+              ? t.messages.map((m) => (m.id === botTurnId ? nextBot : m))
+              : [...t.messages, nextBot],
+          };
+        })
+      );
+    };
 
     try {
-      const endpoint =
-        effectiveDomain === 'HouseHunting' ? '/house-hunting/ai-assistant/chat' : '/ai/chat';
-      const res = await apiFetch<any>(endpoint, {
-        method: 'POST',
-        body: JSON.stringify({
-          assistantDomain: effectiveDomain,
-          message: msg,
-          history: historyPayload,
-        }),
+      const reqPayload = JSON.stringify({
+        assistantDomain: effectiveDomain,
+        message: msg,
+        state: aiSelectedState || undefined,
+        history: historyPayload,
       });
 
-      const botTurn: TenantAiTurn = {
-        id: `bot-${Date.now()}`,
-        role: 'assistant',
-        content: res.replyMarkdown || 'Response ready.',
-        domain: effectiveDomain,
-        modelUsed: res.modelUsed,
-        toolsExecuted: res.toolsExecuted || [],
-        recommendedAds: res.recommendedAds || [],
-        followUpPrompts: Array.isArray(res.followUpPrompts) ? res.followUpPrompts : [],
-        disclaimer: res.disclaimer,
-        creditsUsed: res.creditsUsed,
-        remainingCreditBalance: res.remainingCreditBalance,
-        createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      };
+      const token = localStorage.getItem('ogl_access_token') || '';
+      const streamResp = await fetch(`${API_BASE}/ai/chat/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: reqPayload,
+      });
 
-      setAiThreads((prev) =>
-        prev.map((t) =>
-          t.id === threadId ? { ...t, updatedAt: botTurn.createdAt, messages: [...t.messages, botTurn] } : t
-        )
-      );
+      if (streamResp.ok && streamResp.body) {
+        const reader = streamResp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let startedBot = false;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const events = buffer.split('\n\n');
+          buffer = events.pop() || '';
+
+          for (const evtChunk of events) {
+            const dataLine = evtChunk.split('\n').find((l) => l.trim().startsWith('data:'));
+            if (!dataLine) continue;
+            const rawJson = dataLine.replace(/^data:\s*/, '').trim();
+            if (!rawJson) continue;
+
+            const parsed = JSON.parse(rawJson);
+            if (parsed.type === 'status' && parsed.data?.message) {
+              setAiStatusText(String(parsed.data.message));
+            } else if (parsed.type === 'delta' && typeof parsed.data?.token === 'string') {
+              if (!startedBot) {
+                startedBot = true;
+                setTypingBotId(botTurnId);
+                setSseBotId(botTurnId);
+              }
+              upsertBotTurn((existing) => ({
+                id: botTurnId,
+                role: 'assistant',
+                content: (existing?.content || '') + parsed.data.token,
+                domain: effectiveDomain,
+                modelUsed: existing?.modelUsed,
+                toolsExecuted: existing?.toolsExecuted || [],
+                recommendedAds: existing?.recommendedAds || [],
+                followUpPrompts: existing?.followUpPrompts || [],
+                disclaimer: existing?.disclaimer,
+                creditsUsed: existing?.creditsUsed,
+                remainingCreditBalance: existing?.remainingCreditBalance,
+                createdAt:
+                  existing?.createdAt ||
+                  new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              }));
+            } else if (parsed.type === 'complete' && parsed.data) {
+              const res = parsed.data;
+              if (!startedBot) {
+                setTypingBotId(botTurnId);
+              }
+              setSseBotId(null);
+              upsertBotTurn((existing) => ({
+                id: botTurnId,
+                role: 'assistant',
+                content: res.replyMarkdown || existing?.content || 'Response ready.',
+                domain: effectiveDomain,
+                modelUsed: res.modelUsed,
+                toolsExecuted: res.toolsExecuted || [],
+                recommendedAds: res.recommendedAds || [],
+                followUpPrompts: Array.isArray(res.followUpPrompts) ? res.followUpPrompts : [],
+                disclaimer: res.disclaimer,
+                creditsUsed: res.creditsUsed,
+                remainingCreditBalance: res.remainingCreditBalance,
+                createdAt:
+                  existing?.createdAt ||
+                  new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              }));
+            } else if (parsed.type === 'error') {
+              throw new Error(parsed.data?.message || 'Unable to process AI request.');
+            }
+          }
+        }
+      } else {
+        const endpoint =
+          effectiveDomain === 'HouseHunting' ? '/house-hunting/ai-assistant/chat' : '/ai/chat';
+        const res = await apiFetch<any>(endpoint, {
+          method: 'POST',
+          body: reqPayload,
+        });
+
+        setTypingBotId(botTurnId);
+        upsertBotTurn(() => ({
+          id: botTurnId,
+          role: 'assistant',
+          content: res.replyMarkdown || 'Response ready.',
+          domain: effectiveDomain,
+          modelUsed: res.modelUsed,
+          toolsExecuted: res.toolsExecuted || [],
+          recommendedAds: res.recommendedAds || [],
+          followUpPrompts: Array.isArray(res.followUpPrompts) ? res.followUpPrompts : [],
+          disclaimer: res.disclaimer,
+          creditsUsed: res.creditsUsed,
+          remainingCreditBalance: res.remainingCreditBalance,
+          createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        }));
+      }
+
       await loadAllTenantData();
     } catch (err: any) {
       setBanner(err.message || 'Unable to process AI request.');
+      setSseBotId(null);
     } finally {
       setAiLoading(false);
     }
@@ -856,13 +1488,167 @@ export const TenantPortalPage: React.FC = () => {
 
   const activeGroup = TENANT_NAV_GROUPS.find((g) => g.items.some((i) => i.id === section));
   const activeNavItem = activeGroup?.items.find((i) => i.id === section);
-  const unreadNotifCount = notifications.filter((n) => !n.isRead).length;
+  const isCurrentSectionLocked = Boolean(activeNavItem?.requiresTenancy && !hasActiveTenancy);
+  const unreadNotifications = notifications.filter((n) => !n.isRead);
+  const unreadNotifCount = unreadNotifications.length;
+
+  const extractTenantConvIdFromNotif = (n: any): string | null => {
+    const key = String(n?.deduplicationKey || '');
+    const m = key.match(/^(?:chat-conv|unanswered-chat-30m):([0-9a-f-]{36})/i);
+    return m ? m[1] : null;
+  };
+
+  const handleTenantNotificationClick = async (n: any) => {
+    setTenantNotifOpen(false);
+    const ev = String(n.eventType || '').toLowerCase();
+    const isChatNotif = ev.includes('message') || ev.includes('chat');
+
+    // Immediately remove read notification so read alerts never linger under the notification icon
+    setNotifications((prev) => prev.filter((x) => x.id !== n.id));
+    apiFetch(`/notifications/${n.id}/read`, { method: 'POST' }).catch(() => {});
+
+    if (isChatNotif && hasActiveTenancy) {
+      const convs = await refreshDirectConversations();
+      const targetConvId = extractTenantConvIdFromNotif(n);
+      if (targetConvId && chatRoomConv?.id === targetConvId) {
+        switchSection('chat-room');
+        return;
+      }
+      const matched =
+        (targetConvId && convs.find((c: any) => c.id === targetConvId)) ||
+        convs.find((c: any) => c.hasUnread) ||
+        convs[0];
+      if (matched) {
+        setSelectedConvId(matched.id);
+        setTenantMobileThreadOpen(true);
+      }
+      switchSection('messages');
+    } else if ((ev.includes('maintenance') || ev.includes('repair')) && hasActiveTenancy) {
+      switchSection('maintenance');
+    } else if (ev.includes('agreement') && hasActiveTenancy) {
+      switchSection('agreements');
+    } else if (ev.includes('announcement') && hasActiveTenancy) {
+      switchSection('announcements');
+    } else if (ev.includes('tenancy') || ev.includes('invitation')) {
+      switchSection(hasActiveTenancy ? 'my-tenancy' : 'activate-invitation');
+    }
+  };
+
+  const handleMarkAllTenantNotifsRead = async () => {
+    try {
+      setNotifications([]);
+      setConversations((prev) => prev.map((c) => ({ ...c, hasUnread: false })));
+      await apiFetch('/notifications/read-all', { method: 'POST' });
+    } catch (err: any) {
+      setBanner(err.message || 'Unable to mark notifications read.');
+    }
+  };
   const openMaintenanceCount = (summary?.maintenanceRequests || []).filter(
     (m: any) => m.status !== 'Resolved' && m.status !== 'TenantConfirmation'
   ).length;
   const balanceCredits = Number(creditWallet?.balanceCredits ?? 0);
   const pricePerCreditNgn = Number(creditConfig?.pricePerCreditNgn ?? 50);
   const minCreditPurchase = Number(creditConfig?.minCreditPurchase ?? 10);
+
+  const renderLockedTenancyGate = (featureLabel: string) => (
+    <div className="bg-white rounded-3xl border border-amber-300 shadow-xs p-6 sm:p-8 space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="space-y-2 max-w-2xl">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-extrabold uppercase tracking-wider">
+            <Lock className="w-3.5 h-3.5" /> Locked — No Active Tenancy on This Account
+          </div>
+          <h2 className="text-xl sm:text-2xl font-extrabold text-[#17211D]">
+            {featureLabel} Is Locked Until a Tenancy Is Activated
+          </h2>
+          <p className="text-xs sm:text-sm text-[#4A5550] leading-relaxed">
+            All tenancy-related features — <strong>My Tenancy &amp; Property</strong>,{' '}
+            <strong>Tenancy Agreements</strong>, <strong>Payments &amp; Receipts</strong>,{' '}
+            <strong>Maintenance Requests</strong>, <strong>Announcements</strong>,{' '}
+            <strong>Property Chat Room</strong>, and <strong>Message Landlord</strong> — remain
+            locked until you activate an invitation code from your landlord. When you activate your
+            code, the tenant email created by your landlord is automatically updated to your signed-in
+            email (<strong>{user?.email}</strong>).
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => switchSection('activate-invitation')}
+          className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#16845B] hover:bg-[#116B49] text-white text-xs font-bold cursor-pointer shrink-0"
+        >
+          <KeyRound className="w-4 h-4" /> Go to Activate Invitation Code →
+        </button>
+      </div>
+
+      <form
+        onSubmit={handleInlineAcceptInvite}
+        className="rounded-2xl bg-[#F6F7F3] border border-[#E2E7E4] p-5 space-y-3"
+      >
+        <div className="text-xs font-bold text-[#123D32]">
+          Have a Tenancy Invitation Code (<code className="font-mono">OGL-INV-...</code>)? Unlock
+          Immediately:
+        </div>
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+          <input
+            required
+            placeholder="Enter OGL-INV-... from your landlord"
+            value={inviteCodeInput}
+            onChange={(e) => setInviteCodeInput(e.target.value)}
+            className="flex-1 rounded-xl bg-white border border-[#D8DFDC] focus:border-[#16845B] outline-none px-4 py-2.5 text-xs sm:text-sm font-mono font-bold text-[#123D32]"
+          />
+          <ActionButton
+            type="submit"
+            variant="primary"
+            size="md"
+            disabled={!inviteCodeInput.trim()}
+            loadingText="Activating & Unlocking…"
+          >
+            <KeyRound className="w-4 h-4 mr-1 inline" /> Activate &amp; Unlock Tenancy
+          </ActionButton>
+        </div>
+        {pendingInvitations.length > 0 && (
+          <div className="text-xs text-[#16845B] font-semibold">
+            {pendingInvitations.length} pending invitation(s) detected for{' '}
+            <strong>{user?.email}</strong> —{' '}
+            <button
+              type="button"
+              onClick={() => switchSection('activate-invitation')}
+              className="underline font-bold cursor-pointer"
+            >
+              view details
+            </button>
+            .
+          </div>
+        )}
+      </form>
+
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#F0F3F1] text-xs">
+        <span className="text-[#65716B]">
+          Looking for a new home instead? House Hunting, Fair-Rent Checks &amp; AI Search remain
+          open:
+        </span>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => switchSection('house-hunting')}
+            className="px-3.5 py-2 rounded-xl border border-[#D8DFDC] hover:bg-[#F6F7F3] font-bold text-[#17211D] cursor-pointer"
+          >
+            House Hunting &amp; Rent Check
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAiDomain('HouseHunting');
+              switchSection('ai-assistant');
+            }}
+            className="px-3.5 py-2 rounded-xl bg-[#123D32] hover:bg-[#0E2F26] text-white font-bold cursor-pointer"
+          >
+            Open AI House-Hunting Assistant
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 
   const renderSidebarNav = () => (
     <nav
@@ -907,28 +1693,53 @@ export const TenantPortalPage: React.FC = () => {
 
             {!isCollapsed && (
               <div className="ml-5 pl-2.5 pr-1.5 py-1.5 border-l border-white/15 space-y-1">
-                {group.items.map(({ id, icon: Icon, label }) => (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => switchSection(id)}
-                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl cursor-pointer text-left transition-colors ${
-                      section === id
-                        ? 'bg-[#16845B] text-white font-semibold shadow-xs'
-                        : 'text-emerald-100/75 hover:bg-white/10 hover:text-white'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5 truncate">
-                      <Icon className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">{label}</span>
-                    </span>
-                    {id === 'notifications' && unreadNotifCount > 0 && (
-                      <span className="px-1.5 py-0.5 rounded-full bg-[#D9A441] text-[#17211D] text-[10px] font-extrabold">
-                        {unreadNotifCount}
+                {group.items.map(({ id, icon: Icon, label, requiresTenancy }) => {
+                  const isLockedItem = Boolean(requiresTenancy && !hasActiveTenancy);
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      title={
+                        isLockedItem
+                          ? `${label} — Locked until a tenancy is activated`
+                          : label
+                      }
+                      onClick={() => switchSection(id)}
+                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl cursor-pointer text-left transition-colors ${
+                        section === id
+                          ? isLockedItem
+                            ? 'bg-amber-500/20 text-amber-100 font-semibold border border-amber-400/35'
+                            : 'bg-[#16845B] text-white font-semibold shadow-xs'
+                          : isLockedItem
+                          ? 'text-emerald-100/45 hover:bg-white/5 hover:text-emerald-100/75'
+                          : 'text-emerald-100/75 hover:bg-white/10 hover:text-white'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 truncate">
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{label}</span>
                       </span>
-                    )}
-                  </button>
-                ))}
+                      {isLockedItem ? (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/25 text-amber-300 text-[9.5px] font-extrabold uppercase tracking-wider shrink-0">
+                          <Lock className="w-2.5 h-2.5" /> Locked
+                        </span>
+                      ) : (
+                        <>
+                          {id === 'notifications' && unreadNotifCount > 0 && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-[#D9A441] text-[#17211D] text-[10px] font-extrabold">
+                              {unreadNotifCount}
+                            </span>
+                          )}
+                          {id === 'activate-invitation' && pendingInvitations.length > 0 && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-[#6EE7B7] text-[#123D32] text-[10px] font-extrabold">
+                              {pendingInvitations.length}
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -971,12 +1782,17 @@ export const TenantPortalPage: React.FC = () => {
         {renderSidebarNav()}
 
         <div className="p-4 border-t border-white/10 shrink-0 space-y-2 text-xs">
-          <Link
-            to="/house-hunting"
-            className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-[#16845B] hover:bg-[#116B49] text-white font-bold transition-colors"
+          <button
+            type="button"
+            onClick={() => switchSection('activate-invitation')}
+            className={`w-full flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl font-bold transition-colors cursor-pointer ${
+              !activeTenancy || pendingInvitations.length > 0
+                ? 'bg-[#16845B] hover:bg-[#116B49] text-white'
+                : 'bg-white/10 hover:bg-white/15 text-emerald-50'
+            }`}
           >
-            <Compass className="w-3.5 h-3.5" /> Open House Hunting →
-          </Link>
+            <KeyRound className="w-3.5 h-3.5" /> Activate Invitation Code
+          </button>
         </div>
       </aside>
 
@@ -1037,19 +1853,98 @@ export const TenantPortalPage: React.FC = () => {
               <span>{balanceCredits.toFixed(2)} AI Credits</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => switchSection('notifications')}
-              className="relative p-2 rounded-xl bg-white hover:bg-[#EAF6EE] border border-[#D8DFDC] text-[#17211D] cursor-pointer"
-              title="Notifications"
-            >
-              <Bell className="w-4 h-4" />
-              {unreadNotifCount > 0 && (
-                <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#C94B4B] text-white text-[9.5px] font-extrabold flex items-center justify-center">
-                  {unreadNotifCount}
-                </span>
+            <div ref={tenantNotifMenuRef} className="relative">
+              <button
+                type="button"
+                aria-label="Tenant notifications"
+                aria-expanded={tenantNotifOpen}
+                onClick={() => {
+                  setProfileOpen(false);
+                  setTenantNotifOpen((open) => !open);
+                }}
+                className="relative p-2 rounded-xl bg-white hover:bg-[#EAF6EE] border border-[#D8DFDC] hover:border-[#16845B] text-[#17211D] cursor-pointer transition-colors"
+                title="Notifications"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadNotifCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-4 h-4 px-1 rounded-full bg-[#C94B4B] text-white text-[9.5px] font-extrabold flex items-center justify-center tabular-nums">
+                    {unreadNotifCount > 99 ? '99+' : unreadNotifCount}
+                  </span>
+                )}
+              </button>
+
+              {tenantNotifOpen && (
+                <div className="fixed inset-x-3 top-16 sm:absolute sm:inset-x-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-96 rounded-2xl bg-white border border-[#E2E7E4] shadow-2xl z-50 overflow-hidden text-xs">
+                  <div className="px-4 py-3 bg-[#FAFBF9] border-b border-[#E2E7E4] flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-extrabold text-[#17211D]">
+                        Alerts &amp; Notifications
+                      </div>
+                      <div className="text-[10.5px] text-[#65716B]">
+                        {unreadNotifCount > 0
+                          ? `${unreadNotifCount} unread alert(s)`
+                          : 'All caught up'}
+                      </div>
+                    </div>
+                    {unreadNotifCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleMarkAllTenantNotifsRead}
+                        className="px-2.5 py-1 rounded-lg bg-[#E9F6EE] hover:bg-[#D9F2E4] text-[#123D32] font-bold text-[11px] cursor-pointer"
+                      >
+                        Mark all read
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="max-h-80 overflow-y-auto divide-y divide-[#F0F3F1]">
+                    {unreadNotifications.length === 0 ? (
+                      <div className="p-6 text-center text-[#65716B]">
+                        You&apos;re all caught up — no unread notifications.
+                      </div>
+                    ) : (
+                      unreadNotifications.slice(0, 25).map((n: any) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => handleTenantNotificationClick(n)}
+                          className="w-full text-left px-4 py-3 bg-[#EAF6EE]/45 hover:bg-[#EAF6EE]/80 transition-colors cursor-pointer space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 font-bold text-[#17211D] truncate">
+                              <span className="w-2 h-2 rounded-full bg-[#16845B] shrink-0" />
+                              <span className="truncate">{n.title}</span>
+                            </span>
+                            <span className="text-[10px] text-[#65716B] shrink-0">
+                              {n.createdAtUtc
+                                ? new Date(n.createdAtUtc).toLocaleDateString()
+                                : ''}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#4A5550] line-clamp-2 leading-snug">
+                            {n.body || n.safePushPreviewText}
+                          </p>
+                        </button>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="px-4 py-2.5 bg-[#FAFBF9] border-t border-[#E2E7E4] flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-[#65716B]">Only unread alerts are shown here</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTenantNotifOpen(false);
+                        switchSection('notifications');
+                      }}
+                      className="px-2 py-0.5 rounded-md font-bold cursor-pointer bg-white border border-[#D8DFDC] hover:border-[#16845B] text-[#123D32]"
+                    >
+                      Preferences
+                    </button>
+                  </div>
+                </div>
               )}
-            </button>
+            </div>
 
             {/* Top-Right Profile Icon & Sign Out Dropdown */}
             <div ref={profileMenuRef} className="relative">
@@ -1094,10 +1989,17 @@ export const TenantPortalPage: React.FC = () => {
                         setProfileOpen(false);
                         switchSection('my-tenancy');
                       }}
-                      className="w-full flex items-center gap-2.5 px-4 py-2 font-semibold text-[#17211D] hover:bg-[#F6F7F3] cursor-pointer text-left"
+                      className="w-full flex items-center justify-between gap-2 px-4 py-2 font-semibold text-[#17211D] hover:bg-[#F6F7F3] cursor-pointer text-left"
                     >
-                      <Building2 className="w-3.5 h-3.5 text-[#123D32]" />
-                      <span>My Tenancy &amp; Apartment</span>
+                      <span className="flex items-center gap-2.5">
+                        <Building2 className="w-3.5 h-3.5 text-[#123D32]" />
+                        <span>My Tenancy &amp; Apartment</span>
+                      </span>
+                      {!hasActiveTenancy && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-bold">
+                          <Lock className="w-2.5 h-2.5" /> Locked
+                        </span>
+                      )}
                     </button>
                     <button
                       type="button"
@@ -1110,14 +2012,28 @@ export const TenantPortalPage: React.FC = () => {
                       <Coins className="w-3.5 h-3.5 text-[#16845B]" />
                       <span>AI Credits ({balanceCredits.toFixed(2)} cr)</span>
                     </button>
-                    <Link
-                      to="/house-hunting"
-                      onClick={() => setProfileOpen(false)}
-                      className="flex items-center gap-2.5 px-4 py-2 font-semibold text-[#17211D] hover:bg-[#F6F7F3]"
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileOpen(false);
+                        switchSection('activate-invitation');
+                      }}
+                      className="w-full flex items-center gap-2.5 px-4 py-2 font-semibold text-[#17211D] hover:bg-[#F6F7F3] cursor-pointer text-left"
+                    >
+                      <KeyRound className="w-3.5 h-3.5 text-[#16845B]" />
+                      <span>Activate Invitation Code</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileOpen(false);
+                        switchSection('house-hunting');
+                      }}
+                      className="w-full flex items-center gap-2.5 px-4 py-2 font-semibold text-[#17211D] hover:bg-[#F6F7F3] cursor-pointer text-left"
                     >
                       <Compass className="w-3.5 h-3.5 text-[#16845B]" />
-                      <span>House-Hunting Marketplace</span>
-                    </Link>
+                      <span>House Hunting &amp; Rent Check</span>
+                    </button>
                   </div>
 
                   <div className="pt-1 mt-1 border-t border-[#F0F3F1] px-2">
@@ -1141,21 +2057,10 @@ export const TenantPortalPage: React.FC = () => {
         </div>
 
         {/* Status Banner */}
-        {banner && (
-          <div className="rounded-2xl bg-[#E9F6EE] border border-[#16845B] px-4 py-3 text-xs font-semibold text-[#123D32] flex justify-between items-center">
-            <span>{banner}</span>
-            <button
-              type="button"
-              onClick={() => setBanner(null)}
-              className="underline ml-3 cursor-pointer"
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
+        <StatusBanner message={banner} onDismiss={() => setBanner(null)} />
 
         {/* Pending Tenancy Invitation Banner */}
-        {(pendingInvitations.length > 0 || inviteCodeInput) && (
+        {section !== 'activate-invitation' && (pendingInvitations.length > 0 || inviteCodeInput) && (
           <form
             onSubmit={handleInlineAcceptInvite}
             className="rounded-2xl bg-[#EAF6EE] border border-[#16845B] p-5 flex flex-wrap items-center justify-between gap-4"
@@ -1227,14 +2132,22 @@ export const TenantPortalPage: React.FC = () => {
 
               <div className="bg-white rounded-2xl border border-[#E2E7E4] p-5 space-y-1">
                 <div className="text-xs text-[#65716B]">Open Repair Tickets</div>
-                <div className="text-xl font-extrabold text-[#17211D]">{openMaintenanceCount}</div>
-                <button
-                  type="button"
-                  onClick={() => switchSection('maintenance')}
-                  className="text-[11px] font-bold text-[#16845B] hover:underline cursor-pointer"
-                >
-                  Report or track repairs →
-                </button>
+                <div className="text-xl font-extrabold text-[#17211D]">
+                  {hasActiveTenancy ? openMaintenanceCount : '—'}
+                </div>
+                {hasActiveTenancy ? (
+                  <button
+                    type="button"
+                    onClick={() => switchSection('maintenance')}
+                    className="text-[11px] font-bold text-[#16845B] hover:underline cursor-pointer"
+                  >
+                    Report or track repairs →
+                  </button>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800">
+                    <Lock className="w-3 h-3" /> Locked until tenancy activated
+                  </span>
+                )}
               </div>
 
               <div className="bg-white rounded-2xl border border-[#E2E7E4] p-5 space-y-1">
@@ -1300,7 +2213,7 @@ export const TenantPortalPage: React.FC = () => {
                         <FileText className="w-4 h-4 text-[#16845B]" /> Review Lease Agreement
                       </div>
                       <p className="text-[#65716B]">
-                        Download your agreement or ask AI to explain clauses.
+                        View, download, and confirm your tenancy agreement.
                       </p>
                     </button>
 
@@ -1358,29 +2271,69 @@ export const TenantPortalPage: React.FC = () => {
                 </div>
               </div>
             ) : (
-              <div className="bg-white rounded-3xl border border-[#E2E7E4] p-8 text-center space-y-3">
-                <h2 className="font-extrabold text-lg text-[#17211D]">
-                  No Apartment Tenancy Linked Yet
-                </h2>
-                <p className="text-xs text-[#65716B] max-w-lg mx-auto">
-                  Enter an Invitation Code from your landlord to unlock My Tenancy, Agreements,
-                  Property Chat Room, and Direct Landlord Messaging — or use the AI Assistant &amp;
-                  House-Hunting Marketplace right away.
-                </p>
-                <div className="flex flex-wrap justify-center gap-2.5 pt-2">
-                  <Link
-                    to="/accept-invitation"
-                    className="px-4 py-2.5 rounded-xl bg-[#16845B] text-white text-xs font-bold"
-                  >
-                    Enter Invitation Code
-                  </Link>
-                  <button
-                    type="button"
-                    onClick={() => switchSection('ai-assistant')}
-                    className="px-4 py-2.5 rounded-xl bg-[#123D32] text-white text-xs font-bold cursor-pointer"
-                  >
-                    Open AI Assistant
-                  </button>
+              <div className="bg-white rounded-3xl border border-[#E2E7E4] p-8 space-y-6">
+                <div className="text-center space-y-3">
+                  <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-extrabold uppercase tracking-wider">
+                    <Lock className="w-3.5 h-3.5" /> Tenancy Features Locked
+                  </div>
+                  <h2 className="font-extrabold text-lg sm:text-xl text-[#17211D]">
+                    No Active Tenancy Activated Yet
+                  </h2>
+                  <p className="text-xs sm:text-sm text-[#65716B] max-w-xl mx-auto leading-relaxed">
+                    All tenancy-related modules are locked until you activate a Tenancy Invitation
+                    Code (<code className="font-mono font-bold text-[#123D32]">OGL-INV-...</code>)
+                    from your landlord. Upon activation, your tenancy record email is automatically
+                    synced to <strong>{user?.email}</strong>.
+                  </p>
+                  <div className="flex flex-wrap justify-center gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => switchSection('activate-invitation')}
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#16845B] hover:bg-[#116B49] text-white text-xs font-bold cursor-pointer"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" /> Activate Invitation Code
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAiDomain('HouseHunting');
+                        switchSection('ai-assistant');
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-[#123D32] hover:bg-[#0E2F26] text-white text-xs font-bold cursor-pointer"
+                    >
+                      Open AI House-Hunting Assistant
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchSection('house-hunting')}
+                      className="px-4 py-2.5 rounded-xl border border-[#D8DFDC] hover:bg-[#F6F7F3] text-[#17211D] text-xs font-bold cursor-pointer"
+                    >
+                      House Hunting &amp; Rent Check
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-4 border-t border-[#F0F3F1] text-xs">
+                  {[
+                    { title: 'My Tenancy & Property', desc: 'Apartment specs & utility bills' },
+                    { title: 'Tenancy Agreements', desc: 'Signed lease & shared documents' },
+                    { title: 'Payments & Receipts', desc: 'Rent schedule & official receipts' },
+                    {
+                      title: 'Maintenance & Landlord Chat',
+                      desc: 'Repair tickets, notices & chat room',
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.title}
+                      className="rounded-2xl bg-[#F6F7F3] border border-[#E2E7E4] p-3.5 space-y-1 opacity-80"
+                    >
+                      <div className="flex items-center justify-between gap-1.5 font-bold text-[#17211D]">
+                        <span className="truncate">{item.title}</span>
+                        <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                      </div>
+                      <p className="text-[11px] text-[#65716B]">{item.desc}</p>
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
@@ -1388,14 +2341,30 @@ export const TenantPortalPage: React.FC = () => {
         )}
 
         {/* =================================================================== */}
+        {/* LOCKED GATE FOR ANY TENANCY-REQUIRED SECTION WHEN NO ACTIVE TENANCY */}
+        {/* =================================================================== */}
+        {isCurrentSectionLocked && renderLockedTenancyGate(activeNavItem?.label || 'Tenancy Feature')}
+
+        {/* =================================================================== */}
         {/* 2. MY TENANCY & PROPERTY DETAILS                                    */}
         {/* =================================================================== */}
-        {section === 'my-tenancy' && (
+        {!isCurrentSectionLocked && section === 'my-tenancy' && (
           <div className="space-y-6">
             {!activeTenancy ? (
-              <div className="bg-white rounded-2xl border border-[#E2E7E4] p-8 text-center text-xs text-[#65716B]">
-                No linked tenancy yet. Accept your landlord&apos;s invitation code above to view
-                your apartment and lease details.
+              <div className="bg-white rounded-2xl border border-[#E2E7E4] p-8 text-center space-y-3 text-xs text-[#65716B]">
+                <p>
+                  No linked tenancy yet. Activate your landlord&apos;s invitation code to view your
+                  apartment, lease terms, and utility schedule.
+                </p>
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => switchSection('activate-invitation')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#16845B] hover:bg-[#116B49] text-white font-bold cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" /> Activate Invitation Code →
+                  </button>
+                </div>
               </div>
             ) : (
               <>
@@ -1542,16 +2511,178 @@ export const TenantPortalPage: React.FC = () => {
         )}
 
         {/* =================================================================== */}
+        {/* 2B. ACTIVATE INVITATION CODE                                        */}
+        {/* =================================================================== */}
+        {section === 'activate-invitation' && (
+          <div className="grid lg:grid-cols-12 gap-6 items-start">
+            <div className="lg:col-span-7 bg-white rounded-3xl border border-[#E2E7E4] p-6 sm:p-8 space-y-6 shadow-2xs">
+              <div className="space-y-2">
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#EAF6EE] text-[#16845B] text-[11px] font-extrabold uppercase tracking-wider">
+                  <KeyRound className="w-3.5 h-3.5" /> Consent-First Tenancy Onboarding
+                </span>
+                <h2 className="text-xl font-extrabold text-[#17211D]">
+                  Activate Your Landlord Tenancy Invitation Code
+                </h2>
+                <p className="text-xs sm:text-sm text-[#65716B] leading-relaxed">
+                  Enter the Tenancy Invitation Code (<code className="font-mono font-bold text-[#123D32]">OGL-INV-...</code>)
+                  sent to <strong>{user?.email}</strong> when your landlord or property manager assigned
+                  your apartment. Activating a code links your tenancy at <strong>₦0 cost</strong>.
+                </p>
+              </div>
+
+              <form onSubmit={handleInlineAcceptInvite} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-bold text-[#17211D] mb-1.5">
+                    Tenancy Invitation Code
+                  </label>
+                  <input
+                    required
+                    placeholder="OGL-INV-XXXX-XXXX"
+                    value={inviteCodeInput}
+                    onChange={(e) => setInviteCodeInput(e.target.value)}
+                    className="w-full rounded-2xl border border-[#D8DFDC] focus:border-[#16845B] outline-none px-4 py-3 text-sm font-mono font-bold tracking-wide text-[#123D32] bg-[#FAFBF9]"
+                  />
+                </div>
+
+                <div className="rounded-2xl bg-[#EAF6EE]/75 border border-[#16845B]/35 p-3.5 text-xs text-[#123D32] leading-relaxed">
+                  <strong>Automatic Email Sync:</strong> When you activate your invitation code, the
+                  email address recorded for you by your landlord is automatically updated to your
+                  signed-in account email (<strong>{user?.email}</strong>).
+                </div>
+
+                <ActionButton
+                  type="submit"
+                  variant="primary"
+                  size="md"
+                  disabled={!inviteCodeInput.trim()}
+                  loadingText="Activating Tenancy…"
+                  className="w-full"
+                >
+                  <KeyRound className="w-4 h-4 mr-1.5 inline" /> Activate Invitation Code
+                </ActionButton>
+              </form>
+
+              <div className="rounded-2xl bg-[#F6F7F3] border border-[#E2E7E4] p-4 space-y-2.5 text-xs">
+                <div className="font-bold text-[#123D32]">What unlocks once activated:</div>
+                <ul className="space-y-1.5 text-[#4A5550]">
+                  <li>• <strong>My Tenancy &amp; Property:</strong> Apartment specs, contracted rent, and recurring utility schedules</li>
+                  <li>• <strong>Tenancy Agreements:</strong> Download signed agreements &amp; other tenancy documents, or ask AI to explain clauses</li>
+                  <li>• <strong>Payments &amp; Official Receipts:</strong> View rent schedules and download numbered landlord receipts</li>
+                  <li>• <strong>Maintenance, Announcements &amp; Live Chat:</strong> Report repairs with photos, join the Property Chat Room, and message your landlord directly</li>
+                </ul>
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 space-y-5 text-xs">
+              <div className="bg-white rounded-2xl border border-[#E2E7E4] p-6 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-bold text-sm text-[#17211D]">
+                    Pending Invitations for Your Email
+                  </h3>
+                  <span className="px-2 py-0.5 rounded-full bg-[#EAF6EE] text-[#16845B] font-extrabold">
+                    {pendingInvitations.length}
+                  </span>
+                </div>
+
+                {pendingInvitations.length === 0 ? (
+                  <p className="text-[#65716B] bg-[#F6F7F3] rounded-xl p-4 leading-relaxed">
+                    No pending invitations automatically matched <strong>{user?.email}</strong> right
+                    now. If your landlord shared an <code className="font-mono">OGL-INV-...</code> code
+                    with you, enter it on the left to activate immediately.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {pendingInvitations.map((inv: any, idx: number) => (
+                      <div
+                        key={inv.id || idx}
+                        className="rounded-xl bg-[#EAF6EE]/70 border border-[#16845B]/40 p-4 space-y-1.5"
+                      >
+                        <div className="font-extrabold text-[#123D32] text-sm">
+                          {inv.propertyName} ({inv.unitNumber})
+                        </div>
+                        <div className="text-[#4A5550]">
+                          Invited by <strong>{inv.landlordName}</strong>
+                        </div>
+                        {inv.expiresAtUtc && (
+                          <div className="text-[11px] text-[#65716B]">
+                            Expires: {new Date(inv.expiresAtUtc).toLocaleDateString()}
+                          </div>
+                        )}
+                        {inv.invitationToken && (
+                          <button
+                            type="button"
+                            onClick={() => setInviteCodeInput(inv.invitationToken)}
+                            className="mt-1 inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-[#16845B] text-white font-bold cursor-pointer"
+                          >
+                            Use Code ({inv.invitationToken})
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-white rounded-2xl border border-[#E2E7E4] p-6 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-bold text-sm text-[#17211D]">Already Linked Tenancies</h3>
+                  <span className="px-2 py-0.5 rounded-full bg-[#F6F7F3] text-[#123D32] font-extrabold">
+                    {allTenancies.length}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#65716B] leading-relaxed">
+                  Once an invitation code is activated, it is locked to that tenancy — only your
+                  landlord can deactivate and regenerate a new invitation code for the property.
+                </p>
+
+                {allTenancies.length === 0 ? (
+                  <p className="text-[#65716B] bg-[#F6F7F3] rounded-xl p-4">
+                    No tenancies linked to your account yet.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {allTenancies.map((t: any) => (
+                      <div
+                        key={t.id}
+                        className="rounded-xl bg-[#F6F7F3] border border-[#E2E7E4] p-3.5 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-[#17211D] truncate">
+                            {t.propertyName} — {t.unitNumber}
+                          </div>
+                          <div className="text-[11px] text-[#65716B] truncate">
+                            {t.landlordName} · {formatTenancyStatus(t.status, t.endDateUtc)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedTenancyId(t.id);
+                            switchSection('my-tenancy');
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-[#123D32] text-white font-bold shrink-0 cursor-pointer"
+                        >
+                          Open →
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* =================================================================== */}
         {/* 3. TENANCY AGREEMENTS                                               */}
         {/* =================================================================== */}
-        {section === 'agreements' && (
+        {!isCurrentSectionLocked && section === 'agreements' && (
           <div className="bg-white rounded-2xl border border-[#E2E7E4] p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="font-bold text-base text-[#17211D]">My Tenancy Agreements</h2>
                 <p className="text-xs text-[#65716B]">
-                  Download signed tenancy documents, confirm acknowledgement, or open in AI
-                  Assistant for plain-English clause explanations.
+                  View or download signed tenancy documents and confirm acknowledgement.
                 </p>
               </div>
             </div>
@@ -1613,20 +2744,6 @@ export const TenantPortalPage: React.FC = () => {
                           Confirm Agreement
                         </ActionButton>
                       )}
-                      <ActionButton
-                        variant="mint"
-                        size="xs"
-                        onClick={() => {
-                          setAiDomain('Agreement');
-                          switchSection('ai-assistant');
-                          handleSendTenantAiPrompt(
-                            `Explain the rent, service charge, and refundable caution deposit terms for ${a.title} in plain English.`,
-                            'Agreement'
-                          );
-                        }}
-                      >
-                        <Bot className="w-3.5 h-3.5 mr-1 inline" /> Ask AI to Explain
-                      </ActionButton>
                     </div>
                   </div>
                 ))}
@@ -1701,7 +2818,7 @@ export const TenantPortalPage: React.FC = () => {
         {/* =================================================================== */}
         {/* 4. PAYMENTS, RENT OBLIGATIONS & OFFICIAL RECEIPTS                   */}
         {/* =================================================================== */}
-        {section === 'payments' && (
+        {!isCurrentSectionLocked && section === 'payments' && (
           <div className="space-y-6 tabular-nums">
             <div className="rounded-2xl bg-amber-50 border border-amber-200 p-4 text-xs text-amber-950 leading-relaxed">
               <strong>Portal Settlement Policy:</strong> Rent, service charges, caution deposits,
@@ -1857,7 +2974,7 @@ export const TenantPortalPage: React.FC = () => {
         {/* =================================================================== */}
         {/* 5. MAINTENANCE REQUESTS                                             */}
         {/* =================================================================== */}
-        {section === 'maintenance' && (
+        {!isCurrentSectionLocked && section === 'maintenance' && (
           <div className="bg-white rounded-2xl border border-[#E2E7E4] p-6 grid lg:grid-cols-12 gap-6">
             <form onSubmit={handleSubmitMaintenance} className="lg:col-span-5 space-y-3.5">
               <div>
@@ -1904,10 +3021,10 @@ export const TenantPortalPage: React.FC = () => {
               <div className="rounded-2xl bg-[#F6F7F3] border border-dashed border-[#16845B]/50 p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-[#123D32] flex items-center gap-1.5">
-                    <Camera className="w-4 h-4 text-[#16845B]" /> Upload Photos of the Issue
+                    <Camera className="w-4 h-4 text-[#16845B]" /> Preview Photos of the Issue (Published on Submit)
                   </span>
                   {uploadingPhoto && (
-                    <span className="text-[11px] font-semibold text-[#16845B]">Uploading…</span>
+                    <span className="text-[11px] font-semibold text-[#16845B]">Publishing to Cloud…</span>
                   )}
                 </div>
                 <input
@@ -1923,8 +3040,8 @@ export const TenantPortalPage: React.FC = () => {
                   <div className="flex flex-wrap gap-2 pt-1">
                     {mntPhotos.map((ph, idx) => (
                       <div
-                        key={ph.objectKey}
-                        className="relative w-16 h-16 rounded-xl overflow-hidden border border-[#E2E7E4]"
+                        key={ph.localId || ph.objectKey || idx}
+                        className="relative w-16 h-16 rounded-xl overflow-hidden border border-amber-400"
                       >
                         <img
                           src={ph.previewUrl}
@@ -1934,7 +3051,18 @@ export const TenantPortalPage: React.FC = () => {
                         <button
                           type="button"
                           onClick={() =>
-                            setMntPhotos((prev) => prev.filter((_, i) => i !== idx))
+                            requestWarningConfirm({
+                              title: 'Remove Staged Maintenance Photo',
+                              itemLabel: ph.fileName,
+                              description: `Remove "${ph.fileName}" from your local preview before publishing?`,
+                              confirmText: 'Remove Photo',
+                              onConfirm: () => {
+                                if (ph.file && ph.previewUrl.startsWith('blob:')) {
+                                  URL.revokeObjectURL(ph.previewUrl);
+                                }
+                                setMntPhotos((prev) => prev.filter((_, i) => i !== idx));
+                              },
+                            })
                           }
                           className="absolute top-0.5 right-0.5 bg-black/70 text-white rounded-full p-0.5 cursor-pointer"
                         >
@@ -2059,7 +3187,7 @@ export const TenantPortalPage: React.FC = () => {
         {/* =================================================================== */}
         {/* 6. ANNOUNCEMENTS & PROPERTY NOTICES                                 */}
         {/* =================================================================== */}
-        {section === 'announcements' && (
+        {!isCurrentSectionLocked && section === 'announcements' && (
           <div className="space-y-4">
             {(summary?.announcements || []).length === 0 ? (
               <div className="bg-white rounded-2xl border border-[#E2E7E4] p-8 text-center text-xs text-[#65716B]">
@@ -2095,45 +3223,130 @@ export const TenantPortalPage: React.FC = () => {
         )}
 
         {/* =================================================================== */}
-        {/* 7. PROPERTY RESIDENTS & MANAGEMENT CHAT ROOM                        */}
+        {/* 7. CLEAN, MOBILE-RESPONSIVE COMMUNITY CHAT ROOM                     */}
         {/* =================================================================== */}
-        {section === 'chat-room' && (
-          <div className="bg-white rounded-3xl border border-[#E2E7E4] overflow-hidden flex flex-col h-[calc(100vh-180px)] min-h-[520px]">
-            <div className="px-5 py-4 bg-[#123D32] text-white flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#6EE7B7] flex items-center gap-1.5">
-                  <Users className="w-3.5 h-3.5" /> Live SignalR Residents &amp; Management Room
-                </div>
-                <h2 className="font-extrabold text-base mt-0.5">
+        {!isCurrentSectionLocked && section === 'chat-room' && (
+          <div className="bg-white rounded-2xl border border-[#E2E7E4] overflow-hidden flex flex-col h-[calc(100dvh-160px)] min-h-[480px]">
+            <div className="px-4 py-3 bg-white border-b border-[#EEF1EF] flex flex-wrap items-center justify-between gap-2.5">
+              <div className="min-w-0">
+                <h2 className="font-bold text-sm text-[#17211D] truncate">
                   {chatRoomConv?.subject ||
                     (activeTenancy
-                      ? `${activeTenancy.propertyName} — Residents Chat Room`
-                      : 'Property Chat Room')}
+                      ? chatRoomScope === 'Portfolio'
+                        ? `${activeTenancy.landlordName} — All Properties`
+                        : `${activeTenancy.propertyName} — Building`
+                      : 'Community Chat')}
                 </h2>
               </div>
+
               {activeTenancy && (
-                <ActionButton
-                  variant="mint"
-                  size="xs"
-                  loading={joiningRoom}
-                  onClick={() => ensurePropertyChatRoom(activeTenancy)}
-                >
-                  <RefreshCw className="w-3.5 h-3.5" /> Sync Room
-                </ActionButton>
+                <div className="flex items-center gap-2">
+                  <div className="inline-flex rounded-lg bg-[#F3F5F4] p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setChatRoomScope('Portfolio')}
+                      className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-colors ${
+                        chatRoomScope === 'Portfolio'
+                          ? 'bg-white text-[#123D32] shadow-2xs'
+                          : 'text-[#65716B] hover:text-[#17211D]'
+                      }`}
+                    >
+                      All Properties
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setChatRoomScope('Property')}
+                      className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-colors ${
+                        chatRoomScope === 'Property'
+                          ? 'bg-white text-[#123D32] shadow-2xs'
+                          : 'text-[#65716B] hover:text-[#17211D]'
+                      }`}
+                    >
+                      My Building
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRoomNeighborsOpen((v) => !v)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#E2E7E4] hover:bg-[#F3F5F4] text-xs font-semibold text-[#17211D] cursor-pointer"
+                  >
+                    <Users className="w-3.5 h-3.5 text-[#16845B]" />
+                    <span>Residents ({fellowTenants.length})</span>
+                  </button>
+                </div>
               )}
             </div>
 
             {!activeTenancy ? (
-              <div className="flex-1 flex items-center justify-center p-8 text-xs text-[#65716B]">
-                Link an active tenancy to join your property&apos;s community chat room.
+              <div className="flex-1 flex flex-col items-center justify-center gap-3 p-8 text-xs text-[#65716B]">
+                <p>Link an active tenancy to join your landlord&apos;s community chat room.</p>
+                <button
+                  type="button"
+                  onClick={() => switchSection('activate-invitation')}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#16845B] hover:bg-[#116B49] text-white font-bold cursor-pointer"
+                >
+                  <KeyRound className="w-3.5 h-3.5" /> Activate Invitation Code →
+                </button>
               </div>
             ) : (
-              <>
-                <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-3 bg-[#FAFBF9]">
+              <div className="relative flex-1 min-h-0 flex flex-col">
+                {/* Clean Collapsible Residents Drawer */}
+                {roomNeighborsOpen && (
+                  <div className="p-3 bg-[#FAFBF9] border-b border-[#EEF1EF] space-y-2 text-xs max-h-56 overflow-y-auto">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-[#65716B]">
+                        Start a private 1-on-1 chat
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setRoomNeighborsOpen(false)}
+                        className="text-[#65716B] hover:text-[#17211D] cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="grid sm:grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleOpenLandlordDirectChat}
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white hover:bg-[#EAF6EE] border border-[#E2E7E4] text-left cursor-pointer"
+                      >
+                        <span className="font-semibold text-[#17211D] truncate">
+                          {activeTenancy.landlordName} (Landlord)
+                        </span>
+                        <span className="text-[10.5px] font-semibold text-[#16845B] shrink-0">
+                          Message
+                        </span>
+                      </button>
+                      {fellowTenants.map((peer: any) => (
+                        <button
+                          key={peer.userId}
+                          type="button"
+                          disabled={startingPeerId === peer.userId}
+                          onClick={() => handleStartPeerTenantChat(peer.userId)}
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white hover:bg-[#EAF6EE] border border-[#E2E7E4] text-left cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[#17211D] truncate">
+                              {peer.fullName}
+                            </div>
+                            <div className="text-[10.5px] text-[#65716B] truncate">
+                              {peer.propertyName} · {peer.unitNumber}
+                            </div>
+                          </div>
+                          <span className="text-[10.5px] font-semibold text-[#16845B] shrink-0">
+                            Message
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex-1 min-h-0 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-2 bg-[#F8FAF9]">
                   {chatRoomMessages.length === 0 ? (
-                    <div className="text-center py-12 text-xs text-[#65716B]">
-                      Welcome to the {activeTenancy.propertyName} chat room! Say hello or share a
-                      building update with fellow residents and property management.
+                    <div className="text-center py-10 text-xs text-[#8A948E]">
+                      No messages yet — say hello to your neighbours
                     </div>
                   ) : (
                     chatRoomMessages.map((m) => {
@@ -2144,233 +3357,494 @@ export const TenantPortalPage: React.FC = () => {
                           className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
                         >
                           <div
-                            className={`max-w-lg rounded-2xl px-4 py-2.5 text-xs space-y-1 ${
+                            className={`max-w-[84%] sm:max-w-md rounded-2xl px-3.5 py-2 text-[13px] ${
                               isMine
-                                ? 'bg-[#123D32] text-white rounded-tr-xs'
-                                : 'bg-white border border-[#E2E7E4] text-[#17211D] rounded-tl-xs'
+                                ? 'bg-[#123D32] text-white rounded-br-xs'
+                                : 'bg-white border border-[#E6EBE8] text-[#17211D] rounded-bl-xs'
                             }`}
                           >
+                            {!isMine && (
+                              <div className="text-[10.5px] font-semibold text-[#16845B] mb-0.5">
+                                {m.senderName}
+                              </div>
+                            )}
+                            {m.body && (
+                              <div className="leading-relaxed whitespace-pre-wrap break-words">
+                                {m.body}
+                              </div>
+                            )}
+                            {chatRoomConv?.id && (
+                              <ChatMessageAttachmentsList
+                                attachments={m.attachments}
+                                isMine={isMine}
+                                onOpenAttachment={(att) =>
+                                  handleOpenTenantChatAttachment(chatRoomConv.id, att)
+                                }
+                              />
+                            )}
                             <div
-                              className={`text-[10px] font-bold ${
-                                isMine ? 'text-emerald-200' : 'text-[#16845B]'
+                              className={`text-[9.5px] mt-1 text-right ${
+                                isMine ? 'text-emerald-200/80' : 'text-[#8A948E]'
                               }`}
                             >
-                              {isMine ? 'You' : m.senderName} ·{' '}
                               {new Date(m.createdAtUtc).toLocaleTimeString([], {
                                 hour: '2-digit',
                                 minute: '2-digit',
                               })}
                             </div>
-                            <div className="leading-relaxed">{m.body}</div>
                           </div>
                         </div>
                       );
                     })
                   )}
+                  <div ref={roomMessagesEndRef} />
                 </div>
+
+                {chatRoomConv?.id && (
+                  <ChatTypingIndicatorBanner
+                    typingNames={Object.values(tenantTypingByConv[chatRoomConv.id] || {}).map(
+                      (x) => x.name
+                    )}
+                  />
+                )}
+
+                <ChatStagedAttachmentsTray
+                  items={roomStagedFiles}
+                  onRemove={(removeId) => {
+                    setRoomStagedFiles((prev) => {
+                      const target = prev.find((x) => x.id === removeId);
+                      if (target) revokeStagedChatFiles([target]);
+                      return prev.filter((x) => x.id !== removeId);
+                    });
+                  }}
+                />
 
                 <form
                   onSubmit={handleSendChatRoomMessage}
-                  className="p-4 bg-white border-t border-[#E2E7E4] flex items-center gap-2.5"
+                  className="px-3 py-2.5 bg-white border-t border-[#EEF1EF] flex items-center gap-2"
                 >
                   <input
-                    value={chatRoomInput}
-                    onChange={(e) => setChatRoomInput(e.target.value)}
-                    placeholder={`Post a message in ${activeTenancy.propertyName} chat room…`}
-                    className="flex-1 rounded-2xl border border-[#D8DFDC] focus:border-[#16845B] outline-none px-4 py-2.5 text-xs sm:text-sm"
+                    ref={roomFileInputRef}
+                    type="file"
+                    multiple
+                    accept={CHAT_ALLOWED_ACCEPT}
+                    className="hidden"
+                    onChange={(e) => {
+                      if (!e.target.files?.length) return;
+                      const { accepted, rejectedError } = validateAndStageChatFiles(e.target.files);
+                      if (rejectedError) setBanner(rejectedError);
+                      if (accepted.length > 0) {
+                        setRoomStagedFiles((prev) => [...prev, ...accepted]);
+                      }
+                      e.target.value = '';
+                    }}
                   />
-                  <ActionButton
-                    type="submit"
-                    variant="forest"
-                    disabled={!chatRoomInput.trim()}
-                    className="rounded-2xl px-4 py-2.5"
+                  <button
+                    type="button"
+                    onClick={() => roomFileInputRef.current?.click()}
+                    title="Attach PDF or image"
+                    className="p-2 rounded-full text-[#65716B] hover:bg-[#F2F4F3] hover:text-[#123D32] cursor-pointer shrink-0 transition-colors"
                   >
-                    <Send className="w-4 h-4" /> Send
-                  </ActionButton>
+                    <Paperclip className="w-4 h-4" />
+                  </button>
+                  <input
+                    type="text"
+                    enterKeyHint="send"
+                    value={chatRoomInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setChatRoomInput(val);
+                      const rid = chatRoomConv?.id;
+                      if (rid) {
+                        if (val.trim()) {
+                          emitTenantTyping(rid, true);
+                          if (tenantTypingStopTimersRef.current[rid]) {
+                            window.clearTimeout(tenantTypingStopTimersRef.current[rid]);
+                          }
+                          tenantTypingStopTimersRef.current[rid] = window.setTimeout(() => {
+                            emitTenantTyping(rid, false);
+                          }, 3200);
+                        } else {
+                          emitTenantTyping(rid, false);
+                        }
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        e.currentTarget.form?.requestSubmit();
+                      }
+                    }}
+                    placeholder="Message community…"
+                    className="flex-1 min-w-0 rounded-full bg-[#F3F5F4] focus:bg-white border border-transparent focus:border-[#16845B] outline-none px-4 py-2 text-sm"
+                  />
+                  <button
+                    type="submit"
+                    disabled={sendingRoomMsg || (!chatRoomInput.trim() && roomStagedFiles.length === 0)}
+                    aria-label="Send message"
+                    className="w-9 h-9 rounded-full bg-[#16845B] hover:bg-[#123D32] disabled:bg-[#D8DFDC] text-white flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                  >
+                    <Send className="w-4 h-4" />
+                  </button>
                 </form>
-              </>
+              </div>
             )}
           </div>
         )}
 
         {/* =================================================================== */}
-        {/* 8. DIRECT MESSAGING WITH LANDLORD / PROPERTY MANAGER                */}
+        {/* 8. CLEAN, MOBILE-RESPONSIVE DIRECT MESSAGES (LANDLORD & NEIGHBOURS) */}
         {/* =================================================================== */}
-        {section === 'messages' && (
-          <div className="bg-white rounded-3xl border border-[#E2E7E4] overflow-hidden grid lg:grid-cols-12 h-[calc(100vh-180px)] min-h-[520px]">
-            <div className="lg:col-span-4 border-r border-[#E2E7E4] bg-[#F7F9F7] flex flex-col">
-              <div className="p-4 border-b border-[#E2E7E4] flex items-center justify-between gap-2">
-                <span className="font-bold text-xs text-[#17211D]">Landlord Conversations</span>
-                {activeTenancy && (
-                  <button
-                    type="button"
-                    onClick={() => setNewThreadOpen((v) => !v)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#123D32] text-white text-[11px] font-bold cursor-pointer"
-                  >
-                    <Plus className="w-3 h-3" /> New Topic
-                  </button>
-                )}
-              </div>
+        {!isCurrentSectionLocked &&
+          section === 'messages' &&
+          (() => {
+            const activeConv = conversations.find((x) => x.id === selectedConvId) || null;
+            const showMobileThread = Boolean(tenantMobileThreadOpen && activeConv);
 
-              {newThreadOpen && activeTenancy && (
-                <form
-                  onSubmit={handleCreateNewLandlordThread}
-                  className="p-3 bg-white border-b border-[#E2E7E4] space-y-2 text-xs"
+            return (
+              <div className="bg-white rounded-2xl border border-[#E2E7E4] overflow-hidden flex h-[calc(100dvh-160px)] min-h-[480px]">
+                {/* Left Pane: Simple Conversation List */}
+                <div
+                  className={`${
+                    showMobileThread ? 'hidden lg:flex' : 'flex'
+                  } w-full lg:w-80 shrink-0 lg:border-r border-[#EEF1EF] flex-col min-h-0 bg-white`}
                 >
-                  <input
-                    placeholder="Subject (e.g. Gate pass request)"
-                    value={newSubject}
-                    onChange={(e) => setNewSubject(e.target.value)}
-                    className="w-full rounded-xl border border-[#D8DFDC] px-3 py-1.5"
-                  />
-                  <textarea
-                    required
-                    rows={2}
-                    placeholder="Write your message to your landlord…"
-                    value={newInitialMsg}
-                    onChange={(e) => setNewInitialMsg(e.target.value)}
-                    className="w-full rounded-xl border border-[#D8DFDC] px-3 py-1.5"
-                  />
-                  <div className="flex justify-end gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setNewThreadOpen(false)}
-                      className="px-2.5 py-1 rounded-lg text-[#65716B] cursor-pointer"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="submit"
-                      className="px-3 py-1 rounded-lg bg-[#16845B] text-white font-bold cursor-pointer"
-                    >
-                      Start Chat
-                    </button>
-                  </div>
-                </form>
-              )}
-
-              <div className="flex-1 overflow-y-auto p-2.5 space-y-1">
-                {conversations.length === 0 ? (
-                  <div className="p-4 text-center space-y-2 text-xs text-[#65716B]">
-                    <p>No direct threads yet.</p>
+                  <div className="px-4 py-3 border-b border-[#EEF1EF] flex items-center justify-between gap-2">
+                    <span className="font-bold text-sm text-[#17211D]">Messages</span>
                     {activeTenancy && (
                       <button
                         type="button"
-                        onClick={handleOpenLandlordDirectChat}
-                        className="px-3 py-1.5 rounded-xl bg-[#16845B] text-white font-bold cursor-pointer"
+                        onClick={() => {
+                          setNewThreadError(null);
+                          setNewThreadOpen((v) => !v);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#123D32] hover:bg-[#16845B] text-white text-xs font-semibold cursor-pointer transition-colors"
                       >
-                        Message {activeTenancy.landlordName}
+                        {newThreadOpen ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                        <span>{newThreadOpen ? 'Close' : 'New'}</span>
                       </button>
                     )}
                   </div>
-                ) : (
-                  conversations.map((c) => (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => setSelectedConvId(c.id)}
-                      className={`w-full text-left p-3 rounded-xl text-xs cursor-pointer transition-colors ${
-                        selectedConvId === c.id
-                          ? 'bg-[#E9F6EE] text-[#123D32] font-bold'
-                          : 'hover:bg-[#EEF2EF] text-[#17211D]'
-                      }`}
-                    >
-                      <div className="truncate">{c.subject}</div>
-                      <div className="text-[10px] text-[#65716B] mt-0.5">
-                        {new Date(c.lastMessageAtUtc).toLocaleDateString()}
-                      </div>
-                    </button>
-                  ))
-                )}
-              </div>
-            </div>
 
-            <div className="lg:col-span-8 flex flex-col min-h-0">
-              {!selectedConvId ? (
-                <div className="flex-1 flex items-center justify-center p-8 text-xs text-[#65716B]">
-                  Select a conversation on the left or click &ldquo;New Topic&rdquo; to message your
-                  landlord.
-                </div>
-              ) : (
-                <>
-                  <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-3 bg-[#FAFBF9]">
-                    {convMessages.map((m) => {
-                      const isMine = m.senderUserId === user?.id;
-                      return (
-                        <div
-                          key={m.id}
-                          className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
+                  {newThreadOpen && activeTenancy && (
+                    <div className="p-3 bg-[#FAFBF9] border-b border-[#EEF1EF] space-y-2.5 text-xs max-h-64 overflow-y-auto">
+                      <button
+                        type="button"
+                        onClick={handleOpenLandlordDirectChat}
+                        className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white hover:bg-[#EAF6EE] border border-[#E2E7E4] text-left font-semibold text-[#17211D] cursor-pointer"
+                      >
+                        <span className="truncate">{activeTenancy.landlordName}</span>
+                        <span className="text-[10.5px] text-[#16845B] shrink-0">Landlord</span>
+                      </button>
+
+                      {fellowTenants.map((peer: any) => (
+                        <button
+                          key={peer.userId}
+                          type="button"
+                          disabled={startingPeerId === peer.userId}
+                          onClick={() => handleStartPeerTenantChat(peer.userId)}
+                          className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white hover:bg-[#EAF6EE] border border-[#E2E7E4] text-left cursor-pointer"
                         >
-                          <div
-                            className={`max-w-lg rounded-2xl px-4 py-2.5 text-xs space-y-1 ${
-                              isMine
-                                ? 'bg-[#123D32] text-white rounded-tr-xs'
-                                : 'bg-white border border-[#E2E7E4] text-[#17211D] rounded-tl-xs'
+                          <span className="font-semibold text-[#17211D] truncate">
+                            {peer.fullName}
+                          </span>
+                          <span className="text-[10.5px] text-[#65716B] shrink-0">
+                            {peer.unitNumber}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex-1 overflow-y-auto divide-y divide-[#F3F5F4]">
+                    {conversations.length === 0 ? (
+                      <div className="p-8 text-center space-y-3 text-xs text-[#65716B]">
+                        <p>No conversations yet.</p>
+                        {activeTenancy && (
+                          <button
+                            type="button"
+                            onClick={handleOpenLandlordDirectChat}
+                            className="px-3.5 py-2 rounded-xl bg-[#16845B] text-white font-semibold cursor-pointer"
+                          >
+                            Message {activeTenancy.landlordName}
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      conversations.map((c) => {
+                        const titleText = String(c.participantSummary || c.subject || 'Chat');
+                        const initial = titleText.trim().charAt(0).toUpperCase() || 'C';
+                        const isSelected = selectedConvId === c.id;
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedConvId(c.id);
+                              setTenantMobileThreadOpen(true);
+                            }}
+                            className={`w-full flex items-center gap-3 px-4 py-3 text-left cursor-pointer transition-colors ${
+                              isSelected ? 'bg-[#F0F7F3]' : 'hover:bg-[#F8FAF9]'
                             }`}
                           >
-                            <div
-                              className={`text-[10px] font-bold ${
-                                isMine ? 'text-emerald-200' : 'text-[#16845B]'
-                              }`}
-                            >
-                              {isMine ? 'You' : m.senderName} ·{' '}
-                              {new Date(m.createdAtUtc).toLocaleTimeString([], {
-                                hour: '2-digit',
-                                minute: '2-digit',
-                              })}
+                            <div className="w-9 h-9 rounded-full bg-[#E8F3EC] text-[#123D32] flex items-center justify-center shrink-0 text-xs font-bold">
+                              {initial}
                             </div>
-                            <div className="leading-relaxed">{m.body}</div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span
+                                  className={`text-xs sm:text-[13px] truncate ${
+                                    c.hasUnread
+                                      ? 'font-extrabold text-[#17211D]'
+                                      : 'font-semibold text-[#17211D]'
+                                  }`}
+                                >
+                                  {titleText}
+                                </span>
+                                {c.lastMessageAtUtc && (
+                                  <span className="text-[10.5px] text-[#8A948E] shrink-0">
+                                    {new Date(c.lastMessageAtUtc).toLocaleTimeString([], {
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center justify-between gap-2 mt-0.5">
+                                <span
+                                  className={`text-xs truncate ${
+                                    c.hasUnread ? 'font-medium text-[#17211D]' : 'text-[#65716B]'
+                                  }`}
+                                >
+                                  {c.lastMessagePreview || c.subject}
+                                </span>
+                                {c.hasUnread && (
+                                  <span className="w-2 h-2 rounded-full bg-[#16845B] shrink-0" />
+                                )}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                {/* Right Pane: Simple Chat Stream */}
+                <div
+                  className={`${
+                    showMobileThread ? 'flex' : 'hidden lg:flex'
+                  } flex-1 min-w-0 flex-col min-h-0 bg-[#F8FAF9]`}
+                >
+                  {!selectedConvId || !activeConv ? (
+                    <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-xs text-[#65716B] gap-2">
+                      <MessageSquare className="w-7 h-7 text-[#8A948E]" />
+                      <span>Select a conversation or click New to start chatting</span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="px-3.5 sm:px-5 py-3 bg-white border-b border-[#EEF1EF] flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => setTenantMobileThreadOpen(false)}
+                          aria-label="Back to conversations"
+                          className="lg:hidden p-1.5 -ml-1 rounded-lg hover:bg-[#F3F5F4] text-[#17211D] cursor-pointer shrink-0"
+                        >
+                          <ArrowLeft className="w-4 h-4" />
+                        </button>
+                        <div className="min-w-0 flex-1">
+                          <div className="font-bold text-sm text-[#17211D] truncate">
+                            {activeConv.participantSummary || activeConv.subject}
                           </div>
                         </div>
-                      );
-                    })}
-                  </div>
+                      </div>
 
-                  <form
-                    onSubmit={handleSendDirectMessage}
-                    className="p-4 bg-white border-t border-[#E2E7E4] flex items-center gap-2.5"
-                  >
-                    <input
-                      value={msgText}
-                      onChange={(e) => setMsgText(e.target.value)}
-                      placeholder="Write a message to your landlord or property manager…"
-                      className="flex-1 rounded-2xl border border-[#D8DFDC] focus:border-[#16845B] outline-none px-4 py-2.5 text-xs sm:text-sm"
-                    />
-                    <ActionButton
-                      type="submit"
-                      variant="forest"
-                      disabled={!msgText.trim()}
-                      className="rounded-2xl px-4 py-2.5"
-                    >
-                      <Send className="w-4 h-4" /> Send
-                    </ActionButton>
-                  </form>
-                </>
-              )}
-            </div>
-          </div>
-        )}
+                      <div className="flex-1 min-h-0 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-2">
+                        {convMessages.length === 0 ? (
+                          <div className="text-center py-10 text-xs text-[#8A948E]">
+                            No messages yet
+                          </div>
+                        ) : (
+                          convMessages.map((m) => {
+                            const isMine = m.senderUserId === user?.id;
+                            return (
+                              <div
+                                key={m.id}
+                                className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
+                              >
+                                <div
+                                  className={`max-w-[84%] sm:max-w-md rounded-2xl px-3.5 py-2 text-[13px] ${
+                                    isMine
+                                      ? 'bg-[#123D32] text-white rounded-br-xs'
+                                      : 'bg-white border border-[#E6EBE8] text-[#17211D] rounded-bl-xs'
+                                  }`}
+                                >
+                                  {m.body && (
+                                    <div className="leading-relaxed whitespace-pre-wrap break-words">
+                                      {m.body}
+                                    </div>
+                                  )}
+                                  <ChatMessageAttachmentsList
+                                    attachments={m.attachments}
+                                    isMine={isMine}
+                                    onOpenAttachment={(att) =>
+                                      handleOpenTenantChatAttachment(selectedConvId, att)
+                                    }
+                                  />
+                                  <div
+                                    className={`text-[9.5px] mt-1 text-right ${
+                                      isMine ? 'text-emerald-200/80' : 'text-[#8A948E]'
+                                    }`}
+                                  >
+                                    {new Date(m.createdAtUtc).toLocaleTimeString([], {
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })}
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                        <div ref={directMessagesEndRef} />
+                      </div>
+
+                      <ChatTypingIndicatorBanner
+                        typingNames={Object.values(tenantTypingByConv[selectedConvId] || {}).map(
+                          (x) => x.name
+                        )}
+                      />
+
+                      <ChatStagedAttachmentsTray
+                        items={directStagedFiles}
+                        onRemove={(removeId) => {
+                          setDirectStagedFiles((prev) => {
+                            const target = prev.find((x) => x.id === removeId);
+                            if (target) revokeStagedChatFiles([target]);
+                            return prev.filter((x) => x.id !== removeId);
+                          });
+                        }}
+                      />
+
+                      <form
+                        onSubmit={handleSendDirectMessage}
+                        className="px-3 py-2.5 bg-white border-t border-[#EEF1EF] flex items-center gap-2"
+                      >
+                        <input
+                          ref={directFileInputRef}
+                          type="file"
+                          multiple
+                          accept={CHAT_ALLOWED_ACCEPT}
+                          className="hidden"
+                          onChange={(e) => {
+                            if (!e.target.files?.length) return;
+                            const { accepted, rejectedError } = validateAndStageChatFiles(
+                              e.target.files
+                            );
+                            if (rejectedError) setBanner(rejectedError);
+                            if (accepted.length > 0) {
+                              setDirectStagedFiles((prev) => [...prev, ...accepted]);
+                            }
+                            e.target.value = '';
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => directFileInputRef.current?.click()}
+                          title="Attach PDF or image"
+                          className="p-2 rounded-full text-[#65716B] hover:bg-[#F2F4F3] hover:text-[#123D32] cursor-pointer shrink-0 transition-colors"
+                        >
+                          <Paperclip className="w-4 h-4" />
+                        </button>
+                        <input
+                          type="text"
+                          enterKeyHint="send"
+                          value={msgText}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setMsgText(val);
+                            if (val.trim()) {
+                              emitTenantTyping(selectedConvId, true);
+                              if (tenantTypingStopTimersRef.current[selectedConvId]) {
+                                window.clearTimeout(
+                                  tenantTypingStopTimersRef.current[selectedConvId]
+                                );
+                              }
+                              tenantTypingStopTimersRef.current[selectedConvId] = window.setTimeout(
+                                () => {
+                                  emitTenantTyping(selectedConvId, false);
+                                },
+                                3200
+                              );
+                            } else {
+                              emitTenantTyping(selectedConvId, false);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (
+                              e.key === 'Enter' &&
+                              !e.shiftKey &&
+                              !e.nativeEvent.isComposing
+                            ) {
+                              e.preventDefault();
+                              e.currentTarget.form?.requestSubmit();
+                            }
+                          }}
+                          placeholder="Message…"
+                          className="flex-1 min-w-0 rounded-full bg-[#F3F5F4] focus:bg-white border border-transparent focus:border-[#16845B] outline-none px-4 py-2 text-sm"
+                        />
+                        <button
+                          type="submit"
+                          disabled={
+                            sendingDirectMsg || (!msgText.trim() && directStagedFiles.length === 0)
+                          }
+                          aria-label="Send message"
+                          className="w-9 h-9 rounded-full bg-[#16845B] hover:bg-[#123D32] disabled:bg-[#D8DFDC] text-white flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                        >
+                          <Send className="w-4 h-4" />
+                        </button>
+                      </form>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
         {/* =================================================================== */}
         {/* 9. NOTIFICATIONS & DELIVERY PREFERENCES                             */}
         {/* =================================================================== */}
         {section === 'notifications' && (
           <div className="grid lg:grid-cols-12 gap-6">
-            <div className="lg:col-span-8 bg-white rounded-2xl border border-[#E2E7E4] p-6 space-y-3">
-              <h2 className="font-bold text-base text-[#17211D]">My Alerts &amp; Notifications</h2>
-              {notifications.length === 0 ? (
+            <div className="lg:col-span-8 bg-white rounded-2xl border border-[#E2E7E4] p-5 sm:p-6 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-bold text-base text-[#17211D]">
+                    Unread Alerts &amp; Notifications
+                  </h2>
+                  <p className="text-[11px] text-[#65716B]">
+                    Only unread notifications appear here and clear automatically once read.
+                  </p>
+                </div>
+                {unreadNotifCount > 0 && (
+                  <ActionButton
+                    variant="outline"
+                    size="xs"
+                    onClick={handleMarkAllTenantNotifsRead}
+                  >
+                    Mark All Read
+                  </ActionButton>
+                )}
+              </div>
+              {unreadNotifications.length === 0 ? (
                 <p className="text-xs text-[#65716B] bg-[#F6F7F3] rounded-xl p-4">
-                  You&apos;re all caught up — no notifications yet.
+                  You&apos;re all caught up — no unread notifications.
                 </p>
               ) : (
-                notifications.map((n) => (
+                unreadNotifications.map((n) => (
                   <div
                     key={n.id}
-                    className={`rounded-xl border p-4 flex items-start justify-between gap-3 text-xs ${
-                      n.isRead
-                        ? 'bg-[#F6F7F3] border-[#E2E7E4]'
-                        : 'bg-[#EAF6EE]/60 border-[#16845B]/40'
-                    }`}
+                    className="rounded-xl border border-[#16845B]/40 bg-[#EAF6EE]/60 p-4 flex items-start justify-between gap-3 text-xs"
                   >
                     <div className="space-y-1">
                       <div className="font-bold text-[#17211D]">{n.title}</div>
@@ -2379,18 +3853,16 @@ export const TenantPortalPage: React.FC = () => {
                         {new Date(n.createdAtUtc).toLocaleString()}
                       </div>
                     </div>
-                    {!n.isRead && (
-                      <ActionButton
-                        variant="outline"
-                        size="xs"
-                        onClick={async () => {
-                          await apiFetch(`/notifications/${n.id}/read`, { method: 'POST' });
-                          await loadAllTenantData();
-                        }}
-                      >
-                        Mark Read
-                      </ActionButton>
-                    )}
+                    <ActionButton
+                      variant="outline"
+                      size="xs"
+                      onClick={async () => {
+                        setNotifications((prev) => prev.filter((x) => x.id !== n.id));
+                        await apiFetch(`/notifications/${n.id}/read`, { method: 'POST' });
+                      }}
+                    >
+                      Mark Read
+                    </ActionButton>
                   </div>
                 ))
               )}
@@ -2444,7 +3916,11 @@ export const TenantPortalPage: React.FC = () => {
         {/* 10. CHATGPT-STYLE TENANT AI ASSISTANT (CONTEXT MEMORY + THREADS)    */}
         {/* =================================================================== */}
         {section === 'ai-assistant' && (
-          <div className="bg-white rounded-3xl border border-[#E2E7E4] overflow-hidden shadow-xs flex h-[calc(100vh-175px)] min-h-[560px]">
+          <div
+            className={`bg-white rounded-3xl border border-[#E2E7E4] overflow-hidden shadow-xs flex min-h-[560px] transition-all duration-200 ${
+              aiSidebarOpen ? 'h-[calc(100vh-175px)]' : 'h-[calc(100vh-140px)]'
+            }`}
+          >
             {aiSidebarOpen && (
               <div className="w-64 bg-[#F7F9F7] border-r border-[#E2E7E4] flex flex-col shrink-0">
                 <div className="p-3.5 border-b border-[#E2E7E4] flex items-center justify-between gap-2">
@@ -2459,6 +3935,7 @@ export const TenantPortalPage: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setAiSidebarOpen(false)}
+                    title="Collapse chat history & maximize view"
                     className="p-2 rounded-xl hover:bg-[#E2E7E4]/60 text-[#4A5550] cursor-pointer"
                   >
                     <PanelLeft className="w-4 h-4" />
@@ -2485,15 +3962,14 @@ export const TenantPortalPage: React.FC = () => {
                         <div className="min-w-0 flex-1">
                           <div className="truncate">{t.title}</div>
                           <div className="text-[10px] text-[#65716B] font-normal">
-                            {t.domain === 'HouseHunting' ? 'House Hunting' : 'Lease Guide'} ·{' '}
-                            {t.updatedAt}
+                            House Hunting · {t.updatedAt}
                           </div>
                         </div>
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleDeleteTenantAiThread(t.id);
+                            handleDeleteTenantAiThread(t.id, t.title);
                           }}
                           className="opacity-0 group-hover:opacity-100 p-1 rounded-lg hover:bg-red-50 text-[#65716B] hover:text-[#C94B4B] cursor-pointer"
                         >
@@ -2519,56 +3995,68 @@ export const TenantPortalPage: React.FC = () => {
 
             <div className="flex-1 min-w-0 flex flex-col bg-white">
               <div className="px-4 sm:px-6 py-3 border-b border-[#F0F3F1] flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-2">
                   {!aiSidebarOpen && (
-                    <button
-                      type="button"
-                      onClick={() => setAiSidebarOpen(true)}
-                      className="p-2 rounded-xl border border-[#E2E7E4] hover:bg-[#F6F7F3] text-[#123D32] cursor-pointer"
-                    >
-                      <PanelLeft className="w-4 h-4" />
-                    </button>
+                    <div className="inline-flex items-center gap-1 mr-1">
+                      <button
+                        type="button"
+                        onClick={() => setAiSidebarOpen(true)}
+                        title="Open chat history"
+                        className="p-2 rounded-xl hover:bg-[#F0F3F1] text-[#4A5550] hover:text-[#123D32] cursor-pointer transition-colors"
+                      >
+                        <PanelLeft className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleNewTenantAiThread}
+                        disabled={aiLoading}
+                        title="New chat"
+                        className="p-2 rounded-xl hover:bg-[#F0F3F1] text-[#4A5550] hover:text-[#123D32] cursor-pointer transition-colors disabled:opacity-50"
+                      >
+                        <Plus className="w-4 h-4" />
+                      </button>
+                    </div>
                   )}
                   <span className="w-7 h-7 rounded-xl bg-[#123D32] text-[#6EE7B7] flex items-center justify-center">
                     <Bot className="w-4 h-4" />
                   </span>
                   <div>
-                    <div className="text-sm font-extrabold text-[#17211D]">Tenant AI Assistant</div>
+                    <div className="text-sm font-extrabold text-[#17211D]">AI Assistant</div>
                     <div className="text-[11px] text-[#65716B]">
-                      Remembers conversation context · {balanceCredits.toFixed(2)} AI credits
-                      available
+                      Search rentals &amp; check local prices · {balanceCredits.toFixed(2)} AI
+                      credits available
                     </div>
                   </div>
                 </div>
-
-                <div className="inline-flex rounded-full bg-[#F6F7F3] p-0.5 border border-[#E2E7E4] text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setAiDomain('Agreement')}
-                    className={`px-3 py-1 rounded-full font-bold cursor-pointer ${
-                      aiDomain === 'Agreement'
-                        ? 'bg-[#123D32] text-white'
-                        : 'text-[#4A5550] hover:text-[#123D32]'
-                    }`}
+                <div className="inline-flex items-center gap-1.5 rounded-xl border border-[#D8DFDC] bg-[#FAFBF9] px-2.5 py-1 text-xs">
+                  <MapPin className="w-3.5 h-3.5 text-[#16845B] shrink-0" />
+                  <select
+                    value={aiSelectedState}
+                    disabled={aiLoading}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setAiSelectedState(val);
+                      sessionStorage.setItem('ogl_tenant_ai_selected_state', val);
+                    }}
+                    aria-label="Header Nigerian State filter"
+                    className="bg-transparent font-bold text-[#123D32] outline-none cursor-pointer"
                   >
-                    My Tenancy &amp; Lease
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAiDomain('HouseHunting')}
-                    className={`px-3 py-1 rounded-full font-bold cursor-pointer ${
-                      aiDomain === 'HouseHunting'
-                        ? 'bg-[#16845B] text-white'
-                        : 'text-[#4A5550] hover:text-[#123D32]'
-                    }`}
-                  >
-                    House Hunting &amp; Rents
-                  </button>
+                    <option value="">All States (Auto)</option>
+                    {nigeriaStates.map((st) => (
+                      <option key={st.name} value={st.name}>
+                        {st.name === 'FCT' ? 'FCT (Abuja)' : `${st.name} State`}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
               <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-6">
-                <div className="max-w-3xl mx-auto w-full space-y-6">
+                <div
+                  className={`mx-auto w-full space-y-6 transition-all duration-300 ${
+                    aiSidebarOpen ? 'max-w-3xl' : 'max-w-4xl'
+                  }`}
+                >
                   {currentAiMessages.length === 0 && !aiLoading && (
                     <div className="py-10 text-center space-y-6">
                       <div className="w-12 h-12 rounded-2xl bg-[#123D32] text-[#6EE7B7] flex items-center justify-center mx-auto">
@@ -2576,53 +4064,45 @@ export const TenantPortalPage: React.FC = () => {
                       </div>
                       <div className="space-y-1.5 max-w-lg mx-auto">
                         <h3 className="text-xl font-extrabold text-[#17211D]">
-                          How can I assist you today?
+                          What kind of home are you looking for?
                         </h3>
                         <p className="text-xs sm:text-sm text-[#65716B]">
-                          Ask questions about your active tenancy agreement &amp; charges, or switch
-                          to <strong>House Hunting &amp; Rents</strong> to search verified rentals
-                          and benchmark asking prices.
+                          Describe your ideal home in plain English to search verified rentals, or
+                          ask whether a quoted yearly rent is fair for the area.
                         </p>
                       </div>
 
                       <div className="grid sm:grid-cols-2 gap-3 text-left max-w-2xl mx-auto">
                         {[
                           {
-                            domain: 'Agreement' as const,
-                            tag: 'Lease & Charges',
-                            prompt:
-                              'Explain my rent, service charge, and refundable caution deposit in simple terms',
-                          },
-                          {
-                            domain: 'Agreement' as const,
-                            tag: 'Tenancy Status',
-                            prompt:
-                              'Show my current tenancy start date, end date, and any open balance',
-                          },
-                          {
-                            domain: 'HouseHunting' as const,
-                            tag: 'AI House Hunting',
+                            tag: 'Lagos Rentals',
                             prompt:
                               'Show newly built 2 bedroom flats in Lekki Phase 1 under ₦6m',
                           },
                           {
-                            domain: 'HouseHunting' as const,
-                            tag: 'Fair-Rent Benchmark',
+                            tag: 'Rent Fairness Check',
                             prompt: 'Is ₦3.5m fair for a 2 bedroom flat in Yaba, Lagos?',
+                          },
+                          {
+                            tag: 'Serviced Apartments',
+                            prompt:
+                              'Find 3 bedroom serviced apartments with 24hr power in Victoria Island or Ikoyi',
+                          },
+                          {
+                            tag: 'Abuja Homes',
+                            prompt:
+                              'Show 2 bedroom flats in Wuse 2 or Gwarinpa, Abuja under ₦5m',
                           },
                         ].map((c) => (
                           <button
                             key={c.prompt}
                             type="button"
-                            onClick={() => {
-                              setAiDomain(c.domain);
-                              handleSendTenantAiPrompt(c.prompt, c.domain);
-                            }}
-                            className="p-4 rounded-2xl border border-[#E2E7E4] hover:border-[#16845B] hover:bg-[#FAFBF9] text-left space-y-1 cursor-pointer transition-all"
+                            onClick={() => handleSendTenantAiPrompt(c.prompt, 'HouseHunting')}
+                            className="p-4 rounded-2xl border border-[#E2E7E4] hover:border-[#16845B] hover:bg-[#FAFBF9] cursor-pointer text-left space-y-1 transition-all"
                           >
-                            <div className="text-[10.5px] font-extrabold uppercase tracking-wider text-[#16845B]">
+                            <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-[#16845B]">
                               {c.tag}
-                            </div>
+                            </span>
                             <div className="text-xs font-semibold text-[#17211D]">{c.prompt}</div>
                           </button>
                         ))}
@@ -2643,25 +4123,43 @@ export const TenantPortalPage: React.FC = () => {
                           <Bot className="w-4 h-4" />
                         </div>
                         <div className="flex-1 min-w-0 space-y-3">
-                          {turn.creditsUsed !== undefined && (
-                            <div className="flex flex-wrap items-center gap-2 text-[10.5px] tabular-nums">
-                              <span className="px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-900 font-bold">
-                                -{Number(turn.creditsUsed).toFixed(4)} cr
-                                {turn.remainingCreditBalance !== undefined
-                                  ? ` · Bal: ${Number(turn.remainingCreditBalance).toFixed(2)} cr`
-                                  : ''}
-                              </span>
-                              {turn.modelUsed && (
-                                <span className="font-mono text-[#65716B]">{turn.modelUsed}</span>
-                              )}
+                          {(typingBotId === turn.id || sseBotId === turn.id) && (
+                            <div className="flex items-center justify-end text-[10.5px]">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSseBotId(null);
+                                  setTypingBotId(null);
+                                }}
+                                className="text-[10.5px] font-bold text-[#16845B] hover:underline cursor-pointer"
+                              >
+                                Skip streaming
+                              </button>
                             </div>
                           )}
 
-                          <div className="text-xs sm:text-sm text-[#17211D] leading-relaxed whitespace-pre-line">
-                            {turn.content}
-                          </div>
+                          <ChatGptMarkdownStream
+                            content={(turn.content || '').replace(
+                              /\*\*Deterministic(?:\s+Direct)?\s+Answer:\*\*\s*/gi,
+                              ''
+                            )}
+                            animate={typingBotId === turn.id || sseBotId === turn.id}
+                            forceCursor={sseBotId === turn.id}
+                            onProgress={() =>
+                              aiEndRef.current?.scrollIntoView({
+                                behavior: 'smooth',
+                                block: 'end',
+                              })
+                            }
+                            onComplete={() => {
+                              setTypingBotId((curr) => (curr === turn.id ? null : curr));
+                            }}
+                          />
 
-                          {Array.isArray(turn.recommendedAds) && turn.recommendedAds.length > 0 && (
+                          {typingBotId !== turn.id &&
+                            sseBotId !== turn.id &&
+                            Array.isArray(turn.recommendedAds) &&
+                            turn.recommendedAds.length > 0 && (
                             <div className="grid md:grid-cols-2 gap-3 pt-1">
                               {turn.recommendedAds.map((ad: any) => {
                                 const imgs: string[] =
@@ -2743,7 +4241,9 @@ export const TenantPortalPage: React.FC = () => {
                             </div>
                           )}
 
-                          {Array.isArray(turn.followUpPrompts) &&
+                          {typingBotId !== turn.id &&
+                            sseBotId !== turn.id &&
+                            Array.isArray(turn.followUpPrompts) &&
                             turn.followUpPrompts.length > 0 && (
                               <div className="flex flex-wrap gap-1.5 pt-1">
                                 {turn.followUpPrompts.map((fp) => (
@@ -2764,53 +4264,440 @@ export const TenantPortalPage: React.FC = () => {
                     )
                   )}
 
-                  {aiLoading && (
+                  {aiLoading && !sseBotId && (
                     <div className="flex items-center gap-3 text-xs font-semibold text-[#65716B]">
-                      <span className="w-8 h-8 rounded-full bg-[#123D32] text-[#6EE7B7] flex items-center justify-center">
+                      <span className="w-8 h-8 rounded-full bg-[#123D32] text-[#6EE7B7] flex items-center justify-center shrink-0">
                         <Bot className="w-4 h-4 animate-pulse" />
                       </span>
-                      <span>Thinking…</span>
+                      <span className="flex items-center gap-2">
+                        <span className="w-2 h-2 rounded-full bg-[#16845B] animate-ping" />
+                        {aiStatusText}
+                      </span>
                     </div>
                   )}
                   <div ref={aiEndRef} />
                 </div>
               </div>
 
-              <div className="px-4 sm:px-6 pb-4 pt-2 bg-white">
+              <div className="px-4 sm:px-6 pb-3.5 pt-2 bg-white">
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
                     handleSendTenantAiPrompt();
                   }}
-                  className="max-w-3xl mx-auto rounded-3xl border border-[#D8DFDC] focus-within:border-[#16845B] bg-[#FAFBF9] p-3 flex items-end gap-2"
+                  className={`mx-auto w-full rounded-3xl border border-[#D8DFDC] focus-within:border-[#16845B] bg-[#FAFBF9] p-3 flex flex-col gap-2 transition-all duration-300 ${
+                    aiSidebarOpen ? 'max-w-3xl' : 'max-w-4xl'
+                  }`}
                 >
-                  <textarea
-                    rows={2}
-                    value={aiInput}
-                    disabled={aiLoading}
-                    onChange={(e) => setAiInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey) {
-                        e.preventDefault();
-                        handleSendTenantAiPrompt();
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-1 pb-2 border-b border-[#E7ECE9]">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#123D32]">
+                      <MapPin className="w-3.5 h-3.5 text-[#16845B] shrink-0" />
+                      <span>State:</span>
+                      <select
+                        value={aiSelectedState}
+                        disabled={aiLoading}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setAiSelectedState(val);
+                          sessionStorage.setItem('ogl_tenant_ai_selected_state', val);
+                        }}
+                        aria-label="Select Nigerian State for AI rental search"
+                        className="rounded-xl border border-[#CED8D3] bg-white px-2.5 py-1 text-xs font-bold text-[#17211D] outline-none focus:border-[#16845B] cursor-pointer"
+                      >
+                        <option value="">All States (Auto-Detect)</option>
+                        {nigeriaStates.map((st) => (
+                          <option key={st.name} value={st.name}>
+                            {st.name === 'FCT' ? 'FCT (Abuja)' : `${st.name} State`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <span className="text-[10.5px] font-medium text-[#65716B]">
+                      {aiSelectedState
+                        ? `Locked to ${aiSelectedState === 'FCT' ? 'FCT (Abuja)' : `${aiSelectedState} State`} only`
+                        : 'Pick a state to restrict search results'}
+                    </span>
+                  </div>
+                  <div className="flex items-end gap-2">
+                    <textarea
+                      rows={2}
+                      value={aiInput}
+                      disabled={aiLoading}
+                      onChange={(e) => setAiInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          handleSendTenantAiPrompt();
+                        }
+                      }}
+                      placeholder={
+                        aiSelectedState
+                          ? `Describe your ideal home in ${aiSelectedState === 'FCT' ? 'Abuja (FCT)' : `${aiSelectedState} State`} (bedrooms, house type, estate, budget)…`
+                          : 'Describe your ideal rental home (bedrooms, house type, estate, area, budget) or ask if a rent is fair…'
                       }
-                    }}
-                    placeholder={
-                      aiDomain === 'Agreement'
-                        ? 'Message AI Assistant about your lease agreement, charges, or tenancy…'
-                        : 'Message AI Assistant to search rentals or benchmark asking rents…'
-                    }
-                    className="flex-1 resize-none bg-transparent outline-none px-2 py-1 text-xs sm:text-sm"
-                  />
-                  <button
-                    type="submit"
-                    disabled={aiLoading || !aiInput.trim()}
-                    className="w-9 h-9 rounded-full bg-[#123D32] hover:bg-[#16845B] disabled:bg-[#D8DFDC] text-white flex items-center justify-center cursor-pointer shrink-0"
-                  >
-                    <ArrowUp className="w-4 h-4" />
-                  </button>
+                      className="flex-1 resize-none bg-transparent outline-none px-2 py-1 text-xs sm:text-sm"
+                    />
+                    <button
+                      type="submit"
+                      disabled={aiLoading || !aiInput.trim()}
+                      className="w-9 h-9 rounded-full bg-[#123D32] hover:bg-[#16845B] disabled:bg-[#D8DFDC] text-white flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <ArrowUp className="w-4 h-4" />
+                    </button>
+                  </div>
                 </form>
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* =================================================================== */}
+        {/* 10B. HOUSE HUNTING DIRECTORY & FAIR-RENT BENCHMARK CHECKER          */}
+        {/* =================================================================== */}
+        {section === 'house-hunting' && (
+          <div className="space-y-6 tabular-nums">
+            <div className="bg-[#123D32] text-white rounded-3xl p-6 flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1 max-w-2xl">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#16845B] text-[11px] font-bold">
+                  <Sparkles className="w-3.5 h-3.5" /> Unified Inside Tenant Portal
+                </span>
+                <h2 className="text-lg sm:text-xl font-extrabold">
+                  Browse Verified Rentals, Check Fair Rents &amp; Search with AI
+                </h2>
+                <p className="text-xs text-emerald-100/85">
+                  Browse verified homes across all 36 States &amp; FCT, check whether an asking rent
+                  is fair for the area, or ask the AI Assistant to find matching rentals for you.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAiDomain('HouseHunting');
+                  switchSection('ai-assistant');
+                }}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#16845B] hover:bg-[#199969] text-white text-xs font-bold cursor-pointer shrink-0"
+              >
+                <Bot className="w-4 h-4" /> Open AI House-Hunting Chat →
+              </button>
+            </div>
+
+            {/* Fair-Rent Evaluator Card */}
+            <div className="bg-white rounded-2xl border border-[#E2E7E4] p-6 grid lg:grid-cols-12 gap-6 items-start">
+              <form onSubmit={handleEvaluateRentBenchmark} className="lg:col-span-6 space-y-3 text-xs">
+                <div>
+                  <h3 className="font-bold text-base text-[#17211D] flex items-center gap-2">
+                    <Scale className="w-4 h-4 text-[#16845B]" /> Instant Fair-Rent Checker
+                  </h3>
+                  <p className="text-[#65716B] mt-0.5">
+                    Check how any quoted yearly rent compares with similar homes nearby.
+                  </p>
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold text-[#65716B] mb-1">State</label>
+                    <select
+                      value={evalState}
+                      onChange={(e) => {
+                        const nextState = e.target.value;
+                        setEvalState(nextState);
+                        const lgas = getLgasForState(nextState);
+                        if (lgas.length > 0) setEvalCity(lgas[0].name);
+                      }}
+                      className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-xs"
+                    >
+                      {nigeriaStates.map((st) => (
+                        <option key={st.name} value={st.name}>
+                          {st.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[#65716B] mb-1">City / LGA</label>
+                    <select
+                      value={evalCity}
+                      onChange={(e) => setEvalCity(e.target.value)}
+                      className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-xs"
+                    >
+                      {getLgasForState(evalState).map((lga) => (
+                        <option key={lga.name} value={lga.name}>
+                          {lga.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-1">
+                    <label className="block font-semibold text-[#65716B] mb-1">Neighbourhood</label>
+                    <input
+                      required
+                      value={evalNeighbourhood}
+                      onChange={(e) => setEvalNeighbourhood(e.target.value)}
+                      placeholder="e.g. Lekki Phase 1"
+                      className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[#65716B] mb-1">Bedrooms</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={evalBedrooms}
+                      onChange={(e) => setEvalBedrooms(Number(e.target.value) || 1)}
+                      className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-xs font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[#65716B] mb-1">Quoted Rent (₦)</label>
+                    <input
+                      type="number"
+                      min={50000}
+                      step={50000}
+                      value={evalRent}
+                      onChange={(e) => setEvalRent(Number(e.target.value) || 0)}
+                      className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-xs font-bold"
+                    />
+                  </div>
+                </div>
+
+                <ActionButton
+                  type="submit"
+                  variant="forest"
+                  size="sm"
+                  loading={evalLoading}
+                  loadingText="Checking Benchmark…"
+                >
+                  Evaluate Asking Rent
+                </ActionButton>
+              </form>
+
+              <div className="lg:col-span-6 rounded-2xl bg-[#F6F7F3] border border-[#E2E7E4] p-5 space-y-3 text-xs">
+                {!evalResult ? (
+                  <p className="text-[#65716B] py-6 text-center">
+                    Enter a neighbourhood, bedroom count, and quoted annual rent on the left to see
+                    its Low / Moderate / High market rating.
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <ValuationBadge classification={evalResult.classification} />
+                      <ConfidenceBadge confidence={evalResult.confidenceLevel} />
+                    </div>
+                    <div className="grid grid-cols-2 gap-3 pt-1">
+                      <div className="rounded-xl bg-white p-3 border border-[#E2E7E4]">
+                        <div className="text-[#65716B]">Quoted Rent</div>
+                        <div className="text-base font-extrabold text-[#17211D]">
+                          {formatNaira(evalRent)}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-white p-3 border border-[#E2E7E4]">
+                        <div className="text-[#65716B]">Area Median Benchmark</div>
+                        <div className="text-base font-extrabold text-[#123D32]">
+                          {evalResult.benchmarkMedianRent
+                            ? formatNaira(evalResult.benchmarkMedianRent)
+                            : 'Insufficient Data'}
+                        </div>
+                      </div>
+                    </div>
+                    {evalResult.explanation && (
+                      <p className="text-[#4A5550] leading-relaxed">{evalResult.explanation}</p>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Verified Rental Directory */}
+            <div className="bg-white rounded-2xl border border-[#E2E7E4] p-6 space-y-5">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  runHouseHuntingDirectorySearch();
+                }}
+                className="grid sm:grid-cols-12 gap-3 items-end text-xs"
+              >
+                <div className="sm:col-span-4">
+                  <label className="block font-semibold text-[#65716B] mb-1">
+                    Keyword / Neighbourhood
+                  </label>
+                  <input
+                    value={hhQuery}
+                    onChange={(e) => setHhQuery(e.target.value)}
+                    placeholder="e.g. Lekki, Yaba, Wuse 2, Duplex…"
+                    className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-xs"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="block font-semibold text-[#65716B] mb-1">State</label>
+                  <select
+                    value={hhState}
+                    onChange={(e) => setHhState(e.target.value)}
+                    className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-xs"
+                  >
+                    <option value="">All States &amp; FCT</option>
+                    {nigeriaStates.map((st) => (
+                      <option key={st.name} value={st.name}>
+                        {st.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block font-semibold text-[#65716B] mb-1">Min Beds</label>
+                  <select
+                    value={hhBedrooms}
+                    onChange={(e) => setHhBedrooms(e.target.value)}
+                    className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-xs"
+                  >
+                    <option value="">Any</option>
+                    {[1, 2, 3, 4, 5].map((b) => (
+                      <option key={b} value={String(b)}>
+                        {b}+ Bed
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-3 flex gap-2">
+                  <input
+                    type="number"
+                    value={hhMaxRent}
+                    onChange={(e) => setHhMaxRent(e.target.value)}
+                    placeholder="Max Rent (₦)"
+                    className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-xs"
+                  />
+                  <ActionButton
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    loading={hhSearching}
+                    className="shrink-0"
+                  >
+                    <Search className="w-3.5 h-3.5" /> Search
+                  </ActionButton>
+                </div>
+              </form>
+
+              <div className="flex items-center justify-between text-xs text-[#65716B]">
+                <span>
+                  Showing <strong>{hhListings.length}</strong> of <strong>{hhTotalCount}</strong>{' '}
+                  verified rental listings
+                </span>
+              </div>
+
+              {hhListings.length === 0 ? (
+                <div className="rounded-2xl bg-[#F6F7F3] p-8 text-center text-xs text-[#65716B] space-y-2">
+                  <p>No listings matched those exact filters in the local directory.</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAiDomain('HouseHunting');
+                      switchSection('ai-assistant');
+                    }}
+                    className="px-4 py-2 rounded-xl bg-[#16845B] text-white font-bold cursor-pointer"
+                  >
+                    Search Live Portals with AI Assistant →
+                  </button>
+                </div>
+              ) : (
+                <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-4 text-xs">
+                  {hhListings.map((item: any) => {
+                    const photos: string[] = Array.isArray(item.mediaUrls)
+                      ? item.mediaUrls
+                      : item.coverImageUrl
+                      ? [item.coverImageUrl]
+                      : [];
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded-2xl border border-[#E2E7E4] overflow-hidden bg-white flex flex-col justify-between hover:border-[#16845B] transition-colors"
+                      >
+                        <div>
+                          {photos[0] && (
+                            <div className="relative h-44 bg-slate-100">
+                              <img
+                                src={photos[0]}
+                                alt={item.title}
+                                onClick={() =>
+                                  setLightbox({
+                                    open: true,
+                                    images: photos,
+                                    initialIndex: 0,
+                                    title: item.title,
+                                    subtitle: `${item.neighbourhood}, ${item.cityOrLga}, ${item.state}`,
+                                  })
+                                }
+                                className="w-full h-full object-cover cursor-zoom-in"
+                              />
+                              {item.valuationClassification && (
+                                <div className="absolute top-2.5 left-2.5">
+                                  <ValuationBadge classification={item.valuationClassification} />
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          <div className="p-4 space-y-2">
+                            <div className="font-bold text-sm text-[#17211D] line-clamp-1">
+                              {item.title}
+                            </div>
+                            <div className="text-[#65716B] flex items-center gap-1 truncate">
+                              <MapPin className="w-3.5 h-3.5 text-[#16845B] shrink-0" />
+                              <span className="truncate">
+                                {item.neighbourhood}, {item.cityOrLga}, {item.state}
+                              </span>
+                            </div>
+                            <div className="text-base font-extrabold text-[#123D32]">
+                              {formatNaira(item.askingRent)}
+                              <span className="text-[11px] font-normal text-[#65716B]"> / yr</span>
+                            </div>
+                            <div className="flex items-center gap-3 text-[#4A5550]">
+                              <span className="inline-flex items-center gap-1">
+                                <BedDouble className="w-3.5 h-3.5" /> {item.bedrooms} Bed
+                              </span>
+                              <span className="inline-flex items-center gap-1">
+                                <Bath className="w-3.5 h-3.5" /> {item.bathrooms} Bath
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="px-4 pb-4 pt-2 border-t border-[#F0F3F1] flex items-center justify-between gap-2">
+                          {item.slug ? (
+                            <Link
+                              to={`/marketplace/${item.slug}`}
+                              className="font-bold text-[#16845B] hover:underline"
+                            >
+                              View Full Details →
+                            </Link>
+                          ) : (
+                            <span />
+                          )}
+                          {photos.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLightbox({
+                                  open: true,
+                                  images: photos,
+                                  initialIndex: 0,
+                                  title: item.title,
+                                  subtitle: `${formatNaira(item.askingRent)}/yr`,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 text-[#123D32] font-bold cursor-pointer"
+                            >
+                              <Images className="w-3.5 h-3.5" /> {photos.length}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -2851,9 +4738,8 @@ export const TenantPortalPage: React.FC = () => {
                   Purchase Pay-As-You-Go AI Credits
                 </h2>
                 <p className="text-xs text-[#65716B]">
-                  1 Credit = 1,000 input tokens or 250 output tokens (4:1 output weight) at{' '}
-                  <strong>{formatNaira(pricePerCreditNgn)}/credit</strong>. No subscription
-                  packages.
+                  Top up AI credits anytime at <strong>{formatNaira(pricePerCreditNgn)}/credit</strong>{' '}
+                  — credits never expire and no subscription is required.
                 </p>
               </div>
 
@@ -2904,14 +4790,13 @@ export const TenantPortalPage: React.FC = () => {
 
             {Array.isArray(creditWallet?.usageLogs) && creditWallet.usageLogs.length > 0 && (
               <div className="bg-white rounded-2xl border border-[#E2E7E4] p-6 space-y-3">
-                <h3 className="font-bold text-base text-[#17211D]">AI Token &amp; Credit Ledger</h3>
+                <h3 className="font-bold text-base text-[#17211D]">AI Credit Usage History</h3>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-[#F6F7F3] text-[#65716B]">
                       <tr>
                         <th className="p-2.5">Date</th>
-                        <th className="p-2.5">AI Feature</th>
-                        <th className="p-2.5 text-right">Tokens (In / Out)</th>
+                        <th className="p-2.5">Feature</th>
                         <th className="p-2.5 text-right">Credits Used</th>
                         <th className="p-2.5 text-right">Balance After</th>
                       </tr>
@@ -2922,15 +4807,18 @@ export const TenantPortalPage: React.FC = () => {
                           <td className="p-2.5 text-[#65716B]">
                             {new Date(u.createdAtUtc).toLocaleString()}
                           </td>
-                          <td className="p-2.5 font-semibold text-[#123D32]">{u.assistantDomain}</td>
-                          <td className="p-2.5 text-right">
-                            {u.promptTokens} / {u.completionTokens}
+                          <td className="p-2.5 font-semibold text-[#123D32]">
+                            {u.assistantDomain === 'HouseHunting'
+                              ? 'House Hunting'
+                              : u.assistantDomain === 'PropertyComparison'
+                              ? 'Property Comparison'
+                              : 'AI Search'}
                           </td>
                           <td className="p-2.5 text-right font-bold text-[#C94B4B]">
-                            -{Number(u.creditsUsed).toFixed(4)} cr
+                            -{Number(u.creditsUsed).toFixed(2)} cr
                           </td>
                           <td className="p-2.5 text-right font-bold text-[#16845B]">
-                            {Number(u.creditsBalanceAfter).toFixed(4)} cr
+                            {Number(u.creditsBalanceAfter).toFixed(2)} cr
                           </td>
                         </tr>
                       ))}
@@ -2952,10 +4840,7 @@ export const TenantPortalPage: React.FC = () => {
         sourceUrl={lightbox.sourceUrl}
         onClose={() => setLightbox((prev) => ({ ...prev, open: false }))}
       />
+      {warningDialogNode}
     </div>
   );
-
-  function handleNewTenantAiChatWrapper() {
-    handleNewTenantAiThread();
-  }
 };

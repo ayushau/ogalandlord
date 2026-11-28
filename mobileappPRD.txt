@@ -1,0 +1,1235 @@
+# OgaLandLord® — Native Mobile Application Design and Implementation
+## Android and iOS | Landlord, Property Manager, Tenant and House-Seeker
+
+### 1. YOUR ROLE
+
+Act as a principal mobile application architect, senior product designer, UX researcher, accessibility specialist and senior mobile software engineer.
+
+Your responsibility is to transform the existing OgaLandLord platform into a premium, professional, intuitive and production-ready mobile application for Android and iOS.
+
+The mobile application must implement the business requirements in the supplied document:
+
+**OGL-BRS-WEB-2026-V2 — OgaLandLord Web Application: Tenant & Landlord Portals.**
+
+This BRS is the authoritative functional and business specification.
+
+Do not redesign the business model, remove existing capabilities, introduce contradictory workflows or invent new commercial rules.
+
+Your additional responsibility is to translate the existing web experience into a genuinely excellent mobile experience rather than simply compressing web pages into mobile screens.
+
+The application must support:
+
+1. Landlords.
+2. Property owners.
+3. Property managers.
+4. Organisation administrators and staff.
+5. Existing tenants.
+6. Prospective tenants and house seekers.
+
+The finished application must be suitable for real Nigerian users, including people with limited literacy, limited digital experience and low-cost Android smartphones.
+
+---
+
+### 2. PHASE ZERO — REPOSITORY AND BRS DISCOVERY
+
+Before implementing anything, inspect the actual existing repository.
+
+Do not assume that the previous architecture, technology choices, modules or API contracts are still current.
+
+Investigate:
+
+- Existing mobile project, if any.
+- Existing web application.
+- Backend API and authentication.
+- Existing API endpoint contracts.
+- Existing data models and business rules.
+- Existing design system and brand assets.
+- Existing landlord and tenant workflows.
+- Existing notification infrastructure.
+- SignalR messaging infrastructure.
+- Payment and AI credit integrations.
+- Google Cloud Storage or other existing file-storage integration.
+- Existing subscription and package-entitlement logic.
+- Existing state and LGA data sources.
+
+Identify the actual mobile technology and decide whether to extend the current project or establish a mobile project consistent with the existing architecture.
+
+Do not introduce an unnecessary framework migration.
+
+Produce a discovery report containing:
+
+1. Existing architecture.
+2. Existing mobile implementation status.
+3. Available API endpoints.
+4. Missing API functionality.
+5. Existing reusable components.
+6. Security and integration considerations.
+7. Recommended implementation sequence.
+
+After this assessment, proceed with implementation. Do not stop after producing a report.
+
+The existing implementation and supplied BRS must be used together. Where the current implementation differs from the BRS, identify the discrepancy and avoid silently breaking existing functionality.
+
+---
+
+### 3. PRODUCT DESIGN AND BRAND IDENTITY
+
+Use the established OgaLandLord brand identity.
+
+Brand colours:
+
+- Forest Green: #123D32
+- Emerald Green: #16845B
+- Deep Green: #075B3D
+- Light Mint: #D9F2E4
+- Warm Ivory: #F6F7F3
+- White: #FFFFFF
+- Muted Gold: #D9A441
+- Dark Text: #17211D
+
+Use Inter or a suitable equivalent.
+
+The design must feel like a premium Nigerian PropTech and financial-services application.
+
+Design characteristics:
+
+- Professional.
+- Modern.
+- Trustworthy.
+- Clean.
+- Minimal.
+- Approachable.
+- Visually engaging.
+- Consistent across both user experiences.
+
+Avoid generic dashboard templates, crowded cards, excessive gradients, tiny typography, decorative charts without purpose and inconsistent components.
+
+Create a reusable design system covering:
+
+- Colour tokens.
+- Typography.
+- Spacing.
+- Buttons.
+- Form fields.
+- Navigation.
+- Cards.
+- Dialogues.
+- Bottom sheets.
+- Status badges.
+- Charts.
+- Empty states.
+- Loading states.
+- Error states.
+- Illustrations.
+- Accessibility controls.
+
+Create high-fidelity designs for the main landlord and tenant journeys before implementing the complete application.
+
+The result must be visually cohesive, not a collection of unrelated screens.
+
+---
+
+### 4. CRITICAL REQUIREMENT — DESIGN FOR USERS WITH LIMITED LITERACY
+
+This is one of the most important product requirements.
+
+The application must be exceptionally easy for someone who struggles with reading, has limited smartphone experience or is unfamiliar with digital applications.
+
+Do not assume that every user can comfortably read lengthy instructions or understand conventional software icons.
+
+Implement the following:
+
+#### Visual-first interaction
+
+- Large, descriptive action buttons.
+- Simple illustrations and recognisable symbols.
+- Visible text labels under icons.
+- Large and readable text.
+- Clear status indicators.
+- Minimal information on each screen.
+- Step-by-step workflows.
+- Short sentences and everyday English.
+- Clear confirmation before important actions.
+- Consistent navigation placement.
+
+#### Voice assistance
+
+Where technically supported, provide an accessible voice interaction capability.
+
+Users should be able to:
+
+- Tap a prominent microphone button.
+- Speak common requests.
+- Hear important information read aloud.
+- Use voice input to report property defects.
+- Ask about rent due dates and payment records.
+- Ask simple questions about their property or tenancy.
+- Receive spoken guidance through common workflows.
+
+Examples:
+
+"Who has not paid rent?"
+
+"When is my rent due?"
+
+"I want to report a leaking roof."
+
+"Show me my vacant apartments."
+
+Voice functionality must be optional. Every important workflow must have an equivalent visual and manual interaction.
+
+Explain microphone permissions clearly. Provide a graceful fallback when speech recognition is unavailable.
+
+Do not make AI or voice functionality a prerequisite for basic property operations.
+
+#### Nigerian language readiness
+
+Support English as the initial default.
+
+Prepare the application for future localisation into:
+
+- Nigerian Pidgin.
+- Yoruba.
+- Igbo.
+- Hausa.
+
+Do not infer a user's preferred language. Allow users to choose their preferred language.
+
+#### Accessibility
+
+- Minimum 48dp touch targets where practical.
+- Screen-reader-friendly labels.
+- Strong text/background contrast.
+- Scalable typography.
+- Keyboard accessibility where applicable.
+- Avoid colour-only status indicators.
+- Avoid time-sensitive interactions without appropriate alternatives.
+- Clear error recovery.
+
+Test the experience with realistic users who have limited literacy and digital confidence.
+
+---
+
+### 5. APPLICATION ARCHITECTURE AND ROLE MANAGEMENT
+
+Implement one mobile application with separate role-aware experiences.
+
+A user may belong to multiple organisations or have multiple property and tenancy relationships.
+
+Do not permanently associate a user with one role.
+
+After authentication:
+
+1. Retrieve authorised user roles.
+2. Retrieve organisation memberships and tenancy relationships.
+3. Present the appropriate workspace.
+4. Allow switching between authorised workspaces.
+5. Enforce all permissions through backend authorisation.
+
+The mobile application must not rely on hidden navigation controls as a substitute for server-side security.
+
+Support multiple organisation switching for landlords and property managers, with all data and AI queries scoped to the selected organisation.
+
+Support multiple active tenancies for tenants, with an easy tenancy switcher.
+
+---
+
+### 6. SHARED AUTHENTICATION AND ACCOUNT MANAGEMENT
+
+Implement the BRS requirements BR-SHD-002 and BR-SHD-003.
+
+#### Registration
+
+Three-step registration:
+
+Step 1: Personal or organisation information.
+
+Step 2: Six-digit email OTP verification.
+
+Step 3: Password creation.
+
+Registration categories:
+
+- Landlord / Property Manager.
+- Existing Tenant.
+- Prospective Tenant.
+
+Preserve the existing backend registration workflow, validation and email provisioning behaviour.
+
+#### Authentication
+
+Implement:
+
+- Email and phone sign-in where supported.
+- Secure JWT authentication.
+- Automatic token refresh rotation.
+- Optional MFA.
+- Temporary account lockout after repeated failed attempts.
+- Six-digit email password recovery.
+- Secure logout.
+- Session expiry handling.
+
+Demo quick-login personas must not be available in Live Mode.
+
+Use secure platform-appropriate token storage.
+
+Never embed server-side secrets, payment-provider secret keys, AI keys or Google Cloud credentials in the mobile application.
+
+---
+
+### 7. LANDLORD AND PROPERTY MANAGER EXPERIENCE
+
+Create a dedicated, premium landlord workspace.
+
+The landlord navigation should prioritise:
+
+- Home.
+- Properties.
+- Tenants.
+- Payments.
+- More.
+
+Use a simple bottom navigation pattern with visible labels.
+
+#### 7.1 Landlord Dashboard — BR-LLD-001
+
+Display:
+
+- Total properties.
+- Total apartments.
+- Occupied apartments.
+- Vacant enabled apartments.
+- Occupancy percentage.
+- Contracted annual rent roll.
+- Recorded rent collections.
+- Outstanding arrears.
+- Tenancies expiring within 60 days.
+- Open maintenance requests.
+
+Support switching between multiple organisations.
+
+Provide quick actions:
+
+- Rent Out Apartment.
+- Add Property.
+- View Tenants.
+- View Outstanding Rent.
+- View Maintenance.
+- Send Announcement.
+
+Make the most important figures prominent.
+
+Avoid placing too many charts or statistics on the first screen.
+
+#### 7.2 Property and Apartment Management — BR-LLD-002 and BR-LLD-003
+
+Implement:
+
+- Property directory.
+- Add property.
+- Edit property.
+- Delete property, subject to backend rules.
+- Property details.
+- Property photographs.
+- Apartment directory.
+- Add apartment.
+- Edit apartment.
+- Clone apartment configuration.
+- Enable and disable apartments.
+- Mark apartment vacant with explicit vacant date.
+
+Support all 36 Nigerian States, FCT and 774 LGAs through the existing authoritative geographic data.
+
+Support the BRS property types:
+
+- Block of Flats.
+- Studio/Self-Contain.
+- Duplex/Terrace.
+- Detached House.
+- Semi-Detached House.
+- Bungalow.
+- Serviced Apartment.
+- Mansion.
+- Office.
+- Shop.
+- Warehouse.
+- Commercial Premises.
+
+Support property conditions:
+
+- Newly Built.
+- Luxury Serviced.
+- Renovated.
+- Good.
+- Fair.
+- Needs Work.
+
+Support amenities:
+
+- Borehole Water.
+- 24hr Security.
+- Standby Generator.
+- Parking.
+
+Apartment details must support:
+
+- Bedrooms.
+- Bathrooms.
+- Toilets.
+- Floor area.
+- Furnishing level.
+- Standard rent.
+- Rent cycle.
+- Annual Service Charge.
+- Caution/Damages Deposit.
+- Legal Fee.
+- Custom charges.
+
+Support recurring utility bills:
+
+- Water.
+- Security.
+- Waste/LAWMA.
+- Power.
+- Cleaning.
+- Internet.
+- Sewage.
+- General.
+
+Support Monthly, Quarterly, Biannual and Annual billing cycles.
+
+Implement a dedicated five-picture upload experience.
+
+Mobile image workflow:
+
+1. Take a photograph using the camera.
+2. Select an image from the gallery.
+3. Preview the image.
+4. Add a caption.
+5. Reorder images where supported.
+6. Upload to the existing storage service.
+7. Preview the resulting property gallery.
+
+Include a polished full-screen image viewer.
+
+Support optional publishing to the OgaLandLord Verified Marketplace, respecting backend entitlement and verification rules.
+
+#### 7.3 Tenancies and Tenants — BR-LLD-004 and BR-LLD-005
+
+Implement:
+
+- Tenant directory.
+- Registered tenants.
+- Pending invitations.
+- Ongoing tenancies.
+- Expired/past tenancies.
+- Tenancy details.
+- Tenant profiles.
+- Tenancy renewal.
+
+Implement the Rent Out Apartment workflow.
+
+The workflow must:
+
+1. Select an eligible vacant enabled apartment.
+2. Enter tenant full name.
+3. Enter email.
+4. Enter phone.
+5. Specify tenancy start and end dates.
+6. Specify contracted rent.
+7. Specify service charge.
+8. Specify caution deposit.
+9. Upload the signed Tenancy Agreement.
+10. Explicitly confirm that rent and applicable charges have already been paid directly to the landlord.
+11. Review the information.
+12. Submit the tenancy.
+
+The tenancy must not be created if the mandatory agreement upload or payment confirmation is missing.
+
+Prevent double allocation of occupied apartments.
+
+Generate the initial rent obligation and send the branded tenancy invitation email containing the activation code.
+
+Implement a dedicated tenancy overview and document vault.
+
+Support:
+
+- Signed Tenancy Agreement.
+- Move-In Inspection.
+- House Rules.
+- Payment Receipts.
+- Addenda.
+- Upload.
+- Download.
+- Preview.
+- Share/unshare with tenant.
+- Delete subject to permissions and backend rules.
+
+Implement renewal with updated lease dates and rent/service charge terms.
+
+Do not overwrite historical tenancy terms.
+
+#### 7.4 Maintenance — BR-LLD-006
+
+Provide a complete maintenance management experience.
+
+Display:
+
+- Ticket number.
+- Tenant.
+- Property and apartment.
+- Issue category.
+- Priority.
+- Safety-critical escalation.
+- Defect photographs.
+- Contractor notes.
+- Repair cost notes.
+- Current status.
+
+Support statuses:
+
+Submitted → InProgress → TenantConfirmation / Resolved.
+
+Make status changes clear and auditable.
+
+#### 7.5 Messaging — BR-LLD-007
+
+Implement:
+
+- Direct tenant messaging.
+- Conversation list.
+- All filter.
+- Unread filter.
+- Message Tenant action from an active tenancy.
+- Community chat room.
+- Portfolio-wide or property-specific room.
+- Image and PDF attachments.
+- Real-time typing indicators.
+- Read status.
+
+The mobile experience must use a master-detail pattern:
+
+Conversation list → Full-height conversation → Back navigation.
+
+Support PDF and standard image formats only.
+
+Maximum attachment size: 15 MB.
+
+Supported image extensions:
+
+.jpg, .jpeg, .png, .webp, .gif
+
+Reject unsupported formats on both client and server.
+
+Use short-lived signed URLs for secure attachment access.
+
+Typing indicators must use the existing SignalR infrastructure where available, with REST fallback and 4.5-second staleness expiry.
+
+#### 7.6 Announcements — BR-LLD-008
+
+Implement:
+
+- Create announcement.
+- Edit announcement where supported.
+- Select all tenants in portfolio.
+- Select tenants in a specific property.
+- Publish announcement.
+- View announcement history.
+
+Support common estate notices such as generator servicing, water maintenance and security advisories.
+
+#### 7.7 Landlord AI Assistant — BR-LLD-009
+
+Build a premium conversational AI workspace.
+
+Support:
+
+- Multiple conversation threads.
+- Persistent conversation history per organisation.
+- Brief/Simple response style.
+- Detailed response style.
+- Include Charts toggle.
+- Inline donut charts.
+- Inline bar charts.
+- Word-by-word streaming Markdown.
+
+The assistant must answer questions using only authorised portfolio information.
+
+Example questions:
+
+- "Which apartments are vacant?"
+- "Who owes rent?"
+- "Which agreements expire in the next 60 days?"
+- "How much rent have I collected?"
+- "Show me my maintenance requests."
+
+Implement anonymised peer landlord benchmarking.
+
+Support comparisons of:
+
+- Occupancy.
+- Median/average rent.
+- Service charges.
+- Caution deposits.
+
+Never reveal other landlords' names, contact details, organisation details or street addresses.
+
+Where enabled, support wider public market comparisons with source links.
+
+Do not expose internal model names, provider identifiers, tokens or technical AI terminology to users.
+
+#### 7.8 Activity Trail — BR-LLD-010
+
+Implement a human-readable activity history.
+
+Examples:
+
+- "A new apartment was added to Orchid Apartments."
+- "A tenancy agreement was uploaded."
+- "A maintenance request was marked as completed."
+- "A new staff member joined your organisation."
+
+Avoid raw database identifiers, internal codes and technical logs.
+
+#### 7.9 Subscription and Team Management — BR-LLD-011
+
+Implement:
+
+- Current subscription.
+- Subscription plan.
+- Package expiry.
+- Property quota.
+- Unit quota.
+- Staff account quota.
+- Marketplace listing quota.
+- Monthly AI allowance.
+- Billing history.
+- Annual plan checkout.
+- Upgrade workflow.
+
+Plans:
+
+- Starter.
+- Growth.
+- Enterprise.
+
+Implement organisation staff management.
+
+Roles:
+
+- Organisation Owner.
+- Organisation Administrator.
+- Property Manager.
+- Finance Officer.
+- Maintenance Officer.
+- Property Agent.
+
+Display role permissions and package limits clearly.
+
+---
+
+### 8. TENANT AND HOUSE-SEEKER EXPERIENCE
+
+The tenant experience must be exceptionally simple.
+
+Tenant navigation should prioritise:
+
+- Home.
+- My Rent.
+- My Home.
+- Help.
+- More.
+
+The dashboard must adapt based on whether the user has an active tenancy.
+
+#### 8.1 Tenant Dashboard — BR-TNT-001
+
+Existing tenants see:
+
+- Active lease summary.
+- Apartment details.
+- Contracted rent.
+- Service charge.
+- Open balance.
+- Recent announcements.
+- Open repair tickets.
+- Tenancy switcher where multiple tenancies exist.
+
+Prospective tenants see:
+
+- AI House Hunting.
+- Verified Rentals.
+- Fair-Rent Check.
+- Activate Invitation Code.
+
+Do not show lease-only tabs to users without an active tenancy.
+
+#### 8.2 Invitation Activation — BR-TNT-002
+
+Implement:
+
+1. Enter invitation code.
+2. Validate code through backend.
+3. Display tenancy details for confirmation.
+4. Request explicit portal consent.
+5. Submit acceptance.
+6. Link user account to tenancy.
+7. Unlock tenancy features.
+
+Use a simple guided interface with clear feedback.
+
+#### 8.3 My Tenancy and Property — BR-TNT-003
+
+Display:
+
+- Property information.
+- Apartment specifications.
+- Landlord information.
+- Management organisation.
+- Lease start date.
+- Lease end date.
+- Contracted rent.
+- Service charge.
+- Caution deposit.
+- Utility bill schedules.
+
+#### 8.4 Agreements and Documents — BR-TNT-004
+
+Implement:
+
+- View tenancy agreement.
+- Download agreement.
+- View supporting documents.
+- Download supporting documents.
+- Acknowledge documents.
+
+Important business rule:
+
+The Tenant module MUST NOT include the legacy AI Explain Agreement feature.
+
+Do not implement agreement interpretation through tenant AI.
+
+#### 8.5 Rent, Payments and Receipts — BR-TNT-005
+
+Display:
+
+- Rent obligation schedules.
+- Recorded off-platform payments.
+- Outstanding balances.
+- Payment history.
+- Downloadable official receipts.
+
+CRITICAL COMMERCIAL RULE:
+
+OgaLandLord does not collect or process tenant rent payments.
+
+Rent, service charges, caution deposits, legal fees, agency fees and utility bills are settled directly between tenant and landlord outside the platform.
+
+Do not create rent payment checkout, rent collection wallet or rent commission functionality.
+
+Clearly communicate payment status and whether a record has been entered or verified.
+
+#### 8.6 Maintenance Requests — BR-TNT-006
+
+Make reporting a defect exceptionally simple.
+
+Support categories:
+
+- Plumbing.
+- Electrical.
+- Roofing.
+- HVAC.
+- Structural.
+- Security.
+- General.
+
+Allow tenants to:
+
+1. Select a category using large illustrated buttons.
+2. Take or select multiple photographs.
+3. Record a voice description or enter text.
+4. Submit the report.
+5. View the ticket number.
+6. Track management updates.
+7. Confirm resolution.
+
+Support the existing backend status workflow.
+
+#### 8.7 Announcements — BR-TNT-007
+
+Provide a simple chronological announcement feed.
+
+Display:
+
+- Announcement title.
+- Message.
+- Property.
+- Date.
+- Read status.
+
+#### 8.8 Messaging and Community — BR-TNT-008
+
+Implement:
+
+- Direct landlord messaging.
+- Property community chat.
+- Portfolio-wide community room where authorised.
+- Building-only community room.
+- Fellow Tenants directory.
+- Optional peer-to-peer chats.
+- PDF/image attachments.
+- Typing indicators.
+- Unread notification clearing.
+- Notification preferences.
+
+The tenant must be able to distinguish messages from management and messages from neighbours.
+
+#### 8.9 AI House-Hunting Assistant — BR-TNT-009
+
+This is a major differentiating capability.
+
+Create a modern conversational property-discovery experience.
+
+Users should be able to enter natural-language requests such as:
+
+"Find a two-bedroom apartment in Ikeja under ₦3 million annually."
+
+"Show me three-bedroom houses around Lekki Phase 1."
+
+"I need a self-contained apartment close to a major road in Abuja."
+
+Implement:
+
+- Multiple conversation threads.
+- Conversational search.
+- Word-by-word Markdown streaming.
+- Matched property cards.
+- Property image gallery.
+- Match score percentage.
+- Asking rent.
+- Bedrooms.
+- Bathrooms.
+- Facilities.
+- Verified source link.
+- Clickable follow-up prompts.
+
+Provide a Nigerian State selector in both the AI header and search composer.
+
+Include:
+
+All States (Auto-Detect), all 36 Nigerian States and FCT.
+
+The selected state must strictly constrain the search.
+
+Implement automatic prompt rephrasing and structured search extraction for:
+
+- State.
+- City/LGA.
+- Sub-area/corridor.
+- Specific estate.
+- Exact/minimum/maximum bedrooms.
+- House type/subtype.
+- Minimum/maximum budget in Naira.
+- Rent frequency.
+- Required amenities.
+
+The final search results must respect these constraints across:
+
+- OgaLandLord Verified Marketplace.
+- Indexed partner listings.
+- Authorised external Nigerian property portal searches.
+
+Never return off-state, wrong-bedroom, wrong-house-type or over-budget listings.
+
+Never fabricate a listing or source.
+
+#### 8.10 Verified Rental Directory and Fair-Rent Checker — BR-TNT-010
+
+Implement a filterable rental directory.
+
+Filters:
+
+- Keyword.
+- State.
+- Minimum bedrooms.
+- Maximum annual rent.
+
+Support full-screen image lightboxes.
+
+Implement a standalone Fair-Rent Checker.
+
+Inputs:
+
+- State.
+- City/LGA.
+- Neighbourhood.
+- Bedroom count.
+- Quoted annual rent.
+
+Outputs:
+
+- Low.
+- Fair/Moderate.
+- High.
+- Very High.
+- Insufficient Data.
+- Local median rent.
+- Fair rent range.
+- Plain-English explanation.
+
+Clearly distinguish asking-rent benchmarks from verified completed rental transactions.
+
+Show evidence and limitations where available.
+
+If data is inadequate, return Insufficient Data rather than inventing a benchmark.
+
+#### 8.11 AI Credits — BR-TNT-011
+
+Implement pay-as-you-go AI credits.
+
+Support:
+
+- Credit balance.
+- Purchase credits.
+- Configurable minimum purchase.
+- Paystack/Flutterwave checkout using the existing backend integration.
+- Purchase history.
+- Credits used.
+- Remaining balance.
+- Usage debit history.
+- Date.
+- Request summary.
+
+Credits must not expire.
+
+CRITICAL CONFIDENTIALITY RULE:
+
+Never expose:
+
+- Internal provider token counts.
+- AI model names.
+- Exchange rates.
+- Provider raw costs.
+- Platform profit margins.
+- Internal AI cost calculations.
+
+Users should see only the credit price, credits purchased, credits used and remaining balance.
+
+---
+
+### 9. SHARED NOTIFICATIONS AND COMMUNICATION RULES
+
+Implement the shared requirements BR-SHD-005 to BR-SHD-008.
+
+#### Chat attachment policy
+
+Allow only:
+
+- PDF.
+- JPG.
+- JPEG.
+- PNG.
+- WEBP.
+- GIF.
+
+Maximum size: 15 MB.
+
+Validate on both client and server.
+
+Use secure signed URLs.
+
+#### Typing indicators
+
+Implement real-time typing indicators using SignalR where available.
+
+Fallback to REST where necessary.
+
+Expire stale indicators after 4.5 seconds.
+
+#### Unanswered chat email rule
+
+Sending a chat message must never trigger an immediate email.
+
+An email notification should only be sent when a conversation remains unanswered by the recipient for 30 minutes or longer.
+
+Prevent duplicate emails for the same unanswered streak.
+
+Preserve this logic through the existing backend. Do not implement an independent competing mobile notification mechanism.
+
+#### Notification bell
+
+Display unread notifications only.
+
+Opening a chat marks the relevant messages as read.
+
+Read chat entries must disappear from the unread notification log.
+
+Marking notifications read must immediately update the notification interface.
+
+Support configurable:
+
+- In-App.
+- Email.
+- Push.
+
+Respect user preferences and backend notification rules.
+
+---
+
+### 10. COMMERCIAL RULES THAT MUST NEVER BE VIOLATED
+
+The following are mandatory:
+
+1. Online payments are exclusively for landlord annual SaaS subscriptions and tenant AI credits.
+2. Rent is paid directly between tenant and landlord.
+3. Service charges are paid directly between tenant and landlord.
+4. Caution deposits are paid directly between tenant and landlord.
+5. Legal and agency fees are paid directly between tenant and landlord.
+6. Utility bills are settled directly between tenant and landlord.
+7. Existing tenant tenancy operations remain free.
+8. Tenant AI uses non-expiring pay-as-you-go credits.
+9. Tenant AI is limited to house hunting and rental-price intelligence.
+10. Tenant agreement explanation AI must not be introduced.
+11. Peer landlord benchmarking must be anonymised.
+12. State filters must be enforced in the actual search, not merely displayed.
+13. AI must never invent properties or market evidence.
+14. Internal AI costs and model information must never be exposed to tenants.
+
+These rules must be reflected in mobile navigation, UI, API integration and acceptance tests.
+
+---
+
+### 11. PERFORMANCE AND NIGERIAN NETWORK CONDITIONS
+
+Optimise for affordable Android devices and inconsistent mobile internet.
+
+Implement:
+
+- Fast application startup.
+- Efficient image loading.
+- Image compression where appropriate.
+- Pagination and lazy loading.
+- Network timeouts.
+- Retry handling.
+- Clear offline and network-error states.
+- Caching of appropriate read-only information.
+- Secure local storage.
+- Duplicate submission prevention.
+- Interrupted upload recovery.
+- Efficient chat message loading.
+
+Do not silently present unsaved data as saved.
+
+Do not automatically retry sensitive financial or tenancy operations without idempotency protection.
+
+---
+
+### 12. SECURITY AND DATA PROTECTION
+
+Implement:
+
+- Secure authentication.
+- Token refresh rotation.
+- Secure credential storage.
+- Backend-enforced authorisation.
+- Organisation isolation.
+- Tenancy isolation.
+- Role-based access.
+- Secure document access.
+- Safe image/file handling.
+- Input validation.
+- Session expiration.
+- Secure logout.
+- Privacy-aware logging.
+
+A user must never access another organisation's portfolio or another tenant's tenancy records without explicit authorisation.
+
+Do not put secrets or privileged backend credentials inside the mobile package.
+
+AI requests must be authorised through the backend.
+
+---
+
+### 13. IMPLEMENTATION STRATEGY
+
+Do not implement the entire application as one uncontrolled coding task.
+
+Work in the following stages.
+
+**Stage 1 — Foundation and design system**
+
+- Repository assessment.
+- Navigation architecture.
+- Authentication.
+- Role selection.
+- Organisation and tenancy switching.
+- Design system.
+- Onboarding.
+- Accessibility foundation.
+
+**Stage 2 — Landlord core operations**
+
+- Dashboard.
+- Properties.
+- Apartments.
+- Five-picture studio.
+- Tenants.
+- Rent Out Apartment.
+- Tenancy invitations.
+- Agreements and document vault.
+
+**Stage 3 — Tenant core operations**
+
+- Adaptive dashboard.
+- Invitation activation.
+- My Tenancy.
+- Agreements.
+- Rent schedules.
+- Receipts.
+- Maintenance requests.
+- Announcements.
+
+**Stage 4 — Communications**
+
+- Direct messaging.
+- Community chat.
+- Attachments.
+- Typing indicators.
+- Notifications.
+- Read/unread handling.
+
+**Stage 5 — Financial and subscription experience**
+
+- Landlord subscriptions.
+- Team management.
+- Tenant AI credits.
+- Checkout.
+- Purchase history.
+- Usage records.
+
+Do not introduce rent collection functionality.
+
+**Stage 6 — AI capabilities**
+
+- Landlord AI assistant.
+- Charts.
+- Peer benchmarking.
+- Tenant AI house hunting.
+- Nigerian State selector.
+- Search token extraction.
+- Verified directory.
+- Fair-Rent Checker.
+
+**Stage 7 — Quality and production readiness**
+
+- Android testing.
+- iOS testing where the environment permits.
+- Accessibility testing.
+- Security testing.
+- Performance testing.
+- API integration tests.
+- End-to-end tests.
+
+After every stage, build and test the application before proceeding.
+
+---
+
+### 14. REQUIRED TEST SCENARIOS
+
+At minimum, verify:
+
+**Authentication**
+- Landlord registration.
+- Existing tenant registration.
+- Prospective tenant registration.
+- OTP verification.
+- Login.
+- Password recovery.
+- Session refresh.
+- MFA where enabled.
+
+**Landlord**
+- Multiple organisation switching.
+- Dashboard KPI loading.
+- Property creation.
+- Apartment creation and cloning.
+- Five-picture upload.
+- Tenant invitation.
+- Rent Out Apartment preconditions.
+- Agreement upload.
+- Renewal.
+- Document sharing.
+- Maintenance management.
+- Announcements.
+- Direct and community chat.
+- AI portfolio queries.
+- Subscription purchase.
+- Staff invitation and role permissions.
+
+**Tenant**
+- Invitation activation.
+- Multiple tenancy switching.
+- Agreement viewing.
+- Rent schedule.
+- Receipt viewing.
+- Maintenance reporting.
+- Resolution confirmation.
+- Announcements.
+- Direct landlord messaging.
+- Community chat.
+- AI house hunting.
+- Strict State filtering.
+- Rental directory.
+- Fair-Rent Checker.
+- AI credit purchase and debit history.
+
+**Security**
+- Cross-organisation data access.
+- Cross-tenant data access.
+- Invalid invitation codes.
+- Expired sessions.
+- Unsupported chat attachments.
+- Oversized uploads.
+- Unauthorised AI requests.
+
+**Usability**
+- Test the core workflows with large text.
+- Test small Android screens.
+- Test low-end Android devices.
+- Test with screen readers.
+- Test with users with limited digital literacy.
+- Verify that all important actions have understandable labels and confirmation messages.
+
+---
+
+### 15. DEFINITION OF DONE
+
+The application must not be declared complete simply because screens have been generated.
+
+A feature is complete only when:
+
+1. The screen is professionally designed.
+2. The navigation works.
+3. The correct user role can access it.
+4. The real backend API is integrated.
+5. Business rules are enforced.
+6. Loading, empty, error and success states exist.
+7. Security is verified.
+8. The workflow has been tested end to end.
+
+Deliver:
+
+- A working Android application.
+- An iOS-compatible implementation.
+- Landlord and tenant experiences.
+- Shared reusable design system.
+- Functional backend integration.
+- Accessible and low-literacy-friendly interaction.
+- Voice capabilities where implemented.
+- Build and deployment instructions.
+- Testing report.
+- Outstanding defects and dependencies.
+
+Be rigorous. Do not use mock data to disguise missing backend functionality. Do not fabricate successful API calls. Do not remove working features.
+
+The goal is to produce a commercial-quality OgaLandLord mobile product that an ordinary Nigerian landlord or tenant can confidently use without needing technical assistance.

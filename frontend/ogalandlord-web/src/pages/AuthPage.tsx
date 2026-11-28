@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { BrandLogo } from '@shared-ui/BrandLogo';
+import { StatusBanner } from '@shared-ui/StatusBanner';
 import { PublicAuthLayout } from '../components/PublicPageShell';
 import { apiFetch } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
@@ -8,8 +9,6 @@ import { useRuntimeMode } from '../hooks/useRuntimeMode';
 
 const DEMO_ACCOUNTS = [
   { label: 'Landlord (abiola.sheikh+2)', email: 'abiola.sheikh+2@gmail.com', pass: 'password', dest: '/landlord' },
-  { label: 'Existing Tenant (abiola.sheikh+4)', email: 'abiola.sheikh+4@gmail.com', pass: 'password', dest: '/tenant' },
-  { label: 'Prospective Tenant (abiola.sheikh+5)', email: 'abiola.sheikh+5@gmail.com', pass: 'password', dest: '/house-hunting' },
   { label: 'Property Manager (abiola.sheikh+3)', email: 'abiola.sheikh+3@gmail.com', pass: 'password', dest: '/landlord' },
 ];
 
@@ -76,10 +75,10 @@ export const LoginPage: React.FC = () => {
         navigate(preferredDest);
       } else if (res.user.organisations?.length > 0) {
         navigate('/landlord');
-      } else if (res.user.hasActiveTenancy) {
-        navigate('/tenant');
+      } else if (sessionStorage.getItem('ogl_pending_invite_code')) {
+        navigate('/tenant?tab=activate-invitation');
       } else {
-        navigate('/house-hunting');
+        navigate('/tenant');
       }
     } catch (err: any) {
       setError(err.message);
@@ -172,16 +171,8 @@ export const LoginPage: React.FC = () => {
       </div>
 
       <div className="space-y-5">
-        {error && (
-          <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#C94B4B] font-medium">
-            {error}
-          </div>
-        )}
-        {infoMsg && (
-          <div className="rounded-xl bg-[#E9F6EE] border border-[#16845B] p-3 text-xs text-[#123D32] font-medium">
-            {infoMsg}
-          </div>
-        )}
+        <StatusBanner message={error} tone="error" onDismiss={() => setError(null)} />
+        <StatusBanner message={infoMsg} tone="success" onDismiss={() => setInfoMsg(null)} />
 
         {mode === 'login' && (
           <form
@@ -503,9 +494,9 @@ export const RegisterPage: React.FC = () => {
       navigate(
         role === 'OrganisationOwner'
           ? '/landlord'
-          : role === 'Tenant'
-          ? '/tenant'
-          : '/house-hunting'
+          : sessionStorage.getItem('ogl_pending_invite_code')
+          ? '/tenant?tab=activate-invitation'
+          : '/tenant'
       );
     } catch (err: any) {
       setError(err.message);
@@ -571,16 +562,8 @@ export const RegisterPage: React.FC = () => {
       </div>
 
       <div className="space-y-4">
-        {error && (
-          <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#C94B4B] font-medium">
-            {error}
-          </div>
-        )}
-        {infoMsg && (
-          <div className="rounded-xl bg-[#E9F6EE] border border-[#16845B] p-3 text-xs text-[#123D32] font-medium">
-            {infoMsg}
-          </div>
-        )}
+        <StatusBanner message={error} tone="error" onDismiss={() => setError(null)} />
+        <StatusBanner message={infoMsg} tone="success" onDismiss={() => setInfoMsg(null)} />
 
         {/* STEP 1: DETAILS & EMAIL */}
         {step === 'details' && (
@@ -856,8 +839,8 @@ export const AcceptInvitationPage: React.FC = () => {
           </div>
         ) : (
           <form onSubmit={handleAccept} className="space-y-3">
-            {err && <div className="text-xs text-[#C94B4B] font-medium">{err}</div>}
-            {msg && <div className="text-xs text-[#16845B] font-medium">{msg}</div>}
+            <StatusBanner message={err} tone="error" onDismiss={() => setErr(null)} />
+            <StatusBanner message={msg} tone="success" onDismiss={() => setMsg(null)} />
             <input
               required
               placeholder="OGL-INV-..."

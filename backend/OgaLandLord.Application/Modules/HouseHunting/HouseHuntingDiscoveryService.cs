@@ -1001,7 +1001,7 @@ public class HouseHuntingDiscoveryService
                 $"{savedMatches} New AI-Evaluated Property Match(es)",
                 $"Your daily discovery for '{request.Title}' found {savedMatches} new matching property listing(s) with comparable rental assessments.",
                 $"OgaLandLord found {savedMatches} new property match(es) for your search.",
-                $"/house-hunting", $"hh-run-{run.Id}", ct);
+                $"/tenant?tab=house-hunting", $"hh-run-{run.Id}", ct);
         }
 
         return run;

@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { ActionButton } from '@shared-ui/ActionButton';
+import { ModalErrorAlert, formatErrorMessage } from '@shared-ui/StatusBanner';
 import { AdminDataTable, Select2Single } from './AdminDataTable';
 
 interface DataConnectorsSetupProps {
@@ -59,6 +60,7 @@ export const DataConnectorsSetup: React.FC<DataConnectorsSetupProps> = ({
 
   // Add / Edit Data Connector Modal
   const [modalOpen, setModalOpen] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
   const [editingConnector, setEditingConnector] = useState<any | null>(null);
   const [form, setForm] = useState({
     name: '',
@@ -101,6 +103,7 @@ export const DataConnectorsSetup: React.FC<DataConnectorsSetupProps> = ({
   }, []);
 
   const openCreateModal = () => {
+    setModalError(null);
     setEditingConnector(null);
     setForm({
       name: '',
@@ -124,6 +127,7 @@ export const DataConnectorsSetup: React.FC<DataConnectorsSetupProps> = ({
   };
 
   const openEditModal = (c: any) => {
+    setModalError(null);
     setEditingConnector(c);
     setForm({
       name: c.source?.name || '',
@@ -148,53 +152,68 @@ export const DataConnectorsSetup: React.FC<DataConnectorsSetupProps> = ({
 
   const handleSaveConnector = async (e: React.FormEvent) => {
     e.preventDefault();
-    const payload = {
-      ...form,
-      attributionRequirement: form.attributionRequirement || form.name,
-    };
+    setModalError(null);
+    try {
+      const payload = {
+        ...form,
+        attributionRequirement: form.attributionRequirement || form.name,
+      };
 
-    if (editingConnector) {
-      await adminFetch(`/admin/connectors/${editingConnector.id}`, {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      });
-      onBanner(`Updated AI house-hunting connector "${form.name}".`);
-    } else {
-      await adminFetch('/admin/connectors', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-      onBanner(`Created AI house-hunting connector "${form.name}".`);
+      if (editingConnector) {
+        await adminFetch(`/admin/connectors/${editingConnector.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        onBanner(`Updated AI house-hunting connector "${form.name}".`);
+      } else {
+        await adminFetch('/admin/connectors', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        onBanner(`Created AI house-hunting connector "${form.name}".`);
+      }
+      setModalOpen(false);
+      await loadAll();
+    } catch (err: any) {
+      setModalError(
+        formatErrorMessage(err, 'Unable to save AI data connector configuration.')
+      );
     }
-    setModalOpen(false);
-    await loadAll();
   };
 
   const handleToggleExtraction = async (c: any) => {
-    const nextState = !c.extractionEnabled;
-    await adminFetch(`/admin/connectors/${c.id}/extraction`, {
-      method: 'PATCH',
-      body: JSON.stringify({ extractionEnabled: nextState }),
-    });
-    onBanner(
-      nextState
-        ? `Background AI web scraping ENABLED for "${c.source?.name}".`
-        : `Background AI web scraping DISABLED for "${c.source?.name}".`
-    );
-    await loadAll();
+    try {
+      const nextState = !c.extractionEnabled;
+      await adminFetch(`/admin/connectors/${c.id}/extraction`, {
+        method: 'PATCH',
+        body: JSON.stringify({ extractionEnabled: nextState }),
+      });
+      onBanner(
+        nextState
+          ? `Background AI web scraping ENABLED for "${c.source?.name}".`
+          : `Background AI web scraping DISABLED for "${c.source?.name}".`
+      );
+      await loadAll();
+    } catch (err: any) {
+      onBanner(formatErrorMessage(err, 'Unable to toggle data connector extraction state.'));
+    }
   };
 
   const handleToggleConnector = async (c: any) => {
-    const nextDisabled = !c.isDisabled;
-    await adminFetch(`/admin/connectors/${c.id}/toggle?disabled=${nextDisabled}`, {
-      method: 'POST',
-    });
-    onBanner(
-      nextDisabled
-        ? `Connector "${c.source?.name}" disabled (excluded from background AI House-Hunting).`
-        : `Connector "${c.source?.name}" enabled for background AI House-Hunting.`
-    );
-    await loadAll();
+    try {
+      const nextDisabled = !c.isDisabled;
+      await adminFetch(`/admin/connectors/${c.id}/toggle?disabled=${nextDisabled}`, {
+        method: 'POST',
+      });
+      onBanner(
+        nextDisabled
+          ? `Connector "${c.source?.name}" disabled (excluded from background AI House-Hunting).`
+          : `Connector "${c.source?.name}" enabled for background AI House-Hunting.`
+      );
+      await loadAll();
+    } catch (err: any) {
+      onBanner(formatErrorMessage(err, 'Unable to toggle data connector status.'));
+    }
   };
 
   const summary = connectorData.summary;
@@ -587,12 +606,17 @@ export const DataConnectorsSetup: React.FC<DataConnectorsSetupProps> = ({
                 </p>
               </div>
               <button
-                onClick={() => setModalOpen(false)}
+                onClick={() => {
+                  setModalError(null);
+                  setModalOpen(false);
+                }}
                 className="p-1.5 rounded-lg hover:bg-[#F6F7F3] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            <ModalErrorAlert error={modalError} onDismiss={() => setModalError(null)} />
 
             <form onSubmit={handleSaveConnector} className="space-y-4">
               <div className="grid sm:grid-cols-3 gap-3">

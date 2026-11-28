@@ -7,16 +7,45 @@
     "scheme": "ogalandlord",
     "userInterfaceStyle": "light",
     "primaryColor": "#123D32",
+    "backgroundColor": "#F6F7F3",
+    "newArchEnabled": false,
+    "splash": {
+      "backgroundColor": "#123D32"
+    },
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "ng.ogalandlord.mobile",
+      "buildNumber": "2.0.0",
       "infoPlist": {
-        "NSCameraUsageDescription": "Upload property photographs and maintenance defect evidence."
+        "NSCameraUsageDescription": "Capture apartment photographs for the 5-Picture Studio, defect evidence, and signed tenancy agreements.",
+        "NSPhotoLibraryUsageDescription": "Select property images, maintenance defect photos, and chat image attachments.",
+        "NSMicrophoneUsageDescription": "Optional voice assistance so you can speak property questions or describe maintenance defects.",
+        "ITSAppUsesNonExemptEncryption": false
       }
     },
     "android": {
       "package": "ng.ogalandlord.mobile",
-      "permissions": ["CAMERA", "READ_MEDIA_IMAGES", "POST_NOTIFICATIONS"]
-    }
+      "versionCode": 200,
+      "adaptiveIcon": {
+        "backgroundColor": "#123D32"
+      },
+      "permissions": [
+        "CAMERA",
+        "READ_MEDIA_IMAGES",
+        "RECORD_AUDIO",
+        "POST_NOTIFICATIONS"
+      ]
+    },
+    "plugins": [
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow OgaLandLord to select photos for maintenance tickets and chat messages.",
+          "cameraPermission": "Allow OgaLandLord to take photos of property defects and inspections."
+        }
+      ],
+      "expo-document-picker"
+    ]
   }
 }

@@ -12,6 +12,7 @@ using OgaLandLord.Contracts.Common;
 using OgaLandLord.Contracts.Modules;
 using OgaLandLord.Domain.Common;
 using OgaLandLord.Domain.Modules.Agreements;
+using OgaLandLord.Domain.Modules.Finance;
 using OgaLandLord.Domain.Modules.Marketplace;
 using OgaLandLord.Domain.Modules.Properties;
 using OgaLandLord.Domain.Modules.Subscriptions;
@@ -67,6 +68,9 @@ public class PropertiesAndTenancyController : ControllerBase
             .OrderBy(u => u.UnitNumber)
             .ToListAsync(ct);
 
+        var unitIds = units.Select(u => u.Id).ToList();
+        var unitPhotosByUnitId = await LoadSignedUnitPhotosMapAsync(orgId, unitIds, ct);
+
         var occupiedUnitIds = (await _db.Tenancies.AsNoTracking()
             .Where(t => t.OrganisationId == orgId && activeStatuses.Contains(t.Status) && t.StartDateUtc <= now && t.EndDateUtc >= now)
             .Select(t => t.UnitId)
@@ -106,7 +110,11 @@ public class PropertiesAndTenancyController : ControllerBase
                 EnabledUnits = enabledCount,
                 OccupiedUnits = occupied,
                 VacantUnits = Math.Max(0, pUnits.Count - occupied),
-                Units = pUnits.Select(u => MapUnitDto(u, occupiedUnitIds.Contains(u.Id)))
+                Units = pUnits.Select(u => MapUnitDto(
+                    u,
+                    occupiedUnitIds.Contains(u.Id),
+                    p.Name,
+                    unitPhotosByUnitId.GetValueOrDefault(u.Id)))
             };
         });
 
@@ -235,18 +243,331 @@ public class PropertiesAndTenancyController : ControllerBase
         var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
         var prop = await _db.Properties.FirstOrDefaultAsync(p => p.Id == id && p.OrganisationId == orgId, ct)
                    ?? throw new KeyNotFoundException("Property not found.");
-        prop.Status = PropertyStatus.Archived;
-        prop.IsDeleted = true;
-        prop.DeletedAtUtc = DateTime.UtcNow;
-        _audit.EnqueueAudit("Property.Archived", nameof(Property), prop.Id.ToString(), orgId);
+
+        string propName = prop.Name;
+
+        // 1. Gather all child entities & references tied to this property
+        var units = await _db.Units.Where(u => u.PropertyId == prop.Id && u.OrganisationId == orgId).ToListAsync(ct);
+        var unitIds = units.Select(u => u.Id).ToHashSet();
+        var buildings = await _db.Buildings.Where(b => b.PropertyId == prop.Id && b.OrganisationId == orgId).ToListAsync(ct);
+
+        var listings = await _db.PropertyListings
+            .Where(l => l.PropertyId == prop.Id || (l.UnitId != null && unitIds.Contains(l.UnitId.Value)))
+            .ToListAsync(ct);
+        var listingIds = listings.Select(l => l.Id).ToHashSet();
+
+        var tenancies = await _db.Tenancies
+            .Where(t => t.PropertyId == prop.Id || unitIds.Contains(t.UnitId))
+            .ToListAsync(ct);
+        var tenancyIds = tenancies.Select(t => t.Id).ToHashSet();
+
+        var agreements = await _db.Agreements
+            .Where(a => a.PropertyId == prop.Id || unitIds.Contains(a.UnitId) || tenancyIds.Contains(a.TenancyId))
+            .ToListAsync(ct);
+        var agreementIds = agreements.Select(a => a.Id).ToHashSet();
+
+        var mntRequests = await _db.MaintenanceRequests
+            .Where(m => m.PropertyId == prop.Id || unitIds.Contains(m.UnitId) || tenancyIds.Contains(m.TenancyId))
+            .ToListAsync(ct);
+        var mntIds = mntRequests.Select(m => m.Id).ToHashSet();
+
+        var valuations = await _db.PropertyValuations
+            .Where(v => v.PropertyId == prop.Id ||
+                        (v.UnitId != null && unitIds.Contains(v.UnitId.Value)) ||
+                        (v.InternalListingId != null && listingIds.Contains(v.InternalListingId.Value)))
+            .ToListAsync(ct);
+        var valuationIds = valuations.Select(v => v.Id).ToHashSet();
+
+        var propImages = await _db.PropertyImages
+            .Where(i => i.PropertyId == prop.Id || (i.UnitId != null && unitIds.Contains(i.UnitId.Value)))
+            .ToListAsync(ct);
+        var propDocs = await _db.PropertyDocuments
+            .Where(d => d.PropertyId == prop.Id)
+            .ToListAsync(ct);
+        var listingImages = listingIds.Count > 0
+            ? await _db.ListingImages.Where(li => listingIds.Contains(li.PropertyListingId)).ToListAsync(ct)
+            : new List<ListingImage>();
+        var tenancyDocs = tenancyIds.Count > 0
+            ? await _db.TenancyDocuments.Where(td => tenancyIds.Contains(td.TenancyId)).ToListAsync(ct)
+            : new List<TenancyDocument>();
+        var agrVersions = agreementIds.Count > 0
+            ? await _db.AgreementVersions.Where(av => agreementIds.Contains(av.AgreementId)).ToListAsync(ct)
+            : new List<AgreementVersion>();
+        var mntAttachments = mntIds.Count > 0
+            ? await _db.MaintenanceAttachments.Where(ma => mntIds.Contains(ma.MaintenanceRequestId)).ToListAsync(ct)
+            : new List<Domain.Modules.Maintenance.MaintenanceAttachment>();
+
+        var conversations = await _db.Conversations
+            .Where(c => c.PropertyId == prop.Id || (c.ListingId != null && listingIds.Contains(c.ListingId.Value)))
+            .ToListAsync(ct);
+        var convIds = conversations.Select(c => c.Id).ToHashSet();
+        var messages = convIds.Count > 0
+            ? await _db.Messages.Where(m => convIds.Contains(m.ConversationId)).ToListAsync(ct)
+            : new List<Domain.Modules.Communications.Message>();
+        var msgIds = messages.Select(m => m.Id).ToHashSet();
+        var msgAttachments = msgIds.Count > 0
+            ? await _db.MessageAttachments.Where(ma => msgIds.Contains(ma.MessageId)).ToListAsync(ct)
+            : new List<Domain.Modules.Communications.MessageAttachment>();
+
+        // 2. Collect all Google Cloud Storage object keys & StoredFile IDs to delete from cloud
+        var objectKeysToDelete = new HashSet<string>(StringComparer.Ordinal)
+        {
+            $"organisations/{orgId:N}/properties/{prop.Id:N}/"
+        };
+        foreach (var uId in unitIds)
+        {
+            objectKeysToDelete.Add($"organisations/{orgId:N}/apartments/{uId:N}/");
+        }
+        foreach (var u in units)
+        {
+            if (!string.IsNullOrWhiteSpace(u.CoverImageUrl))
+                objectKeysToDelete.Add(u.CoverImageUrl);
+        }
+
+        var referencedStoredFileIds = new HashSet<Guid>();
+        foreach (var img in propImages)
+        {
+            if (!string.IsNullOrWhiteSpace(img.Url)) objectKeysToDelete.Add(img.Url);
+            if (img.StorageFileId.HasValue) referencedStoredFileIds.Add(img.StorageFileId.Value);
+        }
+        foreach (var doc in propDocs)
+        {
+            if (!string.IsNullOrWhiteSpace(doc.FileUrl)) objectKeysToDelete.Add(doc.FileUrl);
+            if (doc.StorageFileId.HasValue) referencedStoredFileIds.Add(doc.StorageFileId.Value);
+        }
+        foreach (var li in listingImages)
+        {
+            if (!string.IsNullOrWhiteSpace(li.Url)) objectKeysToDelete.Add(li.Url);
+        }
+        foreach (var td in tenancyDocs)
+        {
+            referencedStoredFileIds.Add(td.StoredFileId);
+            if (!string.IsNullOrWhiteSpace(td.ObjectKey)) objectKeysToDelete.Add(td.ObjectKey);
+        }
+        foreach (var av in agrVersions)
+        {
+            if (av.UploadedFileId.HasValue) referencedStoredFileIds.Add(av.UploadedFileId.Value);
+            if (!string.IsNullOrWhiteSpace(av.DocumentUrl)) objectKeysToDelete.Add(av.DocumentUrl!);
+        }
+        foreach (var ma in mntAttachments)
+        {
+            if (ma.StorageFileId.HasValue) referencedStoredFileIds.Add(ma.StorageFileId.Value);
+            if (!string.IsNullOrWhiteSpace(ma.FileUrl)) objectKeysToDelete.Add(ma.FileUrl);
+        }
+        foreach (var msa in msgAttachments)
+        {
+            if (msa.StorageFileId.HasValue) referencedStoredFileIds.Add(msa.StorageFileId.Value);
+            if (!string.IsNullOrWhiteSpace(msa.FileUrl)) objectKeysToDelete.Add(msa.FileUrl);
+        }
+
+        var storedFilesToDelete = referencedStoredFileIds.Count > 0
+            ? await _db.StoredFiles.Where(sf => referencedStoredFileIds.Contains(sf.Id)).ToListAsync(ct)
+            : new List<Domain.Modules.Storage.StoredFile>();
+        foreach (var sf in storedFilesToDelete)
+        {
+            if (!string.IsNullOrWhiteSpace(sf.ObjectKey))
+                objectKeysToDelete.Add(sf.ObjectKey);
+        }
+        var storedFileIdsToDelete = storedFilesToDelete.Select(sf => sf.Id).ToHashSet();
+
+        int deletedCloudObjects = await _storage.DeleteObjectsAsync(objectKeysToDelete, null, ct);
+
+        // 3. Break optional LatestValuationId pointer on listings before cascade deletion
+        if (listings.Count > 0)
+        {
+            foreach (var l in listings) l.LatestValuationId = null;
+            await _db.SaveChangesAsync(ct);
+        }
+
+        // 4. Remove StoredFiles & access/job metadata
+        if (storedFileIdsToDelete.Count > 0)
+        {
+            _db.FileAccessRecords.RemoveRange(await _db.FileAccessRecords.Where(fa => storedFileIdsToDelete.Contains(fa.StoredFileId)).ToListAsync(ct));
+            _db.FileProcessingJobs.RemoveRange(await _db.FileProcessingJobs.Where(fj => storedFileIdsToDelete.Contains(fj.StoredFileId)).ToListAsync(ct));
+            _db.StoredFiles.RemoveRange(storedFilesToDelete);
+        }
+
+        // 5. Remove House-Hunting, Marketplace & Valuation references
+        if (listingIds.Count > 0 || valuationIds.Count > 0 || tenancyIds.Count > 0)
+        {
+            var hhMatches = await _db.HouseHuntingMatches
+                .Where(m => (m.InternalListingId != null && listingIds.Contains(m.InternalListingId.Value)) ||
+                            (m.ValuationId != null && valuationIds.Contains(m.ValuationId.Value)))
+                .ToListAsync(ct);
+            var hhMatchIds = hhMatches.Select(m => m.Id).ToHashSet();
+            if (hhMatchIds.Count > 0 || listingIds.Count > 0)
+            {
+                _db.HouseHuntingActions.RemoveRange(await _db.HouseHuntingActions
+                    .Where(a => (a.MatchId != null && hhMatchIds.Contains(a.MatchId.Value)) ||
+                                (a.InternalListingId != null && listingIds.Contains(a.InternalListingId.Value)))
+                    .ToListAsync(ct));
+                _db.HouseHuntingMatches.RemoveRange(hhMatches);
+            }
+            if (listingIds.Count > 0)
+            {
+                _db.HouseHuntingShortlists.RemoveRange(await _db.HouseHuntingShortlists.Where(s => listingIds.Contains(s.PropertyListingId)).ToListAsync(ct));
+                _db.ListingEnquiries.RemoveRange(await _db.ListingEnquiries.Where(e => listingIds.Contains(e.PropertyListingId)).ToListAsync(ct));
+                _db.ListingReports.RemoveRange(await _db.ListingReports.Where(r => listingIds.Contains(r.PropertyListingId)).ToListAsync(ct));
+                _db.ListingModerationRecords.RemoveRange(await _db.ListingModerationRecords.Where(mr => listingIds.Contains(mr.PropertyListingId)).ToListAsync(ct));
+                _db.ListingImages.RemoveRange(listingImages);
+            }
+
+            _db.ValuationComparables.RemoveRange(await _db.ValuationComparables
+                .Where(vc => valuationIds.Contains(vc.PropertyValuationId) ||
+                             (vc.ComparableInternalListingId != null && listingIds.Contains(vc.ComparableInternalListingId.Value)) ||
+                             (vc.ComparableTenancyId != null && tenancyIds.Contains(vc.ComparableTenancyId.Value)))
+                .ToListAsync(ct));
+            _db.ValuationHistories.RemoveRange(await _db.ValuationHistories
+                .Where(vh => valuationIds.Contains(vh.PropertyValuationId) ||
+                             (vh.InternalListingId != null && listingIds.Contains(vh.InternalListingId.Value)))
+                .ToListAsync(ct));
+            _db.PropertyValuations.RemoveRange(valuations);
+            _db.PropertyListings.RemoveRange(listings);
+        }
+
+        // 6. Remove Communications, Expenses & Maintenance references
+        if (convIds.Count > 0)
+        {
+            _db.MessageAttachments.RemoveRange(msgAttachments);
+            _db.Messages.RemoveRange(messages);
+            _db.ConversationMembers.RemoveRange(await _db.ConversationMembers.Where(cm => convIds.Contains(cm.ConversationId)).ToListAsync(ct));
+            _db.Conversations.RemoveRange(conversations);
+        }
+
+        _db.Expenses.RemoveRange(await _db.Expenses
+            .Where(e => e.PropertyId == prop.Id ||
+                        (e.UnitId != null && unitIds.Contains(e.UnitId.Value)) ||
+                        (e.MaintenanceRequestId != null && mntIds.Contains(e.MaintenanceRequestId.Value)))
+            .ToListAsync(ct));
+
+        if (mntIds.Count > 0)
+        {
+            _db.MaintenanceAttachments.RemoveRange(mntAttachments);
+            _db.MaintenanceAssignments.RemoveRange(await _db.MaintenanceAssignments.Where(x => mntIds.Contains(x.MaintenanceRequestId)).ToListAsync(ct));
+            _db.MaintenanceUpdates.RemoveRange(await _db.MaintenanceUpdates.Where(x => mntIds.Contains(x.MaintenanceRequestId)).ToListAsync(ct));
+            _db.MaintenanceCosts.RemoveRange(await _db.MaintenanceCosts.Where(x => mntIds.Contains(x.MaintenanceRequestId)).ToListAsync(ct));
+            _db.MaintenanceRequests.RemoveRange(mntRequests);
+        }
+
+        // 7. Remove Finance, Agreements & Tenancy references for this property
+        var payments = await _db.Payments
+            .Where(p => p.PropertyId == prop.Id ||
+                        (p.UnitId != null && unitIds.Contains(p.UnitId.Value)) ||
+                        (p.TenancyId != null && tenancyIds.Contains(p.TenancyId.Value)))
+            .ToListAsync(ct);
+        var paymentIds = payments.Select(p => p.Id).ToHashSet();
+
+        var deposits = await _db.Deposits
+            .Where(d => d.PropertyId == prop.Id || unitIds.Contains(d.UnitId) || tenancyIds.Contains(d.TenancyId))
+            .ToListAsync(ct);
+        var depositIds = deposits.Select(d => d.Id).ToHashSet();
+
+        var obligations = await _db.RentObligations
+            .Where(o => o.PropertyId == prop.Id || unitIds.Contains(o.UnitId) || tenancyIds.Contains(o.TenancyId))
+            .ToListAsync(ct);
+        var obligationIds = obligations.Select(o => o.Id).ToHashSet();
+
+        var schedules = await _db.RentSchedules
+            .Where(rs => rs.PropertyId == prop.Id || unitIds.Contains(rs.UnitId) || tenancyIds.Contains(rs.TenancyId))
+            .ToListAsync(ct);
+
+        var finTxIds = await _db.FinancialTransactions.AsNoTracking()
+            .Where(ft => ft.PropertyId == prop.Id ||
+                         (ft.TenancyId != null && tenancyIds.Contains(ft.TenancyId.Value)) ||
+                         (ft.PaymentId != null && paymentIds.Contains(ft.PaymentId.Value)))
+            .Select(ft => ft.Id)
+            .ToListAsync(ct);
+        if (finTxIds.Count > 0)
+        {
+            if (_db is DbContext efCtx && efCtx.Database.IsRelational())
+                await _db.FinancialTransactions.Where(ft => finTxIds.Contains(ft.Id)).ExecuteDeleteAsync(ct);
+            else
+                _db.FinancialTransactions.RemoveRange(await _db.FinancialTransactions.Where(ft => finTxIds.Contains(ft.Id)).ToListAsync(ct));
+        }
+
+        if (paymentIds.Count > 0 || depositIds.Count > 0)
+        {
+            _db.Refunds.RemoveRange(await _db.Refunds
+                .Where(r => (r.PaymentId != null && paymentIds.Contains(r.PaymentId.Value)) ||
+                            (r.DepositId != null && depositIds.Contains(r.DepositId.Value)))
+                .ToListAsync(ct));
+        }
+        _db.Receipts.RemoveRange(await _db.Receipts
+            .Where(rc => rc.PropertyId == prop.Id || unitIds.Contains(rc.UnitId) || paymentIds.Contains(rc.PaymentId))
+            .ToListAsync(ct));
+        if (paymentIds.Count > 0 || obligationIds.Count > 0)
+        {
+            _db.PaymentAllocations.RemoveRange(await _db.PaymentAllocations
+                .Where(pa => paymentIds.Contains(pa.PaymentId) || obligationIds.Contains(pa.RentObligationId))
+                .ToListAsync(ct));
+        }
+        _db.Deposits.RemoveRange(deposits);
+        _db.Payments.RemoveRange(payments);
+        _db.RentObligations.RemoveRange(obligations);
+        _db.RentSchedules.RemoveRange(schedules);
+
+        if (agreementIds.Count > 0)
+        {
+            _db.AgreementAcknowledgements.RemoveRange(await _db.AgreementAcknowledgements.Where(aa => agreementIds.Contains(aa.AgreementId)).ToListAsync(ct));
+            _db.AgreementVersions.RemoveRange(agrVersions);
+            _db.Agreements.RemoveRange(agreements);
+        }
+        if (tenancyIds.Count > 0)
+        {
+            _db.TenancyDocuments.RemoveRange(tenancyDocs);
+            _db.TenancyRenewals.RemoveRange(await _db.TenancyRenewals.Where(tr => tenancyIds.Contains(tr.TenancyId)).ToListAsync(ct));
+            _db.TenancyTerms.RemoveRange(await _db.TenancyTerms.Where(tt => tenancyIds.Contains(tt.TenancyId)).ToListAsync(ct));
+            _db.Tenancies.RemoveRange(tenancies);
+        }
+        _db.TenantInvitations.RemoveRange(await _db.TenantInvitations
+            .Where(ti => ti.PropertyId == prop.Id || unitIds.Contains(ti.UnitId))
+            .ToListAsync(ct));
+
+        // 8. Remove Property & Apartment child collections and the Property itself
+        _db.PropertyImages.RemoveRange(propImages);
+        _db.PropertyDocuments.RemoveRange(propDocs);
+        if (unitIds.Count > 0)
+        {
+            _db.UnitAmenities.RemoveRange(await _db.UnitAmenities.Where(ua => unitIds.Contains(ua.UnitId)).ToListAsync(ct));
+        }
+        _db.UnitOtherCharges.RemoveRange(await _db.UnitOtherCharges.Where(oc => oc.PropertyId == prop.Id || unitIds.Contains(oc.UnitId)).ToListAsync(ct));
+        _db.UnitBills.RemoveRange(await _db.UnitBills.Where(ub => ub.PropertyId == prop.Id || unitIds.Contains(ub.UnitId)).ToListAsync(ct));
+        _db.PropertyAmenities.RemoveRange(await _db.PropertyAmenities.Where(pa => pa.PropertyId == prop.Id).ToListAsync(ct));
+        _db.Units.RemoveRange(units);
+        _db.Buildings.RemoveRange(buildings);
+        _db.Properties.Remove(prop);
+
+        _audit.EnqueueAudit(
+            "Property.Deleted",
+            nameof(Property),
+            id.ToString(),
+            orgId,
+            _currentUser.UserId,
+            new
+            {
+                summary = $"Deleted property '{propName}' along with {units.Count} apartment(s), {propImages.Count} picture(s), and {deletedCloudObjects} cloud object(s)"
+            });
+
         await _db.SaveChangesAsync(ct);
-        return Ok(new ApiEnvelope<object>(true, null, "Property archived."));
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            DeletedPropertyId = id,
+            DeletedPropertyName = propName,
+            DeletedUnits = units.Count,
+            DeletedPropertyImages = propImages.Count,
+            DeletedCloudObjects = deletedCloudObjects
+        }, $"Deleted property '{propName}', all its references, and all pictures on Google Cloud."));
     }
 
     [HttpPost("properties/{id:guid}/buildings")]
     public async Task<ActionResult<ApiEnvelope<object>>> CreateBuilding(Guid id, [FromBody] CreateBuildingRequest req, CancellationToken ct)
     {
         var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        bool propExists = await _db.Properties.AsNoTracking()
+            .AnyAsync(p => p.Id == id && p.OrganisationId == orgId && !p.IsDeleted, ct);
+        if (!propExists)
+            throw new KeyNotFoundException("Property not found in your organisation.");
+
         var building = new Building
         {
             OrganisationId = orgId,
@@ -276,6 +597,7 @@ public class PropertiesAndTenancyController : ControllerBase
         if (propertyId.HasValue) query = query.Where(u => u.PropertyId == propertyId.Value);
 
         var units = await query.OrderBy(u => u.UnitNumber).ToListAsync(ct);
+        var unitPhotosByUnitId = await LoadSignedUnitPhotosMapAsync(orgId, units.Select(u => u.Id).ToList(), ct);
         var occupiedSet = (await _db.Tenancies.AsNoTracking()
             .Where(t => t.OrganisationId == orgId && activeStatuses.Contains(t.Status) && t.StartDateUtc <= now && t.EndDateUtc >= now)
             .Select(t => t.UnitId)
@@ -285,7 +607,11 @@ public class PropertiesAndTenancyController : ControllerBase
             .Where(p => p.OrganisationId == orgId)
             .ToDictionaryAsync(p => p.Id, p => p.Name, ct);
 
-        var data = units.Select(u => MapUnitDto(u, occupiedSet.Contains(u.Id), propsMap.GetValueOrDefault(u.PropertyId, "")));
+        var data = units.Select(u => MapUnitDto(
+            u,
+            occupiedSet.Contains(u.Id),
+            propsMap.GetValueOrDefault(u.PropertyId, ""),
+            unitPhotosByUnitId.GetValueOrDefault(u.Id)));
         return Ok(new ApiEnvelope<object>(true, data));
     }
 
@@ -696,17 +1022,115 @@ public class PropertiesAndTenancyController : ControllerBase
         if (hasActiveTenancy)
             throw new InvalidOperationException("Cannot delete an apartment with an active occupied tenancy. Mark the apartment vacant (ending the tenancy) or disable it instead.");
 
-        unit.IsDeleted = true;
-        unit.IsEnabled = false;
-        unit.DeletedAtUtc = DateTime.UtcNow;
+        string unitLabel = unit.UnitNumber;
 
-        var linkedListings = await _db.PropertyListings.Where(l => l.UnitId == unit.Id).ToListAsync(ct);
+        // Delete all apartment pictures & prefix objects from Google Cloud Storage
+        var unitImages = await _db.PropertyImages
+            .Where(img => img.OrganisationId == orgId && img.UnitId == unit.Id)
+            .ToListAsync(ct);
+        var linkedListings = await _db.PropertyListings
+            .Include(l => l.Images)
+            .Where(l => l.UnitId == unit.Id && l.OrganisationId == orgId)
+            .ToListAsync(ct);
+        var listingIds = linkedListings.Select(l => l.Id).ToHashSet();
+
+        var cloudKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            $"organisations/{orgId:N}/apartments/{unit.Id:N}/"
+        };
+        if (!string.IsNullOrWhiteSpace(unit.CoverImageUrl))
+            cloudKeys.Add(unit.CoverImageUrl);
+
+        var storedIds = new HashSet<Guid>();
+        foreach (var img in unitImages)
+        {
+            if (!string.IsNullOrWhiteSpace(img.Url)) cloudKeys.Add(img.Url);
+            if (img.StorageFileId.HasValue) storedIds.Add(img.StorageFileId.Value);
+        }
         foreach (var l in linkedListings)
-            l.Status = ListingStatus.Expired;
+        {
+            foreach (var li in l.Images)
+            {
+                if (!string.IsNullOrWhiteSpace(li.Url)) cloudKeys.Add(li.Url);
+            }
+        }
 
-        _audit.EnqueueAudit("Unit.Deleted", nameof(Unit), unit.Id.ToString(), orgId);
+        var unitStoredFiles = storedIds.Count > 0
+            ? await _db.StoredFiles.Where(sf => storedIds.Contains(sf.Id)).ToListAsync(ct)
+            : new List<Domain.Modules.Storage.StoredFile>();
+        foreach (var sf in unitStoredFiles)
+        {
+            if (!string.IsNullOrWhiteSpace(sf.ObjectKey)) cloudKeys.Add(sf.ObjectKey);
+        }
+
+        await _storage.DeleteObjectsAsync(cloudKeys, null, ct);
+
+        if (unitStoredFiles.Count > 0)
+        {
+            var sfIds = unitStoredFiles.Select(x => x.Id).ToHashSet();
+            _db.FileAccessRecords.RemoveRange(await _db.FileAccessRecords.Where(fa => sfIds.Contains(fa.StoredFileId)).ToListAsync(ct));
+            _db.FileProcessingJobs.RemoveRange(await _db.FileProcessingJobs.Where(fj => sfIds.Contains(fj.StoredFileId)).ToListAsync(ct));
+            _db.StoredFiles.RemoveRange(unitStoredFiles);
+        }
+
+        _db.PropertyImages.RemoveRange(unitImages);
+        _db.UnitAmenities.RemoveRange(await _db.UnitAmenities.Where(ua => ua.UnitId == unit.Id).ToListAsync(ct));
+        _db.UnitOtherCharges.RemoveRange(await _db.UnitOtherCharges.Where(oc => oc.UnitId == unit.Id).ToListAsync(ct));
+        _db.UnitBills.RemoveRange(await _db.UnitBills.Where(ub => ub.UnitId == unit.Id).ToListAsync(ct));
+        _db.TenantInvitations.RemoveRange(await _db.TenantInvitations.Where(ti => ti.UnitId == unit.Id && !ti.IsUsed).ToListAsync(ct));
+
+        if (linkedListings.Count > 0)
+        {
+            foreach (var l in linkedListings) l.LatestValuationId = null;
+            await _db.SaveChangesAsync(ct);
+
+            var vals = await _db.PropertyValuations
+                .Where(v => v.UnitId == unit.Id || (v.InternalListingId != null && listingIds.Contains(v.InternalListingId.Value)))
+                .ToListAsync(ct);
+            var valIds = vals.Select(v => v.Id).ToHashSet();
+
+            var hhMatches = await _db.HouseHuntingMatches
+                .Where(m => (m.InternalListingId != null && listingIds.Contains(m.InternalListingId.Value)) ||
+                            (m.ValuationId != null && valIds.Contains(m.ValuationId.Value)))
+                .ToListAsync(ct);
+            var hhMatchIds = hhMatches.Select(m => m.Id).ToHashSet();
+            if (hhMatchIds.Count > 0 || listingIds.Count > 0)
+            {
+                _db.HouseHuntingActions.RemoveRange(await _db.HouseHuntingActions
+                    .Where(a => (a.MatchId != null && hhMatchIds.Contains(a.MatchId.Value)) ||
+                                (a.InternalListingId != null && listingIds.Contains(a.InternalListingId.Value)))
+                    .ToListAsync(ct));
+                _db.HouseHuntingMatches.RemoveRange(hhMatches);
+            }
+
+            _db.HouseHuntingShortlists.RemoveRange(await _db.HouseHuntingShortlists.Where(s => listingIds.Contains(s.PropertyListingId)).ToListAsync(ct));
+            _db.ListingEnquiries.RemoveRange(await _db.ListingEnquiries.Where(e => listingIds.Contains(e.PropertyListingId)).ToListAsync(ct));
+            _db.ListingReports.RemoveRange(await _db.ListingReports.Where(r => listingIds.Contains(r.PropertyListingId)).ToListAsync(ct));
+            _db.ListingModerationRecords.RemoveRange(await _db.ListingModerationRecords.Where(mr => listingIds.Contains(mr.PropertyListingId)).ToListAsync(ct));
+            _db.ListingImages.RemoveRange(linkedListings.SelectMany(l => l.Images));
+            _db.ValuationComparables.RemoveRange(await _db.ValuationComparables.Where(vc => valIds.Contains(vc.PropertyValuationId) || (vc.ComparableInternalListingId != null && listingIds.Contains(vc.ComparableInternalListingId.Value))).ToListAsync(ct));
+            _db.ValuationHistories.RemoveRange(await _db.ValuationHistories.Where(vh => valIds.Contains(vh.PropertyValuationId) || (vh.InternalListingId != null && listingIds.Contains(vh.InternalListingId.Value))).ToListAsync(ct));
+            _db.PropertyValuations.RemoveRange(vals);
+            _db.PropertyListings.RemoveRange(linkedListings);
+        }
+
+        bool hasHistoricalTenancyRefs = await _db.Tenancies.AnyAsync(t => t.UnitId == unit.Id, ct) ||
+                                        await _db.MaintenanceRequests.AnyAsync(m => m.UnitId == unit.Id, ct);
+        if (hasHistoricalTenancyRefs)
+        {
+            unit.IsDeleted = true;
+            unit.IsEnabled = false;
+            unit.DeletedAtUtc = DateTime.UtcNow;
+        }
+        else
+        {
+            _db.Units.Remove(unit);
+        }
+
+        _audit.EnqueueAudit("Unit.Deleted", nameof(Unit), id.ToString(), orgId, _currentUser.UserId,
+            new { summary = $"Deleted apartment '{unitLabel}' and removed {unitImages.Count} picture(s) from Google Cloud" });
         await _db.SaveChangesAsync(ct);
-        return Ok(new ApiEnvelope<object>(true, null, "Apartment deleted."));
+        return Ok(new ApiEnvelope<object>(true, null, $"Apartment '{unitLabel}' and all its cloud pictures were deleted."));
     }
 
     [HttpPatch("units/{id:guid}/enabled")]
@@ -873,54 +1297,439 @@ public class PropertiesAndTenancyController : ControllerBase
         return Ok(new ApiEnvelope<object>(true, null, "Charge removed."));
     }
 
-    private static object MapUnitDto(Unit u, bool derivedOccupied, string? propertyName = null) => new
+    // --- Per-Apartment Picture Gallery (Max 5 Pictures per Apartment) ---
+    public const int MaxUnitPhotos = 5;
+
+    private static readonly HashSet<string> AllowedApartmentPhotoContentTypes = new(StringComparer.OrdinalIgnoreCase)
     {
-        u.Id,
-        u.PropertyId,
-        PropertyName = propertyName,
-        u.UnitNumber,
-        UnitType = u.UnitType.ToString(),
-        u.UnitTypeLabel,
-        Condition = u.Condition.ToString(),
-        u.ConditionLabel,
-        Furnishing = u.Furnishing.ToString(),
-        u.FurnishingLabel,
-        u.Bedrooms,
-        u.Bathrooms,
-        u.Toilets,
-        u.FloorAreaSqm,
-        u.StandardRentAmount,
-        u.AnnualServiceCharge,
-        u.CautionDepositAmount,
-        u.LegalFeeAmount,
-        u.AgencyFeeAmount,
-        RentFrequency = u.RentFrequency.ToString(),
-        u.IsEnabled,
-        u.IsMarkedVacant,
-        u.VacantDateUtc,
-        DerivedOccupied = derivedOccupied,
-        u.IsAvailableForListing,
-        u.CoverImageUrl,
-        OtherCharges = (u.OtherCharges ?? Array.Empty<UnitOtherCharge>()).Select(c => new
-        {
-            c.Id,
-            c.ChargeName,
-            c.Amount,
-            c.IsRefundable,
-            c.Notes
-        }),
-        Bills = (u.Bills ?? Array.Empty<UnitBill>()).Select(b => new
-        {
-            b.Id,
-            b.BillName,
-            b.Category,
-            b.Amount,
-            Cycle = b.Cycle.ToString(),
-            b.IsMandatory,
-            b.IsActive,
-            b.Notes
-        })
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif"
     };
+
+    private sealed record UnitPhotoDto(
+        Guid Id,
+        string Url,
+        string? Caption,
+        bool IsPrimary,
+        int SortOrder,
+        DateTime CreatedAtUtc);
+
+    private async Task<Dictionary<Guid, List<UnitPhotoDto>>> LoadSignedUnitPhotosMapAsync(
+        Guid orgId,
+        IReadOnlyCollection<Guid> unitIds,
+        CancellationToken ct)
+    {
+        var result = new Dictionary<Guid, List<UnitPhotoDto>>();
+        if (unitIds.Count == 0)
+            return result;
+
+        var rawImages = await _db.PropertyImages.AsNoTracking()
+            .Where(img => img.OrganisationId == orgId && img.UnitId.HasValue && unitIds.Contains(img.UnitId.Value))
+            .OrderBy(img => img.SortOrder)
+            .ThenBy(img => img.CreatedAtUtc)
+            .ToListAsync(ct);
+
+        if (rawImages.Count == 0)
+            return result;
+
+        foreach (var grp in rawImages.GroupBy(i => i.UnitId!.Value))
+        {
+            var list = new List<UnitPhotoDto>();
+            foreach (var img in grp.Take(MaxUnitPhotos))
+            {
+                string signedUrl = await _storage.SignObjectReadUrlAsync(img.Url, 240, ct);
+                list.Add(new UnitPhotoDto(
+                    img.Id,
+                    signedUrl,
+                    img.Caption,
+                    img.IsPrimary,
+                    img.SortOrder,
+                    img.CreatedAtUtc));
+            }
+            result[grp.Key] = list;
+        }
+
+        return result;
+    }
+
+    private async Task SyncLinkedMarketplaceListingImagesAsync(Guid orgId, Unit unit, IReadOnlyList<PropertyImage> orderedPhotos, CancellationToken ct)
+    {
+        var linkedListings = await _db.PropertyListings
+            .Include(l => l.Images)
+            .Where(l => l.OrganisationId == orgId && l.UnitId == unit.Id)
+            .ToListAsync(ct);
+
+        if (linkedListings.Count == 0)
+            return;
+
+        foreach (var listing in linkedListings)
+        {
+            _db.ListingImages.RemoveRange(listing.Images);
+
+            if (orderedPhotos.Count > 0)
+            {
+                int order = 1;
+                foreach (var ph in orderedPhotos.Take(MaxUnitPhotos))
+                {
+                    string displayUrl = await _storage.SignObjectReadUrlAsync(ph.Url, 240, ct);
+                    _db.ListingImages.Add(new ListingImage
+                    {
+                        PropertyListingId = listing.Id,
+                        Url = displayUrl,
+                        Caption = ph.Caption ?? listing.Title,
+                        IsCover = order == 1,
+                        SortOrder = order++
+                    });
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(unit.CoverImageUrl))
+            {
+                _db.ListingImages.Add(new ListingImage
+                {
+                    PropertyListingId = listing.Id,
+                    Url = unit.CoverImageUrl,
+                    Caption = listing.Title,
+                    IsCover = true,
+                    SortOrder = 1
+                });
+            }
+        }
+    }
+
+    [HttpGet("units/{unitId:guid}/photos")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetUnitPhotos(Guid unitId, CancellationToken ct)
+    {
+        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        bool exists = await _db.Units.AsNoTracking()
+            .AnyAsync(u => u.Id == unitId && u.OrganisationId == orgId && !u.IsDeleted, ct);
+        if (!exists)
+            throw new KeyNotFoundException("Apartment not found.");
+
+        var map = await LoadSignedUnitPhotosMapAsync(orgId, new[] { unitId }, ct);
+        var photos = map.GetValueOrDefault(unitId) ?? new List<UnitPhotoDto>();
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            UnitId = unitId,
+            MaxPhotos = MaxUnitPhotos,
+            UploadedCount = photos.Count,
+            RemainingSlots = Math.Max(0, MaxUnitPhotos - photos.Count),
+            Photos = photos
+        }));
+    }
+
+    [HttpPost("units/{unitId:guid}/photos")]
+    [RequestSizeLimit(25_000_000)]
+    public async Task<ActionResult<ApiEnvelope<object>>> UploadUnitPhotos(
+        Guid unitId,
+        [FromForm] List<IFormFile>? files,
+        IFormFile? file,
+        CancellationToken ct = default)
+    {
+        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        await SubscriptionAccessGuard.RequireLandlordFeatureAsync(_db, _currentUser, orgId, SubscriptionFeatureCatalog.PropertyManagement, ct);
+
+        var unit = await _db.Units
+            .FirstOrDefaultAsync(u => u.Id == unitId && u.OrganisationId == orgId && !u.IsDeleted, ct)
+            ?? throw new KeyNotFoundException("Apartment not found.");
+
+        var incomingFiles = new List<IFormFile>();
+        if (files is { Count: > 0 })
+            incomingFiles.AddRange(files.Where(f => f is not null && f.Length > 0));
+        if (file is not null && file.Length > 0 && !incomingFiles.Contains(file))
+            incomingFiles.Add(file);
+
+        if (incomingFiles.Count == 0)
+            throw new InvalidOperationException("Please select at least one picture file (JPG, PNG, WebP, or GIF) to upload.");
+
+        var existingPhotos = await _db.PropertyImages
+            .Where(img => img.OrganisationId == orgId && img.UnitId == unit.Id)
+            .OrderBy(img => img.SortOrder)
+            .ThenBy(img => img.CreatedAtUtc)
+            .ToListAsync(ct);
+
+        if (existingPhotos.Count >= MaxUnitPhotos || existingPhotos.Count + incomingFiles.Count > MaxUnitPhotos)
+        {
+            int remaining = Math.Max(0, MaxUnitPhotos - existingPhotos.Count);
+            throw new InvalidOperationException(
+                remaining == 0
+                    ? $"Maximum of {MaxUnitPhotos} pictures already uploaded for apartment '{unit.UnitNumber}'. Delete a picture first before uploading a replacement."
+                    : $"You can upload at most {MaxUnitPhotos} pictures per apartment ({existingPhotos.Count}/{MaxUnitPhotos} currently uploaded; {remaining} slot(s) remaining).");
+        }
+
+        foreach (var f in incomingFiles)
+        {
+            if (string.IsNullOrWhiteSpace(f.ContentType) || !AllowedApartmentPhotoContentTypes.Contains(f.ContentType))
+            {
+                throw new InvalidOperationException($"File '{f.FileName}' is not a supported image format. Allowed formats: JPG, PNG, WebP, GIF.");
+            }
+        }
+
+        var uid = _currentUser.UserId!.Value;
+        int nextSortOrder = existingPhotos.Count == 0 ? 1 : existingPhotos.Max(x => x.SortOrder) + 1;
+
+        foreach (var f in incomingFiles)
+        {
+            await using var stream = f.OpenReadStream();
+            var stored = await _storage.UploadDirectAsync(
+                uid,
+                orgId,
+                f.FileName,
+                f.ContentType,
+                stream,
+                isPublic: false,
+                scope: "organisation",
+                category: $"apartments/{unit.Id:N}/photos",
+                ct);
+
+            var imgEntity = new PropertyImage
+            {
+                OrganisationId = orgId,
+                PropertyId = unit.PropertyId,
+                UnitId = unit.Id,
+                StorageFileId = stored.Id,
+                Url = stored.ObjectKey,
+                Caption = Path.GetFileNameWithoutExtension(stored.OriginalFileName),
+                IsPrimary = existingPhotos.Count == 0,
+                SortOrder = nextSortOrder++
+            };
+            _db.PropertyImages.Add(imgEntity);
+            existingPhotos.Add(imgEntity);
+        }
+
+        for (int i = 0; i < existingPhotos.Count; i++)
+        {
+            existingPhotos[i].SortOrder = i + 1;
+            existingPhotos[i].IsPrimary = i == 0;
+        }
+
+        unit.CoverImageUrl = await _storage.SignObjectReadUrlAsync(existingPhotos[0].Url, 240, ct);
+        await SyncLinkedMarketplaceListingImagesAsync(orgId, unit, existingPhotos, ct);
+
+        _audit.EnqueueAudit("UnitPhoto.Uploaded", nameof(Unit), unit.Id.ToString(), orgId, uid,
+            new { unitNumber = unit.UnitNumber, uploadedCount = incomingFiles.Count, totalPhotos = existingPhotos.Count });
+        await _db.SaveChangesAsync(ct);
+
+        var updatedMap = await LoadSignedUnitPhotosMapAsync(orgId, new[] { unit.Id }, ct);
+        var updatedPhotos = updatedMap.GetValueOrDefault(unit.Id) ?? new List<UnitPhotoDto>();
+
+        return Ok(new ApiEnvelope<object>(
+            true,
+            new
+            {
+                UnitId = unit.Id,
+                MaxPhotos = MaxUnitPhotos,
+                UploadedCount = updatedPhotos.Count,
+                RemainingSlots = Math.Max(0, MaxUnitPhotos - updatedPhotos.Count),
+                Photos = updatedPhotos
+            },
+            $"Uploaded {incomingFiles.Count} picture{(incomingFiles.Count == 1 ? "" : "s")} to '{unit.UnitNumber}' ({updatedPhotos.Count}/{MaxUnitPhotos})."));
+    }
+
+    [HttpPatch("units/{unitId:guid}/photos/{photoId:guid}")]
+    public async Task<ActionResult<ApiEnvelope<object>>> UpdateUnitPhoto(
+        Guid unitId,
+        Guid photoId,
+        [FromBody] UpdateUnitPhotoRequest req,
+        CancellationToken ct)
+    {
+        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var unit = await _db.Units
+            .FirstOrDefaultAsync(u => u.Id == unitId && u.OrganisationId == orgId && !u.IsDeleted, ct)
+            ?? throw new KeyNotFoundException("Apartment not found.");
+
+        var photos = await _db.PropertyImages
+            .Where(img => img.OrganisationId == orgId && img.UnitId == unit.Id)
+            .OrderBy(img => img.SortOrder)
+            .ThenBy(img => img.CreatedAtUtc)
+            .ToListAsync(ct);
+
+        var idx = photos.FindIndex(img => img.Id == photoId);
+        if (idx < 0)
+            throw new KeyNotFoundException("Apartment picture not found.");
+
+        var target = photos[idx];
+        if (req.Caption is not null)
+        {
+            target.Caption = string.IsNullOrWhiteSpace(req.Caption) ? null : req.Caption.Trim();
+        }
+
+        if (req.MakePrimary == true && idx > 0)
+        {
+            photos.RemoveAt(idx);
+            photos.Insert(0, target);
+        }
+        else if (req.MoveDirection.HasValue && req.MoveDirection.Value != 0)
+        {
+            int newIdx = Math.Clamp(idx + (req.MoveDirection.Value < 0 ? -1 : 1), 0, photos.Count - 1);
+            if (newIdx != idx)
+            {
+                photos.RemoveAt(idx);
+                photos.Insert(newIdx, target);
+            }
+        }
+
+        for (int i = 0; i < photos.Count; i++)
+        {
+            photos[i].SortOrder = i + 1;
+            photos[i].IsPrimary = i == 0;
+        }
+
+        if (photos.Count > 0)
+        {
+            unit.CoverImageUrl = await _storage.SignObjectReadUrlAsync(photos[0].Url, 240, ct);
+        }
+        await SyncLinkedMarketplaceListingImagesAsync(orgId, unit, photos, ct);
+        await _db.SaveChangesAsync(ct);
+
+        var updatedMap = await LoadSignedUnitPhotosMapAsync(orgId, new[] { unit.Id }, ct);
+        var updatedPhotos = updatedMap.GetValueOrDefault(unit.Id) ?? new List<UnitPhotoDto>();
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            UnitId = unit.Id,
+            MaxPhotos = MaxUnitPhotos,
+            UploadedCount = updatedPhotos.Count,
+            RemainingSlots = Math.Max(0, MaxUnitPhotos - updatedPhotos.Count),
+            Photos = updatedPhotos
+        }, "Apartment gallery updated."));
+    }
+
+    [HttpDelete("units/{unitId:guid}/photos/{photoId:guid}")]
+    public async Task<ActionResult<ApiEnvelope<object>>> DeleteUnitPhoto(Guid unitId, Guid photoId, CancellationToken ct)
+    {
+        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var unit = await _db.Units
+            .FirstOrDefaultAsync(u => u.Id == unitId && u.OrganisationId == orgId && !u.IsDeleted, ct)
+            ?? throw new KeyNotFoundException("Apartment not found.");
+
+        var targetPhoto = await _db.PropertyImages
+            .FirstOrDefaultAsync(img => img.Id == photoId && img.UnitId == unit.Id && img.OrganisationId == orgId, ct)
+            ?? throw new KeyNotFoundException("Apartment picture not found.");
+
+        var keysToDelete = new HashSet<string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(targetPhoto.Url))
+            keysToDelete.Add(targetPhoto.Url);
+
+        Domain.Modules.Storage.StoredFile? stored = null;
+        if (targetPhoto.StorageFileId.HasValue)
+        {
+            stored = await _db.StoredFiles.FirstOrDefaultAsync(f => f.Id == targetPhoto.StorageFileId.Value && f.OrganisationId == orgId, ct);
+            if (stored is not null && !string.IsNullOrWhiteSpace(stored.ObjectKey))
+                keysToDelete.Add(stored.ObjectKey);
+        }
+
+        if (keysToDelete.Count > 0)
+        {
+            await _storage.DeleteObjectsAsync(keysToDelete, null, ct);
+        }
+
+        if (stored is not null)
+        {
+            _db.FileAccessRecords.RemoveRange(await _db.FileAccessRecords.Where(fa => fa.StoredFileId == stored.Id).ToListAsync(ct));
+            _db.FileProcessingJobs.RemoveRange(await _db.FileProcessingJobs.Where(fj => fj.StoredFileId == stored.Id).ToListAsync(ct));
+            _db.StoredFiles.Remove(stored);
+        }
+
+        _db.PropertyImages.Remove(targetPhoto);
+        await _db.SaveChangesAsync(ct);
+
+        var remaining = await _db.PropertyImages
+            .Where(img => img.OrganisationId == orgId && img.UnitId == unit.Id)
+            .OrderBy(img => img.SortOrder)
+            .ThenBy(img => img.CreatedAtUtc)
+            .ToListAsync(ct);
+
+        for (int i = 0; i < remaining.Count; i++)
+        {
+            remaining[i].SortOrder = i + 1;
+            remaining[i].IsPrimary = i == 0;
+        }
+
+        unit.CoverImageUrl = remaining.Count > 0
+            ? await _storage.SignObjectReadUrlAsync(remaining[0].Url, 240, ct)
+            : "https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?auto=format&fit=crop&w=900&q=80";
+
+        await SyncLinkedMarketplaceListingImagesAsync(orgId, unit, remaining, ct);
+
+        _audit.EnqueueAudit("UnitPhoto.Deleted", nameof(Unit), unit.Id.ToString(), orgId, _currentUser.UserId,
+            new { unitNumber = unit.UnitNumber, photoId, remainingPhotos = remaining.Count });
+        await _db.SaveChangesAsync(ct);
+
+        var updatedMap = await LoadSignedUnitPhotosMapAsync(orgId, new[] { unit.Id }, ct);
+        var updatedPhotos = updatedMap.GetValueOrDefault(unit.Id) ?? new List<UnitPhotoDto>();
+
+        return Ok(new ApiEnvelope<object>(
+            true,
+            new
+            {
+                UnitId = unit.Id,
+                MaxPhotos = MaxUnitPhotos,
+                UploadedCount = updatedPhotos.Count,
+                RemainingSlots = Math.Max(0, MaxUnitPhotos - updatedPhotos.Count),
+                Photos = updatedPhotos
+            },
+            $"Deleted picture from '{unit.UnitNumber}' ({updatedPhotos.Count}/{MaxUnitPhotos} remaining)."));
+    }
+
+    private static object MapUnitDto(
+        Unit u,
+        bool derivedOccupied,
+        string? propertyName = null,
+        IReadOnlyList<UnitPhotoDto>? photos = null)
+    {
+        var safePhotos = photos ?? Array.Empty<UnitPhotoDto>();
+        return new
+        {
+            u.Id,
+            u.PropertyId,
+            PropertyName = propertyName,
+            u.UnitNumber,
+            UnitType = u.UnitType.ToString(),
+            u.UnitTypeLabel,
+            Condition = u.Condition.ToString(),
+            u.ConditionLabel,
+            Furnishing = u.Furnishing.ToString(),
+            u.FurnishingLabel,
+            u.Bedrooms,
+            u.Bathrooms,
+            u.Toilets,
+            u.FloorAreaSqm,
+            u.StandardRentAmount,
+            u.AnnualServiceCharge,
+            u.CautionDepositAmount,
+            u.LegalFeeAmount,
+            u.AgencyFeeAmount,
+            RentFrequency = u.RentFrequency.ToString(),
+            u.IsEnabled,
+            u.IsMarkedVacant,
+            u.VacantDateUtc,
+            DerivedOccupied = derivedOccupied,
+            u.IsAvailableForListing,
+            CoverImageUrl = safePhotos.Count > 0 ? safePhotos[0].Url : u.CoverImageUrl,
+            PhotoCount = safePhotos.Count,
+            Photos = safePhotos,
+            OtherCharges = (u.OtherCharges ?? Array.Empty<UnitOtherCharge>()).Select(c => new
+            {
+                c.Id,
+                c.ChargeName,
+                c.Amount,
+                c.IsRefundable,
+                c.Notes
+            }),
+            Bills = (u.Bills ?? Array.Empty<UnitBill>()).Select(b => new
+            {
+                b.Id,
+                b.BillName,
+                b.Category,
+                b.Amount,
+                Cycle = b.Cycle.ToString(),
+                b.IsMandatory,
+                b.IsActive,
+                b.Notes
+            })
+        };
+    }
 
     // --- Tenants, Invitations, Tenancies & Agreements ---
     [HttpGet("tenants")]
@@ -996,7 +1805,7 @@ public class PropertiesAndTenancyController : ControllerBase
             .ToList();
 
         var invitations = await _db.TenantInvitations.AsNoTracking()
-            .Where(i => i.OrganisationId == orgId && !i.IsUsed)
+            .Where(i => i.OrganisationId == orgId && !i.IsUsed && !i.IsDeactivated)
             .ToListAsync(ct);
 
         return Ok(new ApiEnvelope<object>(true, new { Tenants = enrichedTenants, PendingInvitations = invitations }));
@@ -1067,8 +1876,9 @@ public class PropertiesAndTenancyController : ControllerBase
             .Select(g => new { TenancyId = g.Key, Balance = g.Sum(x => x.BalanceAmount) })
             .ToDictionaryAsync(x => x.TenancyId, x => x.Balance, ct);
 
-        var openInvitationsByTenancy = await _db.TenantInvitations.AsNoTracking()
-            .Where(i => i.OrganisationId == orgId && i.DraftTenancyId != null && tenancyIds.Contains(i.DraftTenancyId.Value) && !i.IsUsed)
+        var invitationsByTenancy = await _db.TenantInvitations.AsNoTracking()
+            .Where(i => i.OrganisationId == orgId && i.DraftTenancyId != null && tenancyIds.Contains(i.DraftTenancyId.Value))
+            .OrderByDescending(i => i.CreatedAtUtc)
             .ToListAsync(ct);
 
         var otherDocCountsByTenancy = tenancyIds.Count == 0
@@ -1096,7 +1906,13 @@ public class PropertiesAndTenancyController : ControllerBase
             string? uploadedFileName = latestVer?.UploadedFileId.HasValue == true
                 ? fileNamesById.GetValueOrDefault(latestVer.UploadedFileId.Value)
                 : null;
-            var openInv = openInvitationsByTenancy.FirstOrDefault(i => i.DraftTenancyId == t.Id);
+            var latestInv = invitationsByTenancy.FirstOrDefault(i => i.DraftTenancyId == t.Id);
+            bool invActivated = latestInv is { IsUsed: true, IsDeactivated: false } ||
+                                (latestInv is null && t.PortalConsentAccepted);
+            bool invDeactivated = latestInv is { IsDeactivated: true };
+            string? openCode = latestInv is { IsUsed: false, IsDeactivated: false }
+                ? latestInv.InvitationCodePreview
+                : null;
             string? agreementShareUrl = agr is not null
                 ? $"/api/v1/agreements/{agr.Id}/shared?sig={TenancyDomainService.ComputeAgreementShareSignature(agr.Id, t.Id)}"
                 : null;
@@ -1114,8 +1930,9 @@ public class PropertiesAndTenancyController : ControllerBase
                 t.TenantName,
                 t.TenantEmail,
                 t.TenantPhone,
-                t.PortalConsentAccepted,
-                InvitationCode = openInv?.InvitationCodePreview,
+                PortalConsentAccepted = invActivated,
+                InvitationDeactivated = invDeactivated,
+                InvitationCode = openCode,
                 t.StartDateUtc,
                 t.EndDateUtc,
                 t.RentAmount,
@@ -1412,13 +2229,17 @@ public class PropertiesAndTenancyController : ControllerBase
                 tenant.EmergencyContactName,
                 tenant.EmergencyContactPhone,
                 tenant.EmployerOrOccupation,
-                tenant.PortalConsentAccepted,
-                tenant.PortalConsentAcceptedAtUtc,
+                PortalConsentAccepted = invitation is { IsUsed: true, IsDeactivated: false } || (invitation is null && tenant.PortalConsentAccepted),
+                PortalConsentAcceptedAtUtc = invitation is { IsUsed: true, IsDeactivated: false }
+                    ? (invitation.AcceptedAtUtc ?? tenant.PortalConsentAcceptedAtUtc)
+                    : (invitation is null ? tenant.PortalConsentAcceptedAtUtc : null),
                 tenant.ContactVerified,
                 tenant.IsEnabled,
-                InvitationCode = invitation is { IsUsed: false } ? invitation.InvitationCodePreview : null,
-                InvitationExpiresAtUtc = invitation is { IsUsed: false } ? invitation.ExpiresAtUtc : (DateTime?)null,
-                InvitationUsed = invitation?.IsUsed ?? false
+                InvitationCode = invitation is { IsUsed: false, IsDeactivated: false } ? invitation.InvitationCodePreview : null,
+                InvitationExpiresAtUtc = invitation is { IsUsed: false, IsDeactivated: false } ? invitation.ExpiresAtUtc : (DateTime?)null,
+                InvitationUsed = invitation is { IsUsed: true, IsDeactivated: false },
+                InvitationDeactivated = invitation is { IsDeactivated: true },
+                InvitationDeactivatedAtUtc = invitation is { IsDeactivated: true } ? invitation.DeactivatedAtUtc : null
             },
             Agreements = mappedAgreements,
             PrimaryAgreement = mappedAgreements.FirstOrDefault(),
@@ -1526,11 +2347,11 @@ public class PropertiesAndTenancyController : ControllerBase
 
         bool isOrgStaff = await _db.UserOrganisationMemberships.AnyAsync(
             m => m.OrganisationId == doc.OrganisationId && m.UserId == uid && m.IsActive, ct);
-        bool isAllowedTenant = doc.IsSharedWithTenant && await _db.Tenants.AnyAsync(
-            t => t.Id == doc.TenantId && t.UserId == uid, ct);
+        bool isAllowedTenant = doc.IsSharedWithTenant &&
+                               await TenancyDomainService.IsTenancyActivatedForTenantUserAsync(_db, tenancyId, uid, ct);
 
         if (!isOrgStaff && !isAllowedTenant && !_currentUser.IsPlatformAdmin)
-            throw new UnauthorizedAccessException("Not authorised to access this tenancy document.");
+            throw new UnauthorizedAccessException("Tenancy documents are locked until an active tenancy is activated on your account.");
 
         var sf = await _db.StoredFiles.AsNoTracking().FirstOrDefaultAsync(f => f.Id == doc.StoredFileId, ct);
         if (sf is not null)
@@ -1570,11 +2391,11 @@ public class PropertiesAndTenancyController : ControllerBase
 
         bool isOrgStaff = await _db.UserOrganisationMemberships.AnyAsync(
             m => m.OrganisationId == doc.OrganisationId && m.UserId == uid && m.IsActive, ct);
-        bool isAllowedTenant = doc.IsSharedWithTenant && await _db.Tenants.AnyAsync(
-            t => t.Id == doc.TenantId && t.UserId == uid, ct);
+        bool isAllowedTenant = doc.IsSharedWithTenant &&
+                               await TenancyDomainService.IsTenancyActivatedForTenantUserAsync(_db, tenancyId, uid, ct);
 
         if (!isOrgStaff && !isAllowedTenant && !_currentUser.IsPlatformAdmin)
-            throw new UnauthorizedAccessException("Not authorised to download this tenancy document.");
+            throw new UnauthorizedAccessException("Tenancy documents are locked until an active tenancy is activated on your account.");
 
         var sf = await _db.StoredFiles.AsNoTracking().FirstOrDefaultAsync(f => f.Id == doc.StoredFileId, ct);
         if (sf is not null)
@@ -1590,6 +2411,38 @@ public class PropertiesAndTenancyController : ControllerBase
 
         string summaryBody = $"Tenancy Document: {doc.Title}\nOriginal File: {doc.OriginalFileName} ({doc.ContentType}, {doc.SizeBytes:N0} bytes)\nCategory: {doc.DocumentCategory}\nUploaded At (UTC): {doc.CreatedAtUtc:O}\nNotes: {doc.Notes ?? "None"}\n";
         return File(Encoding.UTF8.GetBytes(summaryBody), "text/plain; charset=utf-8", $"{Path.GetFileNameWithoutExtension(doc.OriginalFileName)}-Summary.txt");
+    }
+
+    [HttpPatch("tenancies/{tenancyId:guid}/documents/{docId:guid}/share")]
+    public async Task<ActionResult<ApiEnvelope<object>>> ToggleTenancyDocumentShare(
+        Guid tenancyId,
+        Guid docId,
+        [FromBody] ToggleTenancyDocumentShareRequest req,
+        CancellationToken ct)
+    {
+        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var uid = _currentUser.UserId!.Value;
+        var doc = await _db.TenancyDocuments
+            .FirstOrDefaultAsync(d => d.Id == docId && d.TenancyId == tenancyId && d.OrganisationId == orgId, ct)
+            ?? throw new KeyNotFoundException("Tenancy document not found.");
+
+        doc.IsSharedWithTenant = req.IsSharedWithTenant;
+        _audit.EnqueueAudit(
+            req.IsSharedWithTenant ? "TenancyDocument.SharedWithTenant" : "TenancyDocument.UnsharedWithTenant",
+            nameof(TenancyDocument),
+            doc.Id.ToString(),
+            orgId,
+            uid,
+            new { summary = $"{(req.IsSharedWithTenant ? "Shared" : "Unshared")} document '{doc.Title}' with tenant" });
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            doc.Id,
+            doc.TenancyId,
+            doc.Title,
+            doc.IsSharedWithTenant
+        }, req.IsSharedWithTenant ? "Document is now visible to the tenant." : "Document hidden from tenant portal."));
     }
 
     [HttpDelete("tenancies/{tenancyId:guid}/documents/{docId:guid}")]
@@ -1754,12 +2607,63 @@ public class PropertiesAndTenancyController : ControllerBase
         }, "One-time expiring tenant invitation generated. Tenancy portal activates only after explicit tenant consent."));
     }
 
+    [HttpPost("tenant-invitations/preview")]
+    public async Task<ActionResult<ApiEnvelope<object>>> PreviewTenantInvitation(
+        [FromBody] PreviewTenantInvitationRequest req,
+        CancellationToken ct)
+    {
+        var preview = await _tenancyService.PreviewInvitationAsync(req.InvitationToken, ct);
+        return Ok(new ApiEnvelope<object>(true, preview, "Invitation code verified. Review your tenancy details and confirm consent to activate."));
+    }
+
     [HttpPost("tenant-invitations/accept")]
     public async Task<ActionResult<ApiEnvelope<object>>> AcceptTenantInvitation([FromBody] AcceptTenantInvitationRequest req, CancellationToken ct)
     {
         var tenancy = await _tenancyService.AcceptInvitationExplicitConsentAsync(
-            _currentUser.UserId!.Value, req.InvitationToken, ct);
-        return Ok(new ApiEnvelope<object>(true, tenancy, "Invitation accepted and tenancy portal activated."));
+            _currentUser.UserId!.Value,
+            req.InvitationToken,
+            ct,
+            _currentUser.Email);
+        return Ok(new ApiEnvelope<object>(true, tenancy, "Invitation accepted, tenant email synced to your login account, and tenancy portal unlocked."));
+    }
+
+    [HttpPost("tenancies/{id:guid}/invitation/deactivate")]
+    public async Task<ActionResult<ApiEnvelope<object>>> DeactivateTenancyInvitation(
+        Guid id,
+        [FromBody] DeactivateTenancyInvitationRequest? req,
+        CancellationToken ct)
+    {
+        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var count = await _tenancyService.DeactivateTenancyInvitationAsync(
+            orgId,
+            id,
+            _currentUser.UserId!.Value,
+            req?.Reason,
+            ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            TenancyId = id,
+            DeactivatedInvitations = count
+        }, "Tenancy invitation code deactivated. Regenerate a new code whenever you are ready to re-invite the tenant."));
+    }
+
+    [HttpPost("tenancies/{id:guid}/invitation/regenerate")]
+    public async Task<ActionResult<ApiEnvelope<object>>> RegenerateTenancyInvitation(
+        Guid id,
+        [FromBody] RegenerateTenancyInvitationRequest? req,
+        CancellationToken ct)
+    {
+        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var result = await _tenancyService.RegenerateTenancyInvitationAsync(
+            orgId,
+            id,
+            _currentUser.UserId!.Value,
+            req?.Reason,
+            ct);
+
+        return Ok(new ApiEnvelope<object>(true, result,
+            $"Previous invitation code deactivated and new code ({result.InvitationCode}) generated and emailed to {result.TenantEmail}."));
     }
 
     [HttpPost("tenancies/{id:guid}/renew")]
@@ -1773,15 +2677,15 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpGet("tenant-portal/summary")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetTenantPortalSummary(CancellationToken ct)
     {
+        var now = DateTime.UtcNow;
         var uid = _currentUser.UserId!.Value;
         var tenantRecords = await _db.Tenants.AsNoTracking()
-            .Where(t => t.UserId == uid && t.PortalConsentAccepted)
+            .Where(t => t.UserId == uid && t.PortalConsentAccepted && t.IsEnabled)
             .ToListAsync(ct);
 
         var tenantIds = tenantRecords.Select(t => t.Id).ToList();
-        var orgIds = tenantRecords.Select(t => t.OrganisationId).Distinct().ToList();
 
-        var tenancies = await (
+        var rawTenancies = await (
             from t in _db.Tenancies.AsNoTracking()
             join p in _db.Properties.AsNoTracking() on t.PropertyId equals p.Id
             join u in _db.Units.AsNoTracking() on t.UnitId equals u.Id
@@ -1794,6 +2698,7 @@ public class PropertiesAndTenancyController : ControllerBase
                 t.OrganisationId,
                 t.PropertyId,
                 t.UnitId,
+                t.TenantId,
                 LandlordOwnerUserId = o.OwnerUserId,
                 LandlordName = o.Name,
                 LandlordEmail = o.ContactEmail,
@@ -1823,12 +2728,38 @@ public class PropertiesAndTenancyController : ControllerBase
                 RentFrequency = t.RentFrequency.ToString(),
                 t.ServiceChargeAmount,
                 t.SecurityDepositAmount,
+                RawStatus = t.Status,
                 Status = t.Status.ToString(),
                 t.CurrentTermVersion
             }).ToListAsync(ct);
 
+        var candidateTenancyIds = rawTenancies.Select(t => t.Id).ToList();
+        var latestInvitesForSummary = candidateTenancyIds.Count == 0
+            ? new List<TenantInvitation>()
+            : await _db.TenantInvitations.AsNoTracking()
+                .Where(i => i.DraftTenancyId != null && candidateTenancyIds.Contains(i.DraftTenancyId.Value))
+                .OrderByDescending(i => i.CreatedAtUtc)
+                .ToListAsync(ct);
+
+        // Only active, ongoing, consented tenancies whose invitation code has NOT been deactivated unlock tenancy features
+        var tenancies = rawTenancies.Where(t =>
+        {
+            if ((t.RawStatus != TenancyStatus.Active && t.RawStatus != TenancyStatus.ExpiringSoon) ||
+                t.EndDateUtc < now)
+            {
+                return false;
+            }
+            var latest = latestInvitesForSummary.FirstOrDefault(i => i.DraftTenancyId == t.Id);
+            if (latest is null) return true;
+            return latest.IsUsed && !latest.IsDeactivated && (latest.AcceptedByUserId == null || latest.AcceptedByUserId == uid);
+        }).ToList();
+
+        bool hasActiveTenancy = tenancies.Count > 0;
+        var activeTenantIds = tenancies.Select(t => t.TenantId).Distinct().ToList();
+        var orgIds = tenancies.Select(t => t.OrganisationId).Distinct().ToList();
+
         var unitIds = tenancies.Select(t => t.UnitId).Distinct().ToList();
-        var unitBills = unitIds.Count == 0
+        var unitBills = !hasActiveTenancy || unitIds.Count == 0
             ? new List<object>()
             : (await _db.UnitBills.AsNoTracking()
                 .Where(b => unitIds.Contains(b.UnitId) && b.IsActive)
@@ -1844,33 +2775,37 @@ public class PropertiesAndTenancyController : ControllerBase
                     b.IsMandatory
                 }).ToListAsync(ct));
 
-        var obligations = await _db.RentObligations.AsNoTracking()
-            .Where(o => tenantIds.Contains(o.TenantId))
-            .OrderByDescending(o => o.DueDateUtc)
-            .ToListAsync(ct);
-
         var tenancyIds = tenancies.Select(t => t.Id).ToList();
-        var payments = await _db.Payments.AsNoTracking()
-            .Where(pay => pay.PayerUserId == uid || (pay.TenancyId.HasValue && tenancyIds.Contains(pay.TenancyId.Value)))
-            .OrderByDescending(pay => pay.PaidAtUtc)
-            .Select(pay => new
-            {
-                pay.Id,
-                pay.TenancyId,
-                pay.PaymentReference,
-                Purpose = pay.Purpose.ToString(),
-                SourceType = pay.SourceType.ToString(),
-                Status = pay.Status.ToString(),
-                pay.Amount,
-                pay.Currency,
-                pay.PaymentMethod,
-                GatewayProvider = pay.Provider,
-                pay.IsReversed,
-                pay.PaidAtUtc
-            })
-            .ToListAsync(ct);
+        var obligations = !hasActiveTenancy || tenancyIds.Count == 0
+            ? new List<RentObligation>()
+            : await _db.RentObligations.AsNoTracking()
+                .Where(o => tenancyIds.Contains(o.TenancyId))
+                .OrderByDescending(o => o.DueDateUtc)
+                .ToListAsync(ct);
 
-        var deposits = tenancyIds.Count == 0
+        var payments = !hasActiveTenancy || tenancyIds.Count == 0
+            ? new List<object>()
+            : (await _db.Payments.AsNoTracking()
+                .Where(pay => pay.TenancyId.HasValue && tenancyIds.Contains(pay.TenancyId.Value))
+                .OrderByDescending(pay => pay.PaidAtUtc)
+                .Select(pay => (object)new
+                {
+                    pay.Id,
+                    pay.TenancyId,
+                    pay.PaymentReference,
+                    Purpose = pay.Purpose.ToString(),
+                    SourceType = pay.SourceType.ToString(),
+                    Status = pay.Status.ToString(),
+                    pay.Amount,
+                    pay.Currency,
+                    pay.PaymentMethod,
+                    GatewayProvider = pay.Provider,
+                    pay.IsReversed,
+                    pay.PaidAtUtc
+                })
+                .ToListAsync(ct));
+
+        var deposits = !hasActiveTenancy || tenancyIds.Count == 0
             ? new List<object>()
             : (await _db.Deposits.AsNoTracking()
                 .Where(d => tenancyIds.Contains(d.TenancyId))
@@ -1886,17 +2821,21 @@ public class PropertiesAndTenancyController : ControllerBase
                     d.Status
                 }).ToListAsync(ct));
 
-        var receipts = await _db.Receipts.AsNoTracking()
-            .Where(r => tenantIds.Contains(r.TenantId))
-            .OrderByDescending(r => r.PaymentDateUtc)
-            .ToListAsync(ct);
+        var receipts = !hasActiveTenancy || activeTenantIds.Count == 0
+            ? new List<Receipt>()
+            : await _db.Receipts.AsNoTracking()
+                .Where(r => activeTenantIds.Contains(r.TenantId))
+                .OrderByDescending(r => r.PaymentDateUtc)
+                .ToListAsync(ct);
 
-        var rawAgreements = await _db.Agreements.AsNoTracking()
-            .Include(a => a.Versions)
-            .Include(a => a.Acknowledgements)
-            .Where(a => tenantIds.Contains(a.TenantId))
-            .OrderByDescending(a => a.UpdatedAtUtc)
-            .ToListAsync(ct);
+        var rawAgreements = !hasActiveTenancy || tenancyIds.Count == 0
+            ? new List<Agreement>()
+            : await _db.Agreements.AsNoTracking()
+                .Include(a => a.Versions)
+                .Include(a => a.Acknowledgements)
+                .Where(a => tenancyIds.Contains(a.TenancyId))
+                .OrderByDescending(a => a.UpdatedAtUtc)
+                .ToListAsync(ct);
 
         var tenantAgrFileIds = rawAgreements
             .SelectMany(a => a.Versions)
@@ -1932,24 +2871,27 @@ public class PropertiesAndTenancyController : ControllerBase
             };
         }).ToList();
 
-        var rawMaint = await _db.MaintenanceRequests.AsNoTracking()
-            .Where(m => tenantIds.Contains(m.TenantId))
-            .OrderByDescending(m => m.CreatedAtUtc)
-            .ToListAsync(ct);
+        var rawMaint = !hasActiveTenancy || tenancyIds.Count == 0
+            ? new List<Domain.Modules.Maintenance.MaintenanceRequest>()
+            : await _db.MaintenanceRequests.AsNoTracking()
+                .Where(m => tenancyIds.Contains(m.TenancyId))
+                .OrderByDescending(m => m.CreatedAtUtc)
+                .ToListAsync(ct);
 
         var mntIds = rawMaint.Select(m => m.Id).ToList();
-        var mntAtts = mntIds.Count == 0
+        var mntAttsLookup = (mntIds.Count == 0
             ? new List<Domain.Modules.Maintenance.MaintenanceAttachment>()
             : await _db.MaintenanceAttachments.AsNoTracking()
                 .Where(att => mntIds.Contains(att.MaintenanceRequestId))
-                .ToListAsync(ct);
+                .ToListAsync(ct))
+            .ToLookup(x => x.MaintenanceRequestId);
 
         var maintenance = new List<object>(rawMaint.Count);
         foreach (var m in rawMaint)
         {
             var tncInfo = tenancies.FirstOrDefault(t => t.Id == m.TenancyId);
             var photos = new List<object>();
-            foreach (var att in mntAtts.Where(x => x.MaintenanceRequestId == m.Id))
+            foreach (var att in mntAttsLookup[m.Id])
             {
                 string signed = await _storage.SignObjectReadUrlAsync(att.FileUrl, 120, ct);
                 photos.Add(new { att.Id, Url = signed, att.Caption });
@@ -1974,10 +2916,12 @@ public class PropertiesAndTenancyController : ControllerBase
             });
         }
 
-        var announcements = await _db.Announcements.AsNoTracking()
-            .Where(a => orgIds.Contains(a.OrganisationId) && (a.ExpiresAtUtc == null || a.ExpiresAtUtc > DateTime.UtcNow))
-            .OrderByDescending(a => a.PublishAtUtc)
-            .ToListAsync(ct);
+        var announcements = !hasActiveTenancy || orgIds.Count == 0
+            ? new List<Domain.Modules.Communications.Announcement>()
+            : await _db.Announcements.AsNoTracking()
+                .Where(a => orgIds.Contains(a.OrganisationId) && (a.ExpiresAtUtc == null || a.ExpiresAtUtc > DateTime.UtcNow))
+                .OrderByDescending(a => a.PublishAtUtc)
+                .ToListAsync(ct);
 
         string? currentEmail = (await _db.Users.AsNoTracking()
             .Where(u => u.Id == uid)
@@ -1991,7 +2935,7 @@ public class PropertiesAndTenancyController : ControllerBase
                 join p in _db.Properties.AsNoTracking() on inv.PropertyId equals p.Id
                 join u in _db.Units.AsNoTracking() on inv.UnitId equals u.Id
                 join o in _db.Organisations.AsNoTracking() on inv.OrganisationId equals o.Id
-                where !inv.IsUsed && inv.ExpiresAtUtc > DateTime.UtcNow && inv.Email.ToLower() == currentEmail
+                where !inv.IsUsed && !inv.IsDeactivated && inv.ExpiresAtUtc > DateTime.UtcNow && inv.Email.ToLower() == currentEmail
                 orderby inv.CreatedAtUtc descending
                 select (object)new
                 {
@@ -2022,6 +2966,7 @@ public class PropertiesAndTenancyController : ControllerBase
 
         return Ok(new ApiEnvelope<object>(true, new
         {
+            HasActiveTenancy = hasActiveTenancy,
             Tenancies = tenancies,
             UnitBills = unitBills,
             PendingInvitations = pendingInvites,
@@ -2227,10 +3172,10 @@ public class PropertiesAndTenancyController : ControllerBase
             .FirstOrDefaultAsync(a => a.Id == id, ct)
             ?? throw new KeyNotFoundException("Agreement not found.");
 
-        bool isTenant = await _db.Tenants.AnyAsync(t => t.Id == agr.TenantId && t.UserId == uid, ct);
         bool isOrgStaff = await _db.UserOrganisationMemberships.AnyAsync(m => m.OrganisationId == agr.OrganisationId && m.UserId == uid && m.IsActive, ct);
+        bool isTenant = await TenancyDomainService.IsTenancyActivatedForTenantUserAsync(_db, agr.TenancyId, uid, ct);
         if (!isTenant && !isOrgStaff && !_currentUser.IsPlatformAdmin)
-            throw new UnauthorizedAccessException("Not authorised to view this agreement.");
+            throw new UnauthorizedAccessException("Tenancy agreements in the portal are locked until an active tenancy is activated on your account.");
 
         var latest = agr.Versions.OrderByDescending(v => v.VersionNumber).FirstOrDefault();
         if (latest?.UploadedFileId.HasValue == true)
@@ -2280,10 +3225,10 @@ public class PropertiesAndTenancyController : ControllerBase
         var agr = await _db.Agreements.FirstOrDefaultAsync(a => a.Id == id, ct)
                   ?? throw new KeyNotFoundException("Agreement not found.");
 
-        bool isTenant = await _db.Tenants.AnyAsync(t => t.Id == agr.TenantId && t.UserId == uid, ct);
         bool isOrgStaff = await _db.UserOrganisationMemberships.AnyAsync(m => m.OrganisationId == agr.OrganisationId && m.UserId == uid && m.IsActive, ct);
+        bool isTenant = await TenancyDomainService.IsTenancyActivatedForTenantUserAsync(_db, agr.TenancyId, uid, ct);
         if (!isTenant && !isOrgStaff)
-            throw new UnauthorizedAccessException("Not authorised to acknowledge this agreement.");
+            throw new UnauthorizedAccessException("Confirming tenancy agreements is locked until an active tenancy is activated on your account.");
 
         _db.AgreementAcknowledgements.Add(new AgreementAcknowledgement
         {
@@ -2310,10 +3255,10 @@ public class PropertiesAndTenancyController : ControllerBase
             .FirstOrDefaultAsync(a => a.Id == id, ct)
             ?? throw new KeyNotFoundException("Agreement not found.");
 
-        bool isTenant = await _db.Tenants.AnyAsync(t => t.Id == agr.TenantId && t.UserId == uid, ct);
         bool isOrgStaff = await _db.UserOrganisationMemberships.AnyAsync(m => m.OrganisationId == agr.OrganisationId && m.UserId == uid && m.IsActive, ct);
+        bool isTenant = await TenancyDomainService.IsTenancyActivatedForTenantUserAsync(_db, agr.TenancyId, uid, ct);
         if (!isTenant && !isOrgStaff && !_currentUser.IsPlatformAdmin)
-            throw new UnauthorizedAccessException("Not authorised to download this agreement.");
+            throw new UnauthorizedAccessException("Tenancy agreements in the portal are locked until an active tenancy is activated on your account.");
 
         var latest = agr.Versions.OrderByDescending(v => v.VersionNumber).FirstOrDefault();
         var bytes = Encoding.UTF8.GetBytes(latest?.ContentBody ?? agr.Title);

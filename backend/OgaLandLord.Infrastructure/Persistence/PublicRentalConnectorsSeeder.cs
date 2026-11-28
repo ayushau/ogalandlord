@@ -71,18 +71,18 @@ public static class PublicRentalConnectorsSeeder
         new(
             Name: "PrivateProperty Nigeria Lettings",
             Code: "PRIVPROP-NG",
-            ConnectorType: ConnectorType.LicensedFeed,
+            ConnectorType: ConnectorType.ApprovedPortalApi,
             ImplementationKey: "PartnerJsonFeed",
-            EndpointUrl: "https://privateproperty.com.ng/property-for-rent",
+            EndpointUrl: "https://privateproperty.ng/property-for-rent",
             LicenseRef: "PRIVPROP-SYND-2026",
             Attribution: "PrivateProperty Nigeria — Residential Rentals",
             RetentionDays: 90,
             RateLimitPerMin: 45,
-            RealtimeVerified: false,
-            ExtractionMode: "PartnerJsonApi",
+            RealtimeVerified: true,
+            ExtractionMode: "ApprovedPortalFeed",
             SyncIntervalMinutes: 360,
             MaxRecordsPerSync: 35,
-            TargetStatesCsv: "Lagos, FCT, Rivers, Oyo, Edo, Delta",
+            TargetStatesCsv: "Lagos, FCT, Rivers, Oyo, Ogun, Edo, Delta",
             ExtractionEnabled: true),
         new(
             Name: "Jiji Nigeria Houses & Apartments for Rent",
@@ -228,7 +228,11 @@ public static class PublicRentalConnectorsSeeder
             return $"https://jiji.ng/houses-apartments-for-rent?query={encoded}";
 
         if (codeUpper == "PRIVPROP-NG" || (endpointOrFeedPath?.Contains("privateproperty", StringComparison.OrdinalIgnoreCase) == true))
-            return $"https://www.privateproperty.com.ng/property-for-rent?search={encoded}";
+        {
+            string areaTerm = Uri.EscapeDataString((neighbourhood ?? state ?? "lagos").Trim().ToLowerInvariant());
+            string bedStr = bedrooms > 0 ? bedrooms.ToString() : string.Empty;
+            return $"https://privateproperty.ng/property-for-rent?search={areaTerm}&auto=&bedroom={bedStr}&min_price=&max_price=&button=";
+        }
 
         if (codeUpper == "BUYLETLIVE-NG" || (endpointOrFeedPath?.Contains("buyletlive.com", StringComparison.OrdinalIgnoreCase) == true))
             return $"https://buyletlive.com/rent?search={encoded}";
@@ -319,6 +323,13 @@ public static class PublicRentalConnectorsSeeder
                 };
                 db.SourceConnectors.Add(conn);
                 existingConnectors.Add(conn);
+                changed = true;
+            }
+            else if (string.Equals(tpl.Code, "PRIVPROP-NG", StringComparison.OrdinalIgnoreCase) &&
+                     conn.EndpointOrFeedPath != null &&
+                     conn.EndpointOrFeedPath.Contains("privateproperty.com.ng", StringComparison.OrdinalIgnoreCase))
+            {
+                conn.EndpointOrFeedPath = "https://privateproperty.ng/property-for-rent";
                 changed = true;
             }
 

@@ -1,8 +1,11 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using OgaLandLord.Api.Infrastructure;
 using OgaLandLord.Application.Common;
 using OgaLandLord.Contracts.Common;
@@ -25,6 +28,7 @@ public class IdentityAndOrganisationController : ControllerBase
     private readonly IAuditService _audit;
     private readonly IEmailService _email;
     private readonly IFileStorageService _storage;
+    private readonly IConfiguration? _config;
 
     public IdentityAndOrganisationController(
         IAppDbContext db,
@@ -33,7 +37,8 @@ public class IdentityAndOrganisationController : ControllerBase
         ICurrentUserContext currentUser,
         IAuditService audit,
         IEmailService email,
-        IFileStorageService storage)
+        IFileStorageService storage,
+        IConfiguration? config = null)
     {
         _db = db;
         _hasher = hasher;
@@ -42,12 +47,32 @@ public class IdentityAndOrganisationController : ControllerBase
         _audit = audit;
         _email = email;
         _storage = storage;
+        _config = config;
     }
 
     private static string GenerateSixDigitOtp() =>
         RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
 
+    private static bool FixedTimeStringEquals(string left, string right)
+    {
+        byte[] a = Encoding.UTF8.GetBytes(left);
+        byte[] b = Encoding.UTF8.GetBytes(right);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
+    private bool MatchesStoredOtpCode(string? storedCodeOrHash, string candidateCode)
+    {
+        if (string.IsNullOrWhiteSpace(storedCodeOrHash) || string.IsNullOrWhiteSpace(candidateCode))
+            return false;
+
+        string trimmed = candidateCode.Trim();
+        string candidateHash = _tokens.ComputeSha256(trimmed);
+        return FixedTimeStringEquals(storedCodeOrHash, candidateHash) ||
+               FixedTimeStringEquals(storedCodeOrHash, trimmed);
+    }
+
     [AllowAnonymous]
+    [EnableRateLimiting("auth-strict")]
     [HttpPost("auth/register/send-otp")]
     public async Task<ActionResult<ApiEnvelope<object>>> SendRegistrationOtp([FromBody] SendRegistrationOtpRequest req, CancellationToken ct)
     {
@@ -108,6 +133,7 @@ public class IdentityAndOrganisationController : ControllerBase
     }
 
     [AllowAnonymous]
+    [EnableRateLimiting("auth-strict")]
     [HttpPost("auth/register/verify-otp")]
     public async Task<ActionResult<ApiEnvelope<object>>> VerifyRegistrationOtp([FromBody] VerifyRegistrationOtpRequest req, CancellationToken ct)
     {
@@ -129,7 +155,7 @@ public class IdentityAndOrganisationController : ControllerBase
         if (challenge.FailedAttempts >= 5)
             throw new InvalidOperationException("Too many incorrect attempts. Please request a new verification code.");
 
-        if (_tokens.ComputeSha256(code) != challenge.OtpCodeHash)
+        if (!FixedTimeStringEquals(_tokens.ComputeSha256(code), challenge.OtpCodeHash))
         {
             challenge.FailedAttempts += 1;
             await _db.SaveChangesAsync(ct);
@@ -149,14 +175,15 @@ public class IdentityAndOrganisationController : ControllerBase
             "Email verified. Please create your password to finish registering."));
     }
 
+    [EnableRateLimiting("auth-strict")]
     [HttpPost("auth/register")]
     public async Task<ActionResult<ApiEnvelope<AuthTokensDto>>> Register([FromBody] RegisterRequest req, CancellationToken ct)
     {
         var email = req.Email.Trim().ToLowerInvariant();
         var phone = req.PhoneNumber.Trim();
 
-        if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(req.Password) || req.Password.Length < 6)
-            throw new InvalidOperationException("Valid email and password (minimum 6 characters) are required.");
+        if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(req.Password) || req.Password.Length < 8)
+            throw new InvalidOperationException("Valid email and password (minimum 8 characters) are required.");
 
         if (req.ConfirmPassword is not null && req.Password != req.ConfirmPassword)
             throw new InvalidOperationException("Password and confirm password do not match.");
@@ -187,7 +214,7 @@ public class IdentityAndOrganisationController : ControllerBase
             PasswordHash = _hasher.HashPassword(req.Password),
             EmailVerified = true,
             EmailVerificationCode = null,
-            PhoneVerificationCode = phoneOtp,
+            PhoneVerificationCode = _tokens.ComputeSha256(phoneOtp),
             VerificationCodeExpiresAtUtc = DateTime.UtcNow.AddMinutes(30),
             LastLoginAtUtc = DateTime.UtcNow
         };
@@ -283,10 +310,10 @@ public class IdentityAndOrganisationController : ControllerBase
                 "Existing Tenant"),
 
             _ => (
-                "Welcome to OgaLandLord® — Start Smart AI House Hunting",
+                "Welcome to OgaLandLord® — Your Tenant Portal & AI House Hunting Are Ready",
                 "registration-welcome-prospective-tenant.html",
-                "/house-hunting",
-                "Prospective Tenant")
+                "/tenant",
+                "Tenant")
         };
 
         await _email.SendTemplatedEmailAsync(
@@ -307,16 +334,21 @@ public class IdentityAndOrganisationController : ControllerBase
     }
 
     [AllowAnonymous]
+    [EnableRateLimiting("auth-strict")]
     [HttpPost("auth/send-otp")]
     public async Task<ActionResult<ApiEnvelope<object>>> SendOtp([FromBody] SendOtpRequest req, CancellationToken ct)
     {
         var email = req.Email.Trim().ToLowerInvariant();
-        var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == email, ct)
-                   ?? throw new KeyNotFoundException("Account with this email was not found.");
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == email, ct);
+        if (user is null)
+        {
+            // Avoid account enumeration while keeping consistent client contract
+            return Ok(new ApiEnvelope<object>(true, new { EmailSent = true, SmtpStatus = "DispatchedIfRegistered" }, "If an account exists for that email, an OTP has been dispatched."));
+        }
 
         var profile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == user.Id, ct);
         string otp = GenerateSixDigitOtp();
-        user.EmailVerificationCode = otp;
+        user.EmailVerificationCode = _tokens.ComputeSha256(otp);
         user.VerificationCodeExpiresAtUtc = DateTime.UtcNow.AddMinutes(15);
         await _db.SaveChangesAsync(ct);
 
@@ -336,6 +368,7 @@ public class IdentityAndOrganisationController : ControllerBase
     }
 
     [AllowAnonymous]
+    [EnableRateLimiting("auth-strict")]
     [HttpPost("auth/forgot-password")]
     public async Task<ActionResult<ApiEnvelope<object>>> ForgotPassword([FromBody] ForgotPasswordRequest req, CancellationToken ct)
     {
@@ -349,9 +382,11 @@ public class IdentityAndOrganisationController : ControllerBase
             string resetCode = GenerateSixDigitOtp();
             user.PasswordResetToken = _tokens.ComputeSha256(resetCode);
             user.PasswordResetExpiresAtUtc = DateTime.UtcNow.AddMinutes(30);
+            user.PasswordResetFailedAttempts = 0;
             _audit.EnqueueAudit("User.PasswordResetRequested", nameof(User), user.Id.ToString(), null, user.Id);
             await _db.SaveChangesAsync(ct);
 
+            string webBase = (_config?["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173").TrimEnd('/');
             await _email.SendTemplatedEmailAsync(
                 user.Email,
                 "Reset Your OgaLandLord® Password",
@@ -362,7 +397,7 @@ public class IdentityAndOrganisationController : ControllerBase
                     ["RecipientEmail"] = user.Email,
                     ["ResetToken"] = resetCode,
                     ["ExpiryMinutes"] = "30",
-                    ["ActionUrl"] = $"http://127.0.0.1:5173/login?mode=reset&email={Uri.EscapeDataString(user.Email)}"
+                    ["ActionUrl"] = $"{webBase}/login?mode=reset&email={Uri.EscapeDataString(user.Email)}"
                 }, ct);
         }
 
@@ -370,28 +405,48 @@ public class IdentityAndOrganisationController : ControllerBase
     }
 
     [AllowAnonymous]
+    [EnableRateLimiting("auth-strict")]
     [HttpPost("auth/reset-password")]
     public async Task<ActionResult<ApiEnvelope<object>>> ResetPassword([FromBody] ResetPasswordRequest req, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(req.NewPassword) || req.NewPassword.Length < 6)
-            throw new InvalidOperationException("New password must be at least 6 characters.");
+        if (string.IsNullOrWhiteSpace(req.NewPassword) || req.NewPassword.Length < 8)
+            throw new InvalidOperationException("New password must be at least 8 characters.");
 
         var email = req.Email.Trim().ToLowerInvariant();
         var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == email, ct)
                    ?? throw new InvalidOperationException("Invalid or expired password reset code.");
 
-        string incomingHash = _tokens.ComputeSha256(req.ResetToken.Trim());
-        if (string.IsNullOrWhiteSpace(user.PasswordResetToken) ||
-            user.PasswordResetToken != incomingHash ||
+        if (user.PasswordResetFailedAttempts >= 5 ||
+            string.IsNullOrWhiteSpace(user.PasswordResetToken) ||
             !user.PasswordResetExpiresAtUtc.HasValue ||
             user.PasswordResetExpiresAtUtc.Value < DateTime.UtcNow)
         {
+            user.PasswordResetToken = null;
+            user.PasswordResetExpiresAtUtc = null;
+            await _db.SaveChangesAsync(ct);
+            throw new InvalidOperationException("Invalid or expired password reset code.");
+        }
+
+        string incomingHash = _tokens.ComputeSha256((req.ResetToken ?? string.Empty).Trim());
+        if (!FixedTimeStringEquals(incomingHash, user.PasswordResetToken))
+        {
+            user.PasswordResetFailedAttempts += 1;
+            if (user.PasswordResetFailedAttempts >= 5)
+            {
+                user.PasswordResetToken = null;
+                user.PasswordResetExpiresAtUtc = null;
+                _audit.LogSecurityEvent("PasswordResetBruteForceBlocked", "Warning", $"Invalidated password reset token after 5 failed attempts for {user.Email}.", user.Id);
+            }
+            await _db.SaveChangesAsync(ct);
             throw new InvalidOperationException("Invalid or expired password reset code.");
         }
 
         user.PasswordHash = _hasher.HashPassword(req.NewPassword);
         user.PasswordResetToken = null;
         user.PasswordResetExpiresAtUtc = null;
+        user.PasswordResetFailedAttempts = 0;
+        user.FailedLoginAttempts = 0;
+        user.LockedOutUntilUtc = null;
 
         // Revoke all prior refresh sessions on password change
         var sessions = await _db.UserSessions.Where(s => s.UserId == user.Id && !s.IsRevoked).ToListAsync(ct);
@@ -406,6 +461,7 @@ public class IdentityAndOrganisationController : ControllerBase
         await _db.SaveChangesAsync(ct);
 
         var profile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == user.Id, ct);
+        string webBase = (_config?["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173").TrimEnd('/');
         await _email.SendTemplatedEmailAsync(
             user.Email,
             "OgaLandLord® Security Confirmation — Password Changed",
@@ -415,7 +471,7 @@ public class IdentityAndOrganisationController : ControllerBase
                 ["RecipientName"] = profile is not null ? $"{profile.FirstName} {profile.LastName}" : user.Email,
                 ["RecipientEmail"] = user.Email,
                 ["ChangedAtUtc"] = DateTime.UtcNow.ToString("dd MMM yyyy HH:mm:ss"),
-                ["ActionUrl"] = "http://127.0.0.1:5173/login?mode=forgot"
+                ["ActionUrl"] = $"{webBase}/login?mode=forgot"
             }, ct);
 
         return Ok(new ApiEnvelope<object>(true, null, "Password successfully reset. Confirmation email sent."));
@@ -425,8 +481,8 @@ public class IdentityAndOrganisationController : ControllerBase
     [HttpPost("auth/change-password")]
     public async Task<ActionResult<ApiEnvelope<object>>> ChangePassword([FromBody] ChangePasswordRequest req, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(req.NewPassword) || req.NewPassword.Length < 6)
-            throw new InvalidOperationException("New password must be at least 6 characters.");
+        if (string.IsNullOrWhiteSpace(req.NewPassword) || req.NewPassword.Length < 8)
+            throw new InvalidOperationException("New password must be at least 8 characters.");
 
         var user = await _db.Users.FirstAsync(u => u.Id == _currentUser.UserId!.Value, ct);
         if (!_hasher.VerifyPassword(req.CurrentPassword, user.PasswordHash))
@@ -479,6 +535,7 @@ public class IdentityAndOrganisationController : ControllerBase
         "+2348091112233"
     };
 
+    [EnableRateLimiting("auth-strict")]
     [HttpPost("auth/login")]
     public async Task<ActionResult<ApiEnvelope<AuthTokensDto>>> Login([FromBody] LoginRequest req, CancellationToken ct)
     {
@@ -489,6 +546,18 @@ public class IdentityAndOrganisationController : ControllerBase
         bool isLiveMode = runtime?.IsLiveMode == true;
 
         var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == key || u.PhoneNumber == req.EmailOrPhone.Trim(), ct);
+
+        if (user is not null && user.LockedOutUntilUtc.HasValue && user.LockedOutUntilUtc.Value > DateTime.UtcNow)
+        {
+            _audit.LogSecurityEvent("LockedAccountLoginBlocked", "Warning", $"Blocked login attempt during active lockout for {user.Email}.", user.Id);
+            await _db.SaveChangesAsync(ct);
+            return StatusCode(423, new ApiEnvelope<AuthTokensDto>(
+                false,
+                null,
+                "Account temporarily locked due to multiple failed sign-in attempts. Please wait 15 minutes or reset your password.",
+                "ACCOUNT_LOCKED",
+                _currentUser.CorrelationId));
+        }
 
         if (isLiveMode && user is not null)
         {
@@ -511,6 +580,15 @@ public class IdentityAndOrganisationController : ControllerBase
 
         if (user is null || !_hasher.VerifyPassword(req.Password, user.PasswordHash))
         {
+            if (user is not null)
+            {
+                user.FailedLoginAttempts += 1;
+                if (user.FailedLoginAttempts >= 5)
+                {
+                    user.LockedOutUntilUtc = DateTime.UtcNow.AddMinutes(15);
+                    _audit.LogSecurityEvent("AccountLockedOut", "Warning", $"Locked account {user.Email} for 15 minutes after {user.FailedLoginAttempts} failed login attempts.", user.Id);
+                }
+            }
             _audit.LogSecurityEvent("FailedLogin", "Warning", $"Failed login attempt for {key}", user?.Id);
             await _db.SaveChangesAsync(ct);
             return Unauthorized(new ApiEnvelope<AuthTokensDto>(false, null, "Invalid credentials.", "INVALID_CREDENTIALS", _currentUser.CorrelationId));
@@ -519,12 +597,40 @@ public class IdentityAndOrganisationController : ControllerBase
         if (user.IsSuspended)
             return StatusCode(403, new ApiEnvelope<AuthTokensDto>(false, null, $"Account suspended: {user.SuspensionReason}", "ACCOUNT_SUSPENDED", _currentUser.CorrelationId));
 
-        if (user.MfaEnabled && !string.IsNullOrWhiteSpace(req.MfaCode) &&
-            req.MfaCode != "123456" && req.MfaCode != user.EmailVerificationCode)
+        if (user.MfaEnabled)
         {
-            return Unauthorized(new ApiEnvelope<AuthTokensDto>(false, null, "Invalid multi-factor authentication code.", "INVALID_MFA", _currentUser.CorrelationId));
+            string mfaInput = req.MfaCode?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(mfaInput))
+            {
+                _audit.LogSecurityEvent("MfaMissingBlocked", "Warning", $"MFA code omitted during login for {user.Email}.", user.Id);
+                await _db.SaveChangesAsync(ct);
+                return Unauthorized(new ApiEnvelope<AuthTokensDto>(false, null, "Multi-factor authentication code is required for this account.", "MFA_REQUIRED", _currentUser.CorrelationId));
+            }
+
+            bool allowDevSandboxMfa = !isLiveMode && (_config?.GetValue("Security:AllowSandboxTestCodesInDev", true) ?? true);
+            bool validDevMfa = allowDevSandboxMfa && FixedTimeStringEquals(mfaInput, "123456");
+            bool validIssuedOtp = (!user.VerificationCodeExpiresAtUtc.HasValue || user.VerificationCodeExpiresAtUtc.Value >= DateTime.UtcNow) &&
+                                  MatchesStoredOtpCode(user.EmailVerificationCode, mfaInput);
+
+            if (!validDevMfa && !validIssuedOtp)
+            {
+                user.FailedLoginAttempts += 1;
+                if (user.FailedLoginAttempts >= 5)
+                    user.LockedOutUntilUtc = DateTime.UtcNow.AddMinutes(15);
+                _audit.LogSecurityEvent("MfaFailed", "Warning", $"Invalid MFA code submitted for {user.Email}.", user.Id);
+                await _db.SaveChangesAsync(ct);
+                return Unauthorized(new ApiEnvelope<AuthTokensDto>(false, null, "Invalid or expired multi-factor authentication code.", "INVALID_MFA", _currentUser.CorrelationId));
+            }
+
+            if (validIssuedOtp)
+            {
+                user.EmailVerificationCode = null;
+                user.VerificationCodeExpiresAtUtc = null;
+            }
         }
 
+        user.FailedLoginAttempts = 0;
+        user.LockedOutUntilUtc = null;
         user.LastLoginAtUtc = DateTime.UtcNow;
 
         Guid? deviceId = null;
@@ -557,6 +663,7 @@ public class IdentityAndOrganisationController : ControllerBase
         return Ok(new ApiEnvelope<AuthTokensDto>(true, tokens, "Login successful.", null, _currentUser.CorrelationId));
     }
 
+    [EnableRateLimiting("auth-strict")]
     [HttpPost("auth/refresh")]
     public async Task<ActionResult<ApiEnvelope<AuthTokensDto>>> Refresh([FromBody] RefreshTokenRequest req, CancellationToken ct)
     {
@@ -608,25 +715,46 @@ public class IdentityAndOrganisationController : ControllerBase
     }
 
     [Authorize]
+    [EnableRateLimiting("auth-strict")]
     [HttpPost("auth/verify")]
     public async Task<ActionResult<ApiEnvelope<object>>> VerifyContact([FromBody] VerifyContactRequest req, CancellationToken ct)
     {
+        string code = req.Code?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(code))
+            throw new InvalidOperationException("Verification code is required.");
+
+        var runtime = await _db.PlatformRuntimeSettings.AsNoTracking()
+            .OrderByDescending(x => x.UpdatedAtUtc)
+            .FirstOrDefaultAsync(ct);
+        bool isLiveMode = runtime?.IsLiveMode == true;
+        bool allowDevSandboxCode = !isLiveMode && (_config?.GetValue("Security:AllowSandboxTestCodesInDev", true) ?? true);
+
         var user = await _db.Users.FirstAsync(u => u.Id == _currentUser.UserId!.Value, ct);
+        bool notExpired = !user.VerificationCodeExpiresAtUtc.HasValue || user.VerificationCodeExpiresAtUtc.Value >= DateTime.UtcNow;
+
         if (string.Equals(req.Channel, "email", StringComparison.OrdinalIgnoreCase))
         {
-            if (!string.IsNullOrWhiteSpace(user.EmailVerificationCode) &&
-                req.Code.Trim() != user.EmailVerificationCode &&
-                req.Code.Trim() != "246810")
-            {
-                throw new InvalidOperationException("Invalid email verification OTP.");
-            }
+            bool validDev = allowDevSandboxCode && FixedTimeStringEquals(code, "246810");
+            bool validStored = notExpired && MatchesStoredOtpCode(user.EmailVerificationCode, code);
+            if (!validDev && !validStored)
+                throw new InvalidOperationException("Invalid or expired email verification OTP.");
+
             user.EmailVerified = true;
             user.EmailVerificationCode = null;
         }
-        else
+        else if (string.Equals(req.Channel, "phone", StringComparison.OrdinalIgnoreCase))
         {
+            bool validDev = allowDevSandboxCode && FixedTimeStringEquals(code, "246810");
+            bool validStored = notExpired && MatchesStoredOtpCode(user.PhoneVerificationCode, code);
+            if (!validDev && !validStored)
+                throw new InvalidOperationException("Invalid or expired phone verification OTP.");
+
             user.PhoneVerified = true;
             user.PhoneVerificationCode = null;
+        }
+        else
+        {
+            throw new InvalidOperationException("Unsupported verification channel. Use 'email' or 'phone'.");
         }
 
         await _db.SaveChangesAsync(ct);
@@ -882,7 +1010,8 @@ public class IdentityAndOrganisationController : ControllerBase
             if (!roles.Contains(om.Role)) roles.Add(om.Role);
         }
 
-        bool hasTenancy = await _db.Tenants.AsNoTracking().AnyAsync(t => t.UserId == user.Id && t.PortalConsentAccepted, ct);
+        bool hasTenancy = await OgaLandLord.Application.Modules.Tenancies.TenancyDomainService
+            .UserHasActiveActivatedTenancyAsync(_db, user.Id, ct);
         if (hasTenancy && !roles.Contains(SystemRole.Tenant))
             roles.Add(SystemRole.Tenant);
 

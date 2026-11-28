@@ -9,6 +9,7 @@ using OgaLandLord.Contracts.Common;
 using OgaLandLord.Contracts.Modules;
 using OgaLandLord.Domain.Common;
 using OgaLandLord.Domain.Modules.Lookups;
+using OgaLandLord.Infrastructure.Secrets;
 
 namespace OgaLandLord.Api.Controllers;
 
@@ -20,6 +21,7 @@ public class LookupsAndLocationsController : ControllerBase
     private readonly ICurrentUserContext _currentUser;
     private readonly IAuditService _audit;
     private readonly IDistributedCache? _cache;
+    private readonly ISecretVaultService? _secretVault;
 
     private static readonly IReadOnlyList<(string Key, string Title, string Description)> SupportedCategories = new[]
     {
@@ -41,14 +43,39 @@ public class LookupsAndLocationsController : ControllerBase
         IAppDbContext db,
         ICurrentUserContext currentUser,
         IAuditService audit,
-        IDistributedCache? cache = null)
+        IDistributedCache? cache = null,
+        ISecretVaultService? secretVault = null)
     {
         _db = db;
         _currentUser = currentUser;
         _audit = audit;
         _cache = cache;
+        _secretVault = secretVault;
     }
 
+    public const string BootstrapLookupCacheKey = "lookups:bootstrap:v2";
+    private static readonly TimeSpan BootstrapCacheDuration = TimeSpan.FromHours(2);
+    private static readonly TimeSpan RuntimeSettingsCacheDuration = TimeSpan.FromMinutes(2);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Json, DateTimeOffset ExpiresAt)> LocalBootstrapFallbackCache = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (PlatformRuntimeSettings Settings, DateTimeOffset ExpiresAt)> LocalRuntimeSettingsCache = new();
+
+    public static void InvalidateRuntimeSettingsCache() => LocalRuntimeSettingsCache.Clear();
+
+    public static async Task InvalidateLookupBootstrapCacheAsync(IDistributedCache? cache, CancellationToken ct = default)
+    {
+        LocalBootstrapFallbackCache.Clear();
+        if (cache is not null)
+        {
+            try
+            {
+                await cache.RemoveAsync(BootstrapLookupCacheKey, ct);
+            }
+            catch
+            {
+                // Ignore transient Redis disconnect during eviction
+            }
+        }
+    }
     private void RequireAdmin()
     {
         if (!_currentUser.IsPlatformAdmin)
@@ -66,8 +93,8 @@ public class LookupsAndLocationsController : ControllerBase
         var settings = await GetOrSeedRuntimeSettingsAsync(ct);
         bool isLive = settings.IsLiveMode;
         bool hasLiveKeys = settings.ActivePaymentProvider.Equals("Flutterwave", StringComparison.OrdinalIgnoreCase)
-            ? !string.IsNullOrWhiteSpace(settings.FlutterwaveLiveSecretKey)
-            : !string.IsNullOrWhiteSpace(settings.PaystackLiveSecretKey);
+            ? HasConfiguredLiveSecret(settings.FlutterwaveLiveSecretKey, GoogleSecretCatalog.FlutterwaveLiveSecretKey)
+            : HasConfiguredLiveSecret(settings.PaystackLiveSecretKey, GoogleSecretCatalog.PaystackLiveSecretKey);
 
         return Ok(new ApiEnvelope<object>(true, new
         {
@@ -80,8 +107,73 @@ public class LookupsAndLocationsController : ControllerBase
             PaystackPublicKey = isLive ? settings.PaystackLivePublicKey : null,
             FlutterwavePublicKey = isLive ? settings.FlutterwaveLivePublicKey : null,
             LivePaymentKeysConfigured = hasLiveKeys,
-            PaymentCallbackUrl = settings.PaymentCallbackUrl
+            PaymentCallbackUrl = settings.PaymentCallbackUrl,
+            GooglePlayStoreUrl = settings.GooglePlayStoreUrl,
+            AppleAppStoreUrl = settings.AppleAppStoreUrl
         }));
+    }
+
+    [AllowAnonymous]
+    [HttpGet("public/assets/android-mascot.png")]
+    public IActionResult GetAndroidMascotPng()
+    {
+        Response.Headers.CacheControl = "public, max-age=604800, immutable";
+        return File(OgaLandLord.Infrastructure.Services.SmtpTemplatedEmailService.AndroidMascotPngBytes, "image/png");
+    }
+
+    [AllowAnonymous]
+    [HttpGet("public/assets/apple-logo.png")]
+    public IActionResult GetAppleLogoPng()
+    {
+        Response.Headers.CacheControl = "public, max-age=604800, immutable";
+        return File(OgaLandLord.Infrastructure.Services.SmtpTemplatedEmailService.AppleLogoPngBytes, "image/png");
+    }
+
+    [Authorize]
+    [HttpGet("admin/secrets/status")]
+    public async Task<ActionResult<ApiEnvelope<GoogleSecretManagerHealthDto>>> AdminGetSecretManagerStatus(CancellationToken ct)
+    {
+        RequireAdmin();
+        if (_secretVault is null)
+        {
+            return Ok(new ApiEnvelope<GoogleSecretManagerHealthDto>(true, new GoogleSecretManagerHealthDto(
+                Enabled: false,
+                ProjectId: "oga-landlord-515908",
+                ServiceAccountEmail: null,
+                Connected: false,
+                HasIamAccess: false,
+                StatusMessage: "Secret vault service is not registered in this host.",
+                RequiredIamRemediation: null,
+                Secrets: Array.Empty<SecretItemStatusDto>())));
+        }
+
+        var health = await _secretVault.InspectHealthAsync(ct);
+        return Ok(new ApiEnvelope<GoogleSecretManagerHealthDto>(true, health));
+    }
+
+    [Authorize]
+    [HttpPost("admin/secrets/sync")]
+    public async Task<ActionResult<ApiEnvelope<SecretMigrationResultDto>>> AdminSyncSecretsToGoogleSecretManager(CancellationToken ct)
+    {
+        RequireAdmin();
+        if (_secretVault is null)
+            throw new InvalidOperationException("Google Secret Manager vault service is not configured.");
+
+        var result = await _secretVault.SyncLocalSecretsToGoogleSecretManagerAsync(scrubLocalDevelopmentFiles: true, ct);
+        if (result.Succeeded)
+        {
+            _audit.EnqueueAudit(
+                "Platform.SecretsSyncedToGoogleSecretManager",
+                "GoogleSecretManager",
+                result.ProjectId,
+                null,
+                _currentUser.UserId,
+                new { summary = $"Synced {result.UploadedOrVerifiedCount} secret(s) to Google Secret Manager ({result.ProjectId})" });
+            await _db.SaveChangesAsync(ct);
+            InvalidateRuntimeSettingsCache();
+        }
+
+        return Ok(new ApiEnvelope<SecretMigrationResultDto>(result.Succeeded, result, result.Message));
     }
 
     [Authorize]
@@ -111,6 +203,7 @@ public class LookupsAndLocationsController : ControllerBase
         _audit.EnqueueAudit("Platform.EnvironmentSwitched", nameof(PlatformRuntimeSettings), s.Id.ToString(), null, _currentUser.UserId,
             new { summary = $"Switched platform environment mode to {targetMode.ToUpperInvariant()}" });
         await _db.SaveChangesAsync(ct);
+        InvalidateRuntimeSettingsCache();
 
         return Ok(new ApiEnvelope<object>(true, MapAdminRuntimeDto(s),
             targetMode == "Live"
@@ -137,33 +230,92 @@ public class LookupsAndLocationsController : ControllerBase
         if (req.PaystackLivePublicKey is not null)
             s.PaystackLivePublicKey = string.IsNullOrWhiteSpace(req.PaystackLivePublicKey) ? null : req.PaystackLivePublicKey.Trim();
         if (!string.IsNullOrWhiteSpace(req.PaystackLiveSecretKey) && !req.PaystackLiveSecretKey.Contains('•'))
-            s.PaystackLiveSecretKey = req.PaystackLiveSecretKey.Trim();
+            s.PaystackLiveSecretKey = await VaultOrFallbackSecretAsync(GoogleSecretCatalog.PaystackLiveSecretKey, req.PaystackLiveSecretKey.Trim(), ct);
 
         if (req.FlutterwaveLivePublicKey is not null)
             s.FlutterwaveLivePublicKey = string.IsNullOrWhiteSpace(req.FlutterwaveLivePublicKey) ? null : req.FlutterwaveLivePublicKey.Trim();
         if (!string.IsNullOrWhiteSpace(req.FlutterwaveLiveSecretKey) && !req.FlutterwaveLiveSecretKey.Contains('•'))
-            s.FlutterwaveLiveSecretKey = req.FlutterwaveLiveSecretKey.Trim();
+            s.FlutterwaveLiveSecretKey = await VaultOrFallbackSecretAsync(GoogleSecretCatalog.FlutterwaveLiveSecretKey, req.FlutterwaveLiveSecretKey.Trim(), ct);
         if (!string.IsNullOrWhiteSpace(req.FlutterwaveLiveWebhookHash) && !req.FlutterwaveLiveWebhookHash.Contains('•'))
-            s.FlutterwaveLiveWebhookHash = req.FlutterwaveLiveWebhookHash.Trim();
+            s.FlutterwaveLiveWebhookHash = await VaultOrFallbackSecretAsync(GoogleSecretCatalog.FlutterwaveLiveWebhookHash, req.FlutterwaveLiveWebhookHash.Trim(), ct);
 
         if (!string.IsNullOrWhiteSpace(req.PaymentCallbackUrl))
             s.PaymentCallbackUrl = req.PaymentCallbackUrl.Trim();
+
+        if (!string.IsNullOrWhiteSpace(req.GooglePlayStoreUrl))
+            s.GooglePlayStoreUrl = req.GooglePlayStoreUrl.Trim();
+
+        if (!string.IsNullOrWhiteSpace(req.AppleAppStoreUrl))
+            s.AppleAppStoreUrl = req.AppleAppStoreUrl.Trim();
 
         s.UpdatedByUserId = _currentUser.UserId;
 
         _audit.EnqueueAudit("Platform.RuntimeSettingsUpdated", nameof(PlatformRuntimeSettings), s.Id.ToString(), null, _currentUser.UserId,
             new { summary = $"Updated runtime & live payment settings (Mode: {s.EnvironmentMode}, Provider: {s.ActivePaymentProvider})" });
         await _db.SaveChangesAsync(ct);
+        InvalidateRuntimeSettingsCache();
 
         return Ok(new ApiEnvelope<object>(true, MapAdminRuntimeDto(s),
             $"Saved environment & payment settings (Active Mode: {s.EnvironmentMode})."));
     }
 
+    [Authorize]
+    [HttpPut("admin/mobile-app-links")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AdminUpdateMobileAppLinks(
+        [FromBody] UpdateMobileAppLinksRequest req,
+        CancellationToken ct)
+    {
+        RequireAdmin();
+        if (string.IsNullOrWhiteSpace(req.GooglePlayStoreUrl) ||
+            !(req.GooglePlayStoreUrl.Trim().StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+              req.GooglePlayStoreUrl.Trim().StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new InvalidOperationException("Please provide a valid http(s) Google Play Store URL.");
+        }
+
+        if (string.IsNullOrWhiteSpace(req.AppleAppStoreUrl) ||
+            !(req.AppleAppStoreUrl.Trim().StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+              req.AppleAppStoreUrl.Trim().StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new InvalidOperationException("Please provide a valid http(s) Apple App Store URL.");
+        }
+
+        var s = await GetOrSeedRuntimeSettingsAsync(ct, asTracking: true);
+        s.GooglePlayStoreUrl = req.GooglePlayStoreUrl.Trim();
+        s.AppleAppStoreUrl = req.AppleAppStoreUrl.Trim();
+        s.UpdatedByUserId = _currentUser.UserId;
+
+        _audit.EnqueueAudit(
+            "Platform.MobileAppLinksUpdated",
+            nameof(PlatformRuntimeSettings),
+            s.Id.ToString(),
+            null,
+            _currentUser.UserId,
+            new { summary = "Updated Google Play Store and Apple App Store installation links for emails & portals" });
+
+        await _db.SaveChangesAsync(ct);
+        InvalidateRuntimeSettingsCache();
+
+        return Ok(new ApiEnvelope<object>(true, MapAdminRuntimeDto(s),
+            "Saved Google Play Store and Apple App Store installation links. All outgoing emails now use these URLs."));
+    }
+
     private async Task<PlatformRuntimeSettings> GetOrSeedRuntimeSettingsAsync(CancellationToken ct, bool asTracking = false)
     {
+        bool isRelational = _db is not DbContext ef || ef.Database.IsRelational();
+        if (!asTracking && isRelational && LocalRuntimeSettingsCache.TryGetValue("pg", out var cachedRt) && cachedRt.ExpiresAt > DateTimeOffset.UtcNow)
+        {
+            return cachedRt.Settings;
+        }
+
         var query = asTracking ? _db.PlatformRuntimeSettings.AsQueryable() : _db.PlatformRuntimeSettings.AsNoTracking();
         var existing = await query.OrderByDescending(x => x.UpdatedAtUtc).FirstOrDefaultAsync(ct);
-        if (existing is not null) return existing;
+        if (existing is not null)
+        {
+            if (!asTracking && isRelational)
+                LocalRuntimeSettingsCache["pg"] = (existing, DateTimeOffset.UtcNow.Add(RuntimeSettingsCacheDuration));
+            return existing;
+        }
 
         var seeded = new PlatformRuntimeSettings
         {
@@ -176,15 +328,41 @@ public class LookupsAndLocationsController : ControllerBase
         return seeded;
     }
 
-    private static object MapAdminRuntimeDto(PlatformRuntimeSettings s)
+    private async Task<string> VaultOrFallbackSecretAsync(string secretId, string rawSecret, CancellationToken ct)
     {
-        static string? MaskSecret(string? raw)
+        if (_secretVault is { IsEnabled: true })
         {
-            if (string.IsNullOrWhiteSpace(raw)) return null;
-            var t = raw.Trim();
-            if (t.Length <= 8) return "••••••••";
-            return $"{t[..6]}••••••••{t[^4..]}";
+            await _secretVault.SetSecretAsync(secretId, rawSecret, ct);
+            return GoogleSecretManagerVaultService.BuildVaultReference(_secretVault.ProjectId, secretId, rawSecret);
         }
+
+        return rawSecret;
+    }
+
+    private bool HasConfiguredLiveSecret(string? dbValueOrRef, string secretId)
+    {
+        if (GoogleSecretManagerVaultService.IsVaultReference(dbValueOrRef))
+            return !string.IsNullOrWhiteSpace(_secretVault?.GetCachedOrConfiguredSecret(secretId));
+        if (!string.IsNullOrWhiteSpace(dbValueOrRef))
+            return true;
+        return !string.IsNullOrWhiteSpace(_secretVault?.GetCachedOrConfiguredSecret(secretId));
+    }
+
+    private object MapAdminRuntimeDto(PlatformRuntimeSettings s)
+    {
+        string? ResolveMasked(string? dbValOrRef, string secretId)
+        {
+            if (!string.IsNullOrWhiteSpace(dbValOrRef))
+                return GoogleSecretManagerVaultService.MaskSecretPreview(dbValOrRef);
+            var fromVault = _secretVault?.GetCachedOrConfiguredSecret(secretId);
+            return !string.IsNullOrWhiteSpace(fromVault)
+                ? GoogleSecretManagerVaultService.MaskSecretPreview(fromVault)
+                : null;
+        }
+
+        bool hasPsk = HasConfiguredLiveSecret(s.PaystackLiveSecretKey, GoogleSecretCatalog.PaystackLiveSecretKey);
+        bool hasFlw = HasConfiguredLiveSecret(s.FlutterwaveLiveSecretKey, GoogleSecretCatalog.FlutterwaveLiveSecretKey);
+        bool hasFlwHash = HasConfiguredLiveSecret(s.FlutterwaveLiveWebhookHash, GoogleSecretCatalog.FlutterwaveLiveWebhookHash);
 
         return new
         {
@@ -192,15 +370,19 @@ public class LookupsAndLocationsController : ControllerBase
             EnvironmentMode = s.IsLiveMode ? "Live" : "Development",
             IsLiveMode = s.IsLiveMode,
             s.ActivePaymentProvider,
+            SecretStorageBackend = _secretVault is { IsEnabled: true } ? "GoogleSecretManager" : "LocalConfiguration",
+            SecretManagerProjectId = _secretVault?.ProjectId ?? "oga-landlord-515908",
             s.PaystackLivePublicKey,
-            HasPaystackLiveSecretKey = !string.IsNullOrWhiteSpace(s.PaystackLiveSecretKey),
-            MaskedPaystackLiveSecretKey = MaskSecret(s.PaystackLiveSecretKey),
+            HasPaystackLiveSecretKey = hasPsk,
+            MaskedPaystackLiveSecretKey = ResolveMasked(s.PaystackLiveSecretKey, GoogleSecretCatalog.PaystackLiveSecretKey),
             s.FlutterwaveLivePublicKey,
-            HasFlutterwaveLiveSecretKey = !string.IsNullOrWhiteSpace(s.FlutterwaveLiveSecretKey),
-            MaskedFlutterwaveLiveSecretKey = MaskSecret(s.FlutterwaveLiveSecretKey),
-            HasFlutterwaveWebhookHash = !string.IsNullOrWhiteSpace(s.FlutterwaveLiveWebhookHash),
-            MaskedFlutterwaveWebhookHash = MaskSecret(s.FlutterwaveLiveWebhookHash),
+            HasFlutterwaveLiveSecretKey = hasFlw,
+            MaskedFlutterwaveLiveSecretKey = ResolveMasked(s.FlutterwaveLiveSecretKey, GoogleSecretCatalog.FlutterwaveLiveSecretKey),
+            HasFlutterwaveWebhookHash = hasFlwHash,
+            MaskedFlutterwaveWebhookHash = ResolveMasked(s.FlutterwaveLiveWebhookHash, GoogleSecretCatalog.FlutterwaveLiveWebhookHash),
             s.PaymentCallbackUrl,
+            s.GooglePlayStoreUrl,
+            s.AppleAppStoreUrl,
             s.UpdatedAtUtc
         };
     }
@@ -211,8 +393,34 @@ public class LookupsAndLocationsController : ControllerBase
 
     [AllowAnonymous]
     [HttpGet("lookups/bootstrap")]
-    public async Task<ActionResult<ApiEnvelope<object>>> GetLookupBootstrap(CancellationToken ct)
+    public async Task<IActionResult> GetLookupBootstrap(CancellationToken ct)
     {
+        string dbScopeKey = $"{BootstrapLookupCacheKey}:{(_db is DbContext ef && !ef.Database.IsRelational() ? _db.GetHashCode().ToString() : "pg")}";
+        bool useSharedDistributedCache = _cache is not null && (_db is not DbContext efCheck || efCheck.Database.IsRelational());
+
+        // L1 in-process fast-path check first (zero network/serialization overhead)
+        if (LocalBootstrapFallbackCache.TryGetValue(dbScopeKey, out var l1Hit) && l1Hit.ExpiresAt > DateTimeOffset.UtcNow)
+        {
+            return Content(l1Hit.Json, "application/json; charset=utf-8");
+        }
+
+        if (useSharedDistributedCache)
+        {
+            try
+            {
+                string? cachedJson = await _cache!.GetStringAsync(BootstrapLookupCacheKey, ct);
+                if (!string.IsNullOrWhiteSpace(cachedJson))
+                {
+                    LocalBootstrapFallbackCache[dbScopeKey] = (cachedJson, DateTimeOffset.UtcNow.AddMinutes(15));
+                    return Content(cachedJson, "application/json; charset=utf-8");
+                }
+            }
+            catch
+            {
+                // Fall back to DB if distributed cache is unreachable
+            }
+        }
+
         var states = await _db.NigeriaStates.AsNoTracking()
             .Where(s => s.IsActive)
             .OrderBy(s => s.Name)
@@ -280,16 +488,40 @@ public class LookupsAndLocationsController : ControllerBase
                 NeighbourhoodCount = mappedNeighbourhoods.Count,
                 Neighbourhoods = mappedNeighbourhoods
             };
-        });
+        }).ToList();
 
-        return Ok(new ApiEnvelope<object>(true, new
+        var envelope = new ApiEnvelope<object>(true, new
         {
             TotalStates = states.Count,
             TotalLgas = lgas.Count,
             TotalNeighbourhoods = neighbourhoods.Count,
             States = statePayload,
             Lookups = lookupsByCategory
-        }));
+        });
+
+        string serialized = System.Text.Json.JsonSerializer.Serialize(envelope, new System.Text.Json.JsonSerializerOptions
+        {
+            PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase
+        });
+
+        LocalBootstrapFallbackCache[dbScopeKey] = (serialized, DateTimeOffset.UtcNow.Add(BootstrapCacheDuration));
+        if (useSharedDistributedCache)
+        {
+            try
+            {
+                await _cache!.SetStringAsync(
+                    BootstrapLookupCacheKey,
+                    serialized,
+                    new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = BootstrapCacheDuration },
+                    ct);
+            }
+            catch
+            {
+                // L1 cache already populated above
+            }
+        }
+
+        return Content(serialized, "application/json; charset=utf-8");
     }
 
     [AllowAnonymous]
@@ -505,6 +737,7 @@ public class LookupsAndLocationsController : ControllerBase
             new { summary = $"Added '{item.Label}' to {item.Category} lookup table" });
         await _db.SaveChangesAsync(ct);
         await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+        await InvalidateLookupBootstrapCacheAsync(_cache, ct);
 
         return Ok(new ApiEnvelope<object>(true, item, $"Added '{item.Label}' to {item.Category}."));
     }
@@ -545,6 +778,7 @@ public class LookupsAndLocationsController : ControllerBase
             new { summary = $"Updated lookup option '{item.Label}' ({item.Category})" });
         await _db.SaveChangesAsync(ct);
         await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+        await InvalidateLookupBootstrapCacheAsync(_cache, ct);
 
         return Ok(new ApiEnvelope<object>(true, item, $"Updated '{item.Label}'."));
     }
@@ -563,6 +797,7 @@ public class LookupsAndLocationsController : ControllerBase
             new { summary = $"{(item.IsActive ? "Enabled" : "Disabled")} lookup option '{item.Label}' ({item.Category})" });
         await _db.SaveChangesAsync(ct);
         await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+        await InvalidateLookupBootstrapCacheAsync(_cache, ct);
 
         return Ok(new ApiEnvelope<object>(true, item, $"'{item.Label}' is now {(item.IsActive ? "active" : "disabled")}."));
     }
@@ -663,6 +898,7 @@ public class LookupsAndLocationsController : ControllerBase
         _audit.EnqueueAudit("NigeriaState.Created", nameof(NigeriaState), state.Id.ToString(), null, _currentUser.UserId,
             new { summary = $"Added state '{state.Name}' ({state.Code})" });
         await _db.SaveChangesAsync(ct);
+        await InvalidateLookupBootstrapCacheAsync(_cache, ct);
 
         return Ok(new ApiEnvelope<object>(true, state, $"State '{state.Name}' added."));
     }
@@ -701,6 +937,7 @@ public class LookupsAndLocationsController : ControllerBase
             new { summary = $"Updated state '{state.Name}' ({state.Code})" });
         await _db.SaveChangesAsync(ct);
         await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+        await InvalidateLookupBootstrapCacheAsync(_cache, ct);
 
         return Ok(new ApiEnvelope<object>(true, state, $"State '{state.Name}' updated."));
     }
@@ -718,6 +955,7 @@ public class LookupsAndLocationsController : ControllerBase
         _audit.EnqueueAudit(state.IsActive ? "NigeriaState.Enabled" : "NigeriaState.Disabled", nameof(NigeriaState), state.Id.ToString(), null, _currentUser.UserId,
             new { summary = $"{(state.IsActive ? "Enabled" : "Disabled")} state '{state.Name}'" });
         await _db.SaveChangesAsync(ct);
+        await InvalidateLookupBootstrapCacheAsync(_cache, ct);
 
         return Ok(new ApiEnvelope<object>(true, state, $"State '{state.Name}' is now {(state.IsActive ? "active" : "disabled")}."));
     }
@@ -821,6 +1059,7 @@ public class LookupsAndLocationsController : ControllerBase
         _audit.EnqueueAudit("NigeriaLga.Created", nameof(NigeriaLga), lga.Id.ToString(), null, _currentUser.UserId,
             new { summary = $"Mapped LGA '{lga.Name}' under {state.Name}" });
         await _db.SaveChangesAsync(ct);
+        await InvalidateLookupBootstrapCacheAsync(_cache, ct);
 
         return Ok(new ApiEnvelope<object>(true, lga, $"Added LGA '{lga.Name}' under {state.Name}."));
     }
@@ -853,6 +1092,7 @@ public class LookupsAndLocationsController : ControllerBase
         _audit.EnqueueAudit("NigeriaLga.Updated", nameof(NigeriaLga), lga.Id.ToString(), null, _currentUser.UserId,
             new { summary = $"Updated LGA '{lga.Name}' ({state.Name})" });
         await _db.SaveChangesAsync(ct);
+        await InvalidateLookupBootstrapCacheAsync(_cache, ct);
 
         return Ok(new ApiEnvelope<object>(true, lga, $"Updated LGA '{lga.Name}'."));
     }
@@ -870,6 +1110,7 @@ public class LookupsAndLocationsController : ControllerBase
         _audit.EnqueueAudit(lga.IsActive ? "NigeriaLga.Enabled" : "NigeriaLga.Disabled", nameof(NigeriaLga), lga.Id.ToString(), null, _currentUser.UserId,
             new { summary = $"{(lga.IsActive ? "Enabled" : "Disabled")} LGA '{lga.Name}' ({lga.StateName})" });
         await _db.SaveChangesAsync(ct);
+        await InvalidateLookupBootstrapCacheAsync(_cache, ct);
 
         return Ok(new ApiEnvelope<object>(true, lga, $"LGA '{lga.Name}' is now {(lga.IsActive ? "active" : "disabled")}."));
     }
@@ -1093,6 +1334,7 @@ public class LookupsAndLocationsController : ControllerBase
 
         await _db.SaveChangesAsync(ct);
         await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+        await InvalidateLookupBootstrapCacheAsync(_cache, ct);
 
         string msg = skipped.Count > 0
             ? $"Added {created.Count} neighbourhood(s) to {state.Name} ({skipped.Count} already existed and were skipped: {string.Join(", ", skipped)})."
@@ -1155,6 +1397,7 @@ public class LookupsAndLocationsController : ControllerBase
 
         await _db.SaveChangesAsync(ct);
         await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+        await InvalidateLookupBootstrapCacheAsync(_cache, ct);
 
         return Ok(new ApiEnvelope<object>(true, MapNeighbourhoodDto(entity), $"Updated neighbourhood '{entity.Name}' ({state.Name})."));
     }
@@ -1182,6 +1425,7 @@ public class LookupsAndLocationsController : ControllerBase
 
         await _db.SaveChangesAsync(ct);
         await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+        await InvalidateLookupBootstrapCacheAsync(_cache, ct);
 
         return Ok(new ApiEnvelope<object>(true, new { Id = id, Name = removedName, StateName = stateName },
             $"Removed neighbourhood '{removedName}' from {stateName}."));
@@ -1210,6 +1454,7 @@ public class LookupsAndLocationsController : ControllerBase
 
         await _db.SaveChangesAsync(ct);
         await HouseHuntingDiscoveryService.InvalidateParserTokensCacheAsync(_cache, ct);
+        await InvalidateLookupBootstrapCacheAsync(_cache, ct);
 
         return Ok(new ApiEnvelope<object>(true, MapNeighbourhoodDto(entity),
             $"Neighbourhood '{entity.Name}' ({entity.StateName}) is now {(entity.IsActive ? "active" : "disabled")}."));

@@ -1,0 +1,23 @@
+# Prevent local secrets, service-account keys, build outputs, and VCS metadata from entering Docker contexts
+.git
+.gitignore
+.vs
+.vscode
+.idea
+.env
+.env.*
+!.env.example
+**/bin/
+**/obj/
+**/TestResults/
+**/node_modules/
+**/dist/
+**/Credentials/*.json
+**/appsettings.Development.json
+**/appsettings.Local.json
+**/appsettings.Production.json
+*.pfx
+*.pem
+*.key
+*.p12
+*.log

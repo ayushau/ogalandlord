@@ -67,7 +67,7 @@ const FEATURE_MENU_MODULES = [
     items: [
       'Direct apartment rent-out & invitation onboarding',
       'Ongoing & expired tenancy tracking + renewals',
-      'Upload signed PDF/Word agreements + AI clause guide',
+      'Upload signed PDF/Word agreements & shared documents',
     ],
   },
   {
@@ -109,9 +109,7 @@ export const PublicNavbar: React.FC = () => {
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
 
   const isLandlordOrStaff = Boolean(user && user.organisations.length > 0);
-  const hasTenancyAccess = Boolean(
-    user && (user.hasActiveTenancy || user.globalRoles?.includes('Tenant' as any))
-  );
+  const showTenantPortal = Boolean(user && !isLandlordOrStaff);
 
   useEffect(() => {
     setFeaturesOpen(false);
@@ -226,20 +224,14 @@ export const PublicNavbar: React.FC = () => {
                     <LayoutDashboard className="w-4 h-4" /> Landlord Portal
                   </Link>
                 )}
-                {hasTenancyAccess && (
+                {showTenantPortal && (
                   <Link
                     to="/tenant"
-                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-[#E2E7E4] text-sm font-semibold text-[#16845B] hover:bg-[#E9F6EE] transition-colors whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#16845B] hover:bg-[#116B49] text-white text-sm font-semibold transition-colors whitespace-nowrap"
                   >
                     <Users className="w-4 h-4" /> Tenant Portal
                   </Link>
                 )}
-                <Link
-                  to="/house-hunting"
-                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#16845B] hover:bg-[#116B49] text-white text-sm font-semibold transition-colors whitespace-nowrap"
-                >
-                  <Compass className="w-4 h-4" /> House Hunting
-                </Link>
 
                 {/* Top-Right User Profile Menu with Sign Out */}
                 <div ref={profileMenuRef} className="relative">
@@ -286,7 +278,7 @@ export const PublicNavbar: React.FC = () => {
                             <span>Landlord Portal</span>
                           </Link>
                         )}
-                        {hasTenancyAccess && (
+                        {showTenantPortal && (
                           <Link
                             to="/tenant"
                             onClick={() => setProfileOpen(false)}
@@ -296,14 +288,6 @@ export const PublicNavbar: React.FC = () => {
                             <span>Tenant Portal</span>
                           </Link>
                         )}
-                        <Link
-                          to="/house-hunting"
-                          onClick={() => setProfileOpen(false)}
-                          className="flex items-center gap-2.5 px-4 py-2 font-semibold text-[#17211D] hover:bg-[#F6F7F3]"
-                        >
-                          <Compass className="w-3.5 h-3.5 text-[#16845B]" />
-                          <span>AI House Hunting</span>
-                        </Link>
                       </div>
 
                       <div className="pt-1 mt-1 border-t border-[#F0F3F1] px-2">
@@ -515,22 +499,15 @@ export const PublicNavbar: React.FC = () => {
                     Landlord Portal
                   </Link>
                 )}
-                {hasTenancyAccess && (
+                {showTenantPortal && (
                   <Link
                     to="/tenant"
                     onClick={() => setMobileOpen(false)}
-                    className="w-full py-2.5 px-4 rounded-xl border border-[#E2E7E4] text-center text-sm font-semibold text-[#16845B]"
+                    className="w-full py-2.5 px-4 rounded-xl bg-[#16845B] text-white text-center text-sm font-semibold"
                   >
                     Tenant Portal
                   </Link>
                 )}
-                <Link
-                  to="/house-hunting"
-                  onClick={() => setMobileOpen(false)}
-                  className="w-full py-2.5 px-4 rounded-xl bg-[#16845B] text-white text-center text-sm font-semibold"
-                >
-                  House Hunting
-                </Link>
                 <div className="rounded-xl bg-[#F6F7F3] border border-[#E2E7E4] p-3 flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-[#17211D] truncate">

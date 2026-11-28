@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Mail;
+using System.Net.Mime;
 using System.Text;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using OgaLandLord.Application.Common;
@@ -26,13 +28,34 @@ public class MailSettingsOptions
 
 public class SmtpTemplatedEmailService : IEmailService
 {
+    public const string DefaultGooglePlayStoreUrl = "https://play.google.com/store/apps/details?id=ng.ogalandlord.app";
+    public const string DefaultAppleAppStoreUrl = "https://apps.apple.com/app/ogalandlord/id6730000000";
+
+    public const string AndroidMascotContentId = "ogl-android-mascot";
+    public const string AppleLogoContentId = "ogl-apple-logo";
+
+    // Crisp 72x72 (3x Retina for 24x24 email badge) transparent PNGs for Android Robot Mascot (#3DDC84) & Apple Logo (#FFFFFF)
+    public const string AndroidMascotPngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAEgAAABICAYAAABV7bNHAAACe0lEQVR42u2bP2rDMBTGfQQXOrSbKYFAoRAKhVAIaO6UqUsX073F0KV0KBpK1xzBB+jgsWOW7u4BCjmCjqBaRS6OkO3EiWTJ+QQfWfwk+Zf3nv46CFBQUHwos5+3sFBSiPTYByL7ELoIKC/EpZIe2k8q7ecuAuIVsUKRxbYj2eZ/H1wElCmQ8p68VyhzNQcxpaPUQrtU473u5SDZ2bnSWaGJwfYmmvbmro9m1kLNi9DaV6jJREukokGFVpdQkyAWGi9Y8z75DPE+tDSQUp37F79xoVUDlDoJm7gmjFNfZ9YrxRvyDmB0XpUr4MIg8HP5MZH/NtsDGK7JOZnJUdIWpNgAnFIx4AwVkm6kufp84pcfD/z6+3VrEMJG2Io6bE5GTQJaG6nO7m/40cn4T8ejCz79et4YjnhW2JT2oi51hPMNDlU9p3y5UqPH+caAxLOqvcaTqE+A1kYtERrqC2q8oFZV7ysl6lRHNa8T8+ls2vaCtVIBi7q8TdiaWe5/kj1/v+Pjl9u6RNsoYSNsRR0NST7zLrwsi7kOJ+oRTqnIZUDEAUAEgDwGFFY2vfqSnyv74EBOT4ncCFvKnb5Ik6Rpz9L1aSH7nBoLwZoJIKsuFF3LQXLBzIxPKFuG76XDgJZWpgNt+zoOA7Kzj6Q5YhkCIApAAARAAARAAARAAARAAARAAARAAARAhwwI+0HYUcSetPlLDhucajh3cGjtVKPrzTLLcv+mWYNbG7/Z4c1dxcrnmVRz415V2nAIuKlt4vNlctL1ssEutgAEQAAEQAAEQAAEQAAEQAA0aEAtnycwk7a+fX3Iuqy+d7H1DVJUWaHTbbY8d7FFQUFxuvwCrnHcyiUa2XkAAAAASUVORK5CYII=";
+
+    public const string AppleLogoPngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAEgAAABICAYAAABV7bNHAAAB7UlEQVR42u2bfc2EMAzGkYCEk4AEJCABCUjAySRMwiRMAhImoQfJkttLgPHChbXX55f0XxKedP1aV1UAAAAAeAgiamczs/nFoMhHmG62if4yQRiiejZL2zjt4jTxKO1htHtOoGN6zQI5ylNrFac/IY7q4xVOCPSC9+wzavYemxFHfWo/wqsNzEnds4dVLU7SZ61Z2osOzdbHg1w0o0KY+NNtYs3N6nr5xriyVtTxi6n6KBuF6CHtSVH6TE+WBvGBrVg7I4kcU/yp18a3DF0jsKqVMiOJ/+Bj/An0HXzxijuK44kv4U7c+3Vx0mNclxBIgjhlZkcxvUogPF5PLYHvi4H09+LPjfT7NC3XWTEHRs4DreJZi/NAS1/GWgk0cQ/Mpatm7piK2UCLGwME4pbaE4EGCCS/vYAHZegQg7jeugoRyJUU6CWkSa0rplfDOGZCpoihmBcJmgVZjDs4th2CAnW50Yew2wyKYaFGRZ2/G+txzIjJ8ufJPWa9VbawbFbsdnWSFINQEzG9J5vQeuS3yhB7BGe08pv5zLc9mqris8CJZlXQKITfoxdGO4uB86506XgU2MSdzPODcGGn2SbPC8wFb+Qvzuq4uStb9hvfGU4UpF6MOBvtiFuJYq7cgCbPE1zyLav6eTgAAACwyxtksP22P8hwowAAAABJRU5ErkJggg==";
+
+    public static readonly byte[] AndroidMascotPngBytes = Convert.FromBase64String(AndroidMascotPngBase64);
+    public static readonly byte[] AppleLogoPngBytes = Convert.FromBase64String(AppleLogoPngBase64);
+
     private readonly IConfiguration _config;
     private readonly ILogger<SmtpTemplatedEmailService> _logger;
+    private readonly IAppDbContext? _db;
 
-    public SmtpTemplatedEmailService(IConfiguration config, ILogger<SmtpTemplatedEmailService> logger)
+    public SmtpTemplatedEmailService(
+        IConfiguration config,
+        ILogger<SmtpTemplatedEmailService> logger,
+        IAppDbContext? db = null)
     {
         _config = config;
         _logger = logger;
+        _db = db;
     }
 
     public async Task<(bool Succeeded, string ProviderResponse)> SendTemplatedEmailAsync(
@@ -45,7 +68,28 @@ public class SmtpTemplatedEmailService : IEmailService
         if (string.IsNullOrWhiteSpace(toEmail))
             return (false, "Recipient email is empty.");
 
-        string htmlBody = RenderTemplate(templateFileName, tokens);
+        var enrichedTokens = new Dictionary<string, string>(tokens, StringComparer.OrdinalIgnoreCase);
+        if (_db is not null)
+        {
+            var rt = await _db.PlatformRuntimeSettings.AsNoTracking()
+                .OrderByDescending(x => x.UpdatedAtUtc)
+                .FirstOrDefaultAsync(ct);
+            if (rt is not null)
+            {
+                if (!enrichedTokens.ContainsKey("GooglePlayStoreUrl") && !string.IsNullOrWhiteSpace(rt.GooglePlayStoreUrl))
+                    enrichedTokens["GooglePlayStoreUrl"] = rt.GooglePlayStoreUrl.Trim();
+                if (!enrichedTokens.ContainsKey("AppleAppStoreUrl") && !string.IsNullOrWhiteSpace(rt.AppleAppStoreUrl))
+                    enrichedTokens["AppleAppStoreUrl"] = rt.AppleAppStoreUrl.Trim();
+            }
+        }
+
+        // Use inline CID PNG resources for real SMTP emails so Gmail, Outlook, Yahoo & Apple Mail always render icons
+        if (!enrichedTokens.ContainsKey("AndroidMascotSrc"))
+            enrichedTokens["AndroidMascotSrc"] = $"cid:{AndroidMascotContentId}";
+        if (!enrichedTokens.ContainsKey("AppleLogoSrc"))
+            enrichedTokens["AppleLogoSrc"] = $"cid:{AppleLogoContentId}";
+
+        string htmlBody = RenderTemplate(templateFileName, enrichedTokens);
 
         var mailSettings = new MailSettingsOptions();
         _config.GetSection("MailSettings").Bind(mailSettings);
@@ -59,15 +103,32 @@ public class SmtpTemplatedEmailService : IEmailService
 
         try
         {
+            using var androidStream = new MemoryStream(AndroidMascotPngBytes);
+            using var appleStream = new MemoryStream(AppleLogoPngBytes);
             using var message = new MailMessage
             {
                 From = new MailAddress(emailFrom, "OgaLandLord®"),
                 Subject = subject,
-                Body = htmlBody,
                 IsBodyHtml = true,
                 BodyEncoding = Encoding.UTF8,
                 SubjectEncoding = Encoding.UTF8
             };
+
+            var htmlView = AlternateView.CreateAlternateViewFromString(htmlBody, Encoding.UTF8, MediaTypeNames.Text.Html);
+            var androidResource = new LinkedResource(androidStream, new ContentType("image/png") { Name = "android-mascot.png" })
+            {
+                ContentId = AndroidMascotContentId,
+                TransferEncoding = TransferEncoding.Base64
+            };
+            var appleResource = new LinkedResource(appleStream, new ContentType("image/png") { Name = "apple-logo.png" })
+            {
+                ContentId = AppleLogoContentId,
+                TransferEncoding = TransferEncoding.Base64
+            };
+            htmlView.LinkedResources.Add(androidResource);
+            htmlView.LinkedResources.Add(appleResource);
+            message.AlternateViews.Add(htmlView);
+
             message.To.Add(new MailAddress(toEmail.Trim()));
 
             if (mailSettings.CopyAddresses is not null)
@@ -121,11 +182,39 @@ public class SmtpTemplatedEmailService : IEmailService
             ? File.ReadAllText(candidatePath, Encoding.UTF8)
             : "<html><body><h1>{{Title}}</h1><p>{{Body}}</p></body></html>";
 
-        string webBaseUrl = _config["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173";
+        string webBaseUrl = (_config["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173").TrimEnd('/');
+        string dbPlayUrl = string.Empty;
+        string dbAppleUrl = string.Empty;
+        if (_db is not null && (!tokens.ContainsKey("GooglePlayStoreUrl") || !tokens.ContainsKey("AppleAppStoreUrl")))
+        {
+            var rt = _db.PlatformRuntimeSettings.AsNoTracking()
+                .OrderByDescending(x => x.UpdatedAtUtc)
+                .FirstOrDefault();
+            if (rt is not null)
+            {
+                dbPlayUrl = rt.GooglePlayStoreUrl?.Trim() ?? string.Empty;
+                dbAppleUrl = rt.AppleAppStoreUrl?.Trim() ?? string.Empty;
+            }
+        }
+
+        string resolvedPlayUrl = !string.IsNullOrWhiteSpace(dbPlayUrl)
+            ? dbPlayUrl
+            : (_config["MobileApp:GooglePlayStoreUrl"] ?? DefaultGooglePlayStoreUrl);
+        string resolvedAppleUrl = !string.IsNullOrWhiteSpace(dbAppleUrl)
+            ? dbAppleUrl
+            : (_config["MobileApp:AppleAppStoreUrl"] ?? DefaultAppleAppStoreUrl);
+
         var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["Year"] = DateTime.UtcNow.Year.ToString(),
-            ["ActionUrl"] = webBaseUrl
+            ["ActionUrl"] = webBaseUrl,
+            ["GooglePlayStoreUrl"] = resolvedPlayUrl,
+            ["AppleAppStoreUrl"] = resolvedAppleUrl,
+            ["AndroidMascotSrc"] = $"data:image/png;base64,{AndroidMascotPngBase64}",
+            ["AppleLogoSrc"] = $"data:image/png;base64,{AppleLogoPngBase64}",
+            ["SignUpUrl"] = $"{webBaseUrl}/register?role=Tenant",
+            ["SignInUrl"] = $"{webBaseUrl}/login",
+            ["ActivateInvitationUrl"] = $"{webBaseUrl}/tenant?tab=activate-invitation"
         };
 
         foreach (var kv in tokens)
@@ -137,7 +226,14 @@ public class SmtpTemplatedEmailService : IEmailService
         {
             bool isRawUrlKey = string.Equals(kv.Key, "ActionUrl", StringComparison.OrdinalIgnoreCase) ||
                                string.Equals(kv.Key, "AcceptInvitationUrl", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(kv.Key, "AgreementUrl", StringComparison.OrdinalIgnoreCase);
+                               string.Equals(kv.Key, "AgreementUrl", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(kv.Key, "GooglePlayStoreUrl", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(kv.Key, "AppleAppStoreUrl", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(kv.Key, "AndroidMascotSrc", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(kv.Key, "AppleLogoSrc", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(kv.Key, "SignUpUrl", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(kv.Key, "SignInUrl", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(kv.Key, "ActivateInvitationUrl", StringComparison.OrdinalIgnoreCase);
             string safeVal = isRawUrlKey
                 ? kv.Value
                 : WebUtility.HtmlEncode(kv.Value);

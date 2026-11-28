@@ -29,7 +29,18 @@ public class RlsSessionCommandInterceptor : DbTransactionInterceptor
             cmd.Transaction = result;
             string orgVal = _currentUser.ActiveOrganisationId?.ToString() ?? string.Empty;
             string adminFlag = _currentUser.IsPlatformAdmin ? "true" : "false";
-            cmd.CommandText = $"SELECT set_config('app.current_organisation_id', '{orgVal}', true), set_config('app.is_platform_admin', '{adminFlag}', true);";
+
+            var pOrg = cmd.CreateParameter();
+            pOrg.ParameterName = "orgVal";
+            pOrg.Value = orgVal;
+            cmd.Parameters.Add(pOrg);
+
+            var pAdmin = cmd.CreateParameter();
+            pAdmin.ParameterName = "adminFlag";
+            pAdmin.Value = adminFlag;
+            cmd.Parameters.Add(pAdmin);
+
+            cmd.CommandText = "SELECT set_config('app.current_organisation_id', @orgVal, true), set_config('app.is_platform_admin', @adminFlag, true);";
             await cmd.ExecuteNonQueryAsync(cancellationToken);
         }
 

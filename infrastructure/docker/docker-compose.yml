@@ -5,16 +5,16 @@ services:
     image: postgis/postgis:17-3.5
     container_name: ogalandlord-postgres
     environment:
-      POSTGRES_DB: ogalandlord
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: password
+      POSTGRES_DB: ${POSTGRES_DB:-ogalandlord}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ../postgres/01-schemas-and-rls.sql:/docker-entrypoint-initdb.d/01-schemas-and-rls.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d ogalandlord"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-ogalandlord}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -22,9 +22,12 @@ services:
   rabbitmq:
     image: rabbitmq:3.13-management
     container_name: ogalandlord-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-ogl_broker}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
     ports:
-      - "5672:5672"
-      - "15672:15672"
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
     volumes:
       - rabbitmqdata:/var/lib/rabbitmq
 
@@ -32,10 +35,10 @@ services:
     image: redis:7.4-alpine
     container_name: ogalandlord-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - ../redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
-    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"]
 
   api:
     build:
@@ -43,10 +46,16 @@ services:
       dockerfile: ../infrastructure/docker/Dockerfile.api
     container_name: ogalandlord-api
     environment:
-      ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=ogalandlord;Username=postgres;Password=password"
-      ConnectionStrings__Redis: "redis:6379,abortConnect=false"
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      GOOGLE_APPLICATION_CREDENTIALS: "/run/secrets/gcp-service-account.json"
+      GoogleSecretManager__Enabled: "true"
+      GoogleSecretManager__ProjectId: "${GCP_PROJECT_ID:-oga-landlord-515908}"
+      GoogleSecretManager__AutoSyncLocalSecretsOnStartup: "false"
       RabbitMq__Host: "rabbitmq"
-      Database__AutoInitialiseOnStartup: "true"
+      Hangfire__RunServerInApi: "false"
+      Database__AutoInitialiseOnStartup: "${AUTO_INITIALISE_DB:-false}"
+    volumes:
+      - ${GCP_SERVICE_ACCOUNT_FILE:-../../backend/OgaLandLord.Infrastructure/Credentials/gcp-service-account.json}:/run/secrets/gcp-service-account.json:ro
     ports:
       - "5088:8080"
     depends_on:
@@ -63,9 +72,14 @@ services:
       dockerfile: ../infrastructure/docker/Dockerfile.workers
     container_name: ogalandlord-workers
     environment:
-      ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=ogalandlord;Username=postgres;Password=password"
-      ConnectionStrings__Redis: "redis:6379,abortConnect=false"
+      DOTNET_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      GOOGLE_APPLICATION_CREDENTIALS: "/run/secrets/gcp-service-account.json"
+      GoogleSecretManager__Enabled: "true"
+      GoogleSecretManager__ProjectId: "${GCP_PROJECT_ID:-oga-landlord-515908}"
+      GoogleSecretManager__AutoSyncLocalSecretsOnStartup: "false"
       RabbitMq__Host: "rabbitmq"
+    volumes:
+      - ${GCP_SERVICE_ACCOUNT_FILE:-../../backend/OgaLandLord.Infrastructure/Credentials/gcp-service-account.json}:/run/secrets/gcp-service-account.json:ro
     depends_on:
       postgres:
         condition: service_healthy

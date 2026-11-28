@@ -99,6 +99,12 @@ public class PlatformRuntimeSettings : BaseEntity
     public string? PaymentCallbackUrl { get; set; } = "http://127.0.0.1:5173/payment-callback";
 
     /// <summary>
+    /// Admin-configured Google Play Store &amp; Apple App Store installation links included in all platform emails.
+    /// </summary>
+    public string GooglePlayStoreUrl { get; set; } = "https://play.google.com/store/apps/details?id=ng.ogalandlord.app";
+    public string AppleAppStoreUrl { get; set; } = "https://apps.apple.com/app/ogalandlord/id6730000000";
+
+    /// <summary>
     /// Admin-persisted platform LLM provider ("OpenAI" or "Ollama").
     /// </summary>
     public string ActiveAiProvider { get; set; } = "OpenAI";
@@ -139,6 +145,12 @@ public class PlatformRuntimeSettings : BaseEntity
     /// Minimum number of AI credits a Tenant can buy in a single checkout.
     /// </summary>
     public decimal TenantMinCreditPurchase { get; set; } = 10.00m;
+
+    /// <summary>
+    /// Provider profit margin (%) applied to total provider spend (NGN) on every Tenant AI request.
+    /// Example: ₦1.00 provider spend at 500% margin charges ₦5.00 and deducts 5.00 / TenantPricePerCreditNgn credits.
+    /// </summary>
+    public decimal TenantAiProfitMarginPercent { get; set; } = 500.00m;
 
     public string ActiveLlmSelectionKey =>
         string.Equals(ActiveAiProvider, "Ollama", StringComparison.OrdinalIgnoreCase)

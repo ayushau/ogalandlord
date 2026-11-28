@@ -2,24 +2,32 @@
   "name": "ogalandlord-mobile",
   "version": "2.0.0",
   "private": true,
-  "main": "App.tsx",
+  "main": "index.ts",
   "scripts": {
     "start": "expo start",
     "android": "expo start --android",
     "ios": "expo start --ios",
-    "web": "expo start --web"
+    "web": "expo start --web",
+    "typecheck": "tsc --noEmit",
+    "export:mobile": "expo export --platform ios --platform android"
   },
   "dependencies": {
+    "@expo/metro-runtime": "~4.0.0",
+    "@microsoft/signalr": "^8.0.7",
     "@react-native-async-storage/async-storage": "1.23.1",
     "expo": "~52.0.0",
     "expo-crypto": "~14.0.1",
+    "expo-document-picker": "~13.0.3",
     "expo-image-picker": "~16.0.3",
     "expo-linking": "~7.0.3",
     "expo-notifications": "~0.29.11",
     "expo-secure-store": "~14.0.0",
+    "expo-speech": "~13.0.1",
     "expo-status-bar": "~2.0.0",
     "react": "18.3.1",
-    "react-native": "0.76.5"
+    "react-dom": "^18.3.1",
+    "react-native": "0.76.5",
+    "react-native-web": "^0.19.13"
   },
   "devDependencies": {
     "@types/react": "~18.3.12",

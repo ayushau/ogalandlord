@@ -51,9 +51,9 @@ public class OperationsAndCommsController : ControllerBase
     {
         var uid = _currentUser.UserId!.Value;
 
-        // Supports both Landlord Org Staff AND Existing Tenant viewing their own tickets
+        // Supports both Landlord Org Staff AND Existing Tenant with an activated ongoing tenancy
         var myTenantIds = await _db.Tenants.AsNoTracking()
-            .Where(t => t.UserId == uid)
+            .Where(t => t.UserId == uid && t.PortalConsentAccepted && t.IsEnabled)
             .Select(t => t.Id)
             .ToListAsync(ct);
 
@@ -62,13 +62,17 @@ public class OperationsAndCommsController : ControllerBase
             .Select(m => m.OrganisationId)
             .ToListAsync(ct);
 
+        var now = DateTime.UtcNow;
+        var activeTenantStatuses = new[] { TenancyStatus.Active, TenancyStatus.ExpiringSoon };
+
         var rawList = await (
             from m in _db.MaintenanceRequests.AsNoTracking()
             join p in _db.Properties.AsNoTracking() on m.PropertyId equals p.Id
             join u in _db.Units.AsNoTracking() on m.UnitId equals u.Id
             join t in _db.Tenants.AsNoTracking() on m.TenantId equals t.Id
             join tnc in _db.Tenancies.AsNoTracking() on m.TenancyId equals tnc.Id
-            where myOrgIds.Contains(m.OrganisationId) || myTenantIds.Contains(m.TenantId)
+            where myOrgIds.Contains(m.OrganisationId) ||
+                  (myTenantIds.Contains(m.TenantId) && activeTenantStatuses.Contains(tnc.Status) && tnc.EndDateUtc >= now)
             orderby m.CreatedAtUtc descending
             select new
             {
@@ -101,15 +105,16 @@ public class OperationsAndCommsController : ControllerBase
             }).ToListAsync(ct);
 
         var reqIds = rawList.Select(x => x.Id).ToList();
-        var attachments = await _db.MaintenanceAttachments.AsNoTracking()
+        var attachmentsLookup = (await _db.MaintenanceAttachments.AsNoTracking()
             .Where(a => reqIds.Contains(a.MaintenanceRequestId))
-            .ToListAsync(ct);
+            .ToListAsync(ct))
+            .ToLookup(a => a.MaintenanceRequestId);
 
         var list = new List<object>(rawList.Count);
         foreach (var m in rawList)
         {
-            var mAtts = attachments.Where(a => a.MaintenanceRequestId == m.Id).ToList();
-            var photos = new List<object>(mAtts.Count);
+            var mAtts = attachmentsLookup[m.Id];
+            var photos = new List<object>();
             foreach (var att in mAtts)
             {
                 string signedUrl = await _storage.SignObjectReadUrlAsync(att.FileUrl, 120, ct);
@@ -151,6 +156,84 @@ public class OperationsAndCommsController : ControllerBase
         return Ok(new ApiEnvelope<object>(true, list));
     }
 
+    private async Task ValidateAttachmentReferencesAsync(
+        Guid callerUserId,
+        Guid? targetOrganisationId,
+        IEnumerable<string>? attachmentUrls,
+        CancellationToken ct)
+    {
+        if (attachmentUrls is null || _currentUser.IsPlatformAdmin)
+            return;
+
+        var candidates = attachmentUrls
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => x.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        if (candidates.Count == 0)
+            return;
+
+        string callerPersonalPrefix = $"personal/{callerUserId:N}/";
+        string? orgPrefix = targetOrganisationId.HasValue ? $"organisations/{targetOrganisationId.Value:N}/" : null;
+
+        var keysNeedingDbCheck = new List<string>();
+        foreach (var raw in candidates)
+        {
+            if (raw.Contains("..", StringComparison.Ordinal))
+                throw new UnauthorizedAccessException("Invalid attachment object path.");
+
+            string normalizedKey = raw;
+            const string gcsHostPrefix = "https://storage.googleapis.com/";
+            if (raw.StartsWith(gcsHostPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                string rem = raw[gcsHostPrefix.Length..];
+                int slash = rem.IndexOf('/');
+                normalizedKey = slash > 0 ? rem[(slash + 1)..] : rem;
+                int qIdx = normalizedKey.IndexOf('?');
+                if (qIdx >= 0) normalizedKey = normalizedKey[..qIdx];
+            }
+            else if (raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                     raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            {
+                // External public HTTPS media URL (not an internal GCS object key)
+                continue;
+            }
+
+            if (normalizedKey.StartsWith("public/", StringComparison.OrdinalIgnoreCase) ||
+                normalizedKey.StartsWith(callerPersonalPrefix, StringComparison.OrdinalIgnoreCase) ||
+                (orgPrefix is not null && normalizedKey.StartsWith(orgPrefix, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            keysNeedingDbCheck.Add(normalizedKey);
+        }
+
+        if (keysNeedingDbCheck.Count > 0)
+        {
+            var authorisedKeys = (await _db.StoredFiles.AsNoTracking()
+                .Where(f => keysNeedingDbCheck.Contains(f.ObjectKey) &&
+                            (f.IsPublic ||
+                             f.UploadedByUserId == callerUserId ||
+                             (targetOrganisationId.HasValue && f.OrganisationId == targetOrganisationId.Value)))
+                .Select(f => f.ObjectKey)
+                .ToListAsync(ct))
+                .ToHashSet(StringComparer.Ordinal);
+
+            if (keysNeedingDbCheck.Any(k => !authorisedKeys.Contains(k)))
+            {
+                _audit.LogSecurityEvent(
+                    "AttachmentKeyIdorBlocked",
+                    "Critical",
+                    $"Blocked unauthorised private storage object key attachment attempt by user {callerUserId}.",
+                    callerUserId);
+                await _db.SaveChangesAsync(ct);
+                throw new UnauthorizedAccessException("Not authorised to attach one or more referenced private storage objects.");
+            }
+        }
+    }
+
     [HttpPost("maintenance/upload-photo")]
     [RequestSizeLimit(20_971_520)]
     public async Task<ActionResult<ApiEnvelope<object>>> UploadMaintenancePhoto(
@@ -165,10 +248,28 @@ public class OperationsAndCommsController : ControllerBase
         Guid? orgId = null;
         if (tenancyId.HasValue)
         {
-            orgId = await _db.Tenancies.AsNoTracking()
-                .Where(t => t.Id == tenancyId.Value)
-                .Select(t => (Guid?)t.OrganisationId)
-                .FirstOrDefaultAsync(ct);
+            var tenancy = await _db.Tenancies.AsNoTracking()
+                .FirstOrDefaultAsync(t => t.Id == tenancyId.Value, ct)
+                ?? throw new KeyNotFoundException("Tenancy not found.");
+
+            bool isStaff = await _db.UserOrganisationMemberships.AsNoTracking()
+                .AnyAsync(m => m.OrganisationId == tenancy.OrganisationId && m.UserId == uid && m.IsActive, ct);
+            bool isActiveTenant = await OgaLandLord.Application.Modules.Tenancies.TenancyDomainService
+                .IsTenancyActivatedForTenantUserAsync(_db, tenancy.Id, uid, ct);
+
+            if (!isActiveTenant && !isStaff && !_currentUser.IsPlatformAdmin)
+                throw new UnauthorizedAccessException("Maintenance photo upload is locked until an active tenancy is activated on your account.");
+
+            orgId = tenancy.OrganisationId;
+        }
+        else if (!_currentUser.IsPlatformAdmin)
+        {
+            bool isAnyStaff = await _db.UserOrganisationMemberships.AsNoTracking()
+                .AnyAsync(m => m.UserId == uid && m.IsActive, ct);
+            if (!isAnyStaff && !await OgaLandLord.Application.Modules.Tenancies.TenancyDomainService.UserHasActiveActivatedTenancyAsync(_db, uid, ct))
+            {
+                throw new UnauthorizedAccessException("Maintenance features are locked until you activate a tenancy.");
+            }
         }
 
         await using var stream = file.OpenReadStream();
@@ -201,10 +302,11 @@ public class OperationsAndCommsController : ControllerBase
                       ?? throw new KeyNotFoundException("Tenancy not found.");
         var tenant = await _db.Tenants.AsNoTracking().FirstAsync(t => t.Id == tenancy.TenantId, ct);
 
-        bool isTenant = tenant.UserId == uid;
         bool isStaff = await _db.UserOrganisationMemberships.AnyAsync(m => m.OrganisationId == tenancy.OrganisationId && m.UserId == uid && m.IsActive, ct);
-        if (!isTenant && !isStaff)
-            throw new UnauthorizedAccessException("Not authorised to log maintenance for this tenancy.");
+        bool isTenant = await OgaLandLord.Application.Modules.Tenancies.TenancyDomainService
+            .IsTenancyActivatedForTenantUserAsync(_db, tenancy.Id, uid, ct);
+        if (!isTenant && !isStaff && !_currentUser.IsPlatformAdmin)
+            throw new UnauthorizedAccessException("Maintenance requests are locked until you activate an active tenancy.");
 
         if (isTenant)
             await SubscriptionAccessGuard.RequireTenantFeatureAsync(_db, _currentUser, uid, SubscriptionFeatureCatalog.TenantMaintenanceRequests, ct);
@@ -247,6 +349,7 @@ public class OperationsAndCommsController : ControllerBase
 
         if (req.PhotoUrls is not null)
         {
+            await ValidateAttachmentReferencesAsync(uid, tenancy.OrganisationId, req.PhotoUrls, ct);
             foreach (var url in req.PhotoUrls.Where(x => !string.IsNullOrWhiteSpace(x)))
             {
                 _db.MaintenanceAttachments.Add(new MaintenanceAttachment
@@ -407,9 +510,10 @@ public class OperationsAndCommsController : ControllerBase
         var ticket = await _db.MaintenanceRequests.FirstOrDefaultAsync(m => m.Id == id, ct)
                      ?? throw new KeyNotFoundException("Maintenance ticket not found.");
 
-        bool isTenant = await _db.Tenants.AnyAsync(t => t.Id == ticket.TenantId && t.UserId == uid, ct);
+        bool isTenant = await OgaLandLord.Application.Modules.Tenancies.TenancyDomainService
+            .IsTenancyActivatedForTenantUserAsync(_db, ticket.TenancyId, uid, ct);
         if (!isTenant && !_currentUser.IsPlatformAdmin)
-            throw new UnauthorizedAccessException("Only the tenant on this unit can confirm or dispute resolution.");
+            throw new UnauthorizedAccessException("Maintenance feedback is locked unless you have an active tenancy on this unit.");
 
         var prev = ticket.Status;
         if (req.Confirmed)
@@ -449,24 +553,233 @@ public class OperationsAndCommsController : ControllerBase
             .Select(m => m.ConversationId)
             .ToListAsync(ct);
 
-        var convs = await _db.Conversations.AsNoTracking()
-            .Where(c => myConvIds.Contains(c.Id))
+        bool isOrgStaff = _currentUser.IsPlatformAdmin ||
+                          await _db.UserOrganisationMemberships.AsNoTracking()
+                              .AnyAsync(m => m.UserId == uid && m.IsActive, ct) ||
+                          await _db.Organisations.AsNoTracking()
+                              .AnyAsync(o => o.OwnerUserId == uid, ct);
+
+        bool hasActiveTenancy = isOrgStaff ||
+                                await OgaLandLord.Application.Modules.Tenancies.TenancyDomainService
+                                    .UserHasActiveActivatedTenancyAsync(_db, uid, ct);
+
+        var query = _db.Conversations.AsNoTracking()
+            .Where(c => myConvIds.Contains(c.Id));
+
+        if (isOrgStaff && _currentUser.ActiveOrganisationId.HasValue)
+        {
+            var activeOrgId = _currentUser.ActiveOrganisationId.Value;
+            query = query.Where(c => c.OrganisationId == activeOrgId || c.OrganisationId == null);
+        }
+
+        if (!hasActiveTenancy)
+        {
+            query = query.Where(c =>
+                c.ConversationType != ConversationType.PrivateLandlordTenant &&
+                c.ConversationType != ConversationType.GroupChatroom &&
+                c.ConversationType != ConversationType.PeerTenantChat);
+        }
+
+        var convs = await query
             .OrderByDescending(c => c.LastMessageAtUtc)
             .ToListAsync(ct);
 
-        return Ok(new ApiEnvelope<object>(true, convs));
+        if (convs.Count == 0)
+            return Ok(new ApiEnvelope<object>(true, Array.Empty<object>()));
+
+        var convIds = convs.Select(c => c.Id).ToList();
+        var members = await _db.ConversationMembers.AsNoTracking()
+            .Where(m => convIds.Contains(m.ConversationId) && !m.IsBlocked)
+            .ToListAsync(ct);
+
+        var otherUserIds = members
+            .Where(m => m.UserId != uid)
+            .Select(m => m.UserId)
+            .Distinct()
+            .ToList();
+
+        var profilesByUserId = otherUserIds.Count == 0
+            ? new Dictionary<Guid, string>()
+            : await _db.UserProfiles.AsNoTracking()
+                .Where(p => otherUserIds.Contains(p.UserId))
+                .ToDictionaryAsync(p => p.UserId, p => $"{p.FirstName} {p.LastName}".Trim(), ct);
+
+        var tenantNamesByUserId = otherUserIds.Count == 0
+            ? new Dictionary<Guid, string>()
+            : (await _db.Tenants.AsNoTracking()
+                .Where(t => t.UserId.HasValue && otherUserIds.Contains(t.UserId.Value))
+                .Select(t => new { UserId = t.UserId!.Value, t.FullName })
+                .ToListAsync(ct))
+                .GroupBy(x => x.UserId)
+                .ToDictionary(g => g.Key, g => g.First().FullName);
+
+        var propIds = convs.Where(c => c.PropertyId.HasValue).Select(c => c.PropertyId!.Value).Distinct().ToList();
+        var propNamesById = propIds.Count == 0
+            ? new Dictionary<Guid, string>()
+            : await _db.Properties.AsNoTracking()
+                .Where(p => propIds.Contains(p.Id))
+                .ToDictionaryAsync(p => p.Id, p => p.Name, ct);
+
+        var orgIds = convs.Where(c => c.OrganisationId.HasValue).Select(c => c.OrganisationId!.Value).Distinct().ToList();
+        var orgNamesById = orgIds.Count == 0
+            ? new Dictionary<Guid, string>()
+            : await _db.Organisations.AsNoTracking()
+                .Where(o => orgIds.Contains(o.Id))
+                .ToDictionaryAsync(o => o.Id, o => o.Name, ct);
+
+        var latestMessages = await _db.Messages.AsNoTracking()
+            .Include(m => m.Attachments)
+            .Where(m => convIds.Contains(m.ConversationId))
+            .OrderByDescending(m => m.CreatedAtUtc)
+            .ToListAsync(ct);
+        var latestMsgByConv = latestMessages
+            .GroupBy(m => m.ConversationId)
+            .ToDictionary(g => g.Key, g => g.First());
+
+        var enriched = convs.Select(c =>
+        {
+            var convMembers = members.Where(m => m.ConversationId == c.Id).ToList();
+            var otherMembers = convMembers.Where(m => m.UserId != uid).ToList();
+            string? propName = c.PropertyId.HasValue ? propNamesById.GetValueOrDefault(c.PropertyId.Value) : null;
+            string? orgName = c.OrganisationId.HasValue ? orgNamesById.GetValueOrDefault(c.OrganisationId.Value) : null;
+
+            string participantSummary = c.Subject;
+            if (c.ConversationType == ConversationType.PeerTenantChat && otherMembers.Count > 0)
+            {
+                var peerUid = otherMembers[0].UserId;
+                participantSummary = tenantNamesByUserId.GetValueOrDefault(peerUid)
+                                     ?? profilesByUserId.GetValueOrDefault(peerUid)
+                                     ?? c.Subject;
+            }
+            else if (c.ConversationType == ConversationType.PrivateLandlordTenant)
+            {
+                if (isOrgStaff)
+                {
+                    var tenantMember = otherMembers.FirstOrDefault(m => m.DisplayRole == "Tenant") ?? otherMembers.FirstOrDefault();
+                    if (tenantMember is not null)
+                    {
+                        string tName = tenantNamesByUserId.GetValueOrDefault(tenantMember.UserId)
+                                       ?? profilesByUserId.GetValueOrDefault(tenantMember.UserId)
+                                       ?? "Tenant";
+                        participantSummary = !string.IsNullOrWhiteSpace(propName)
+                            ? $"{tName} · {propName}"
+                            : tName;
+                    }
+                }
+                else
+                {
+                    participantSummary = !string.IsNullOrWhiteSpace(orgName)
+                        ? $"{orgName} (Landlord / Management)"
+                        : c.Subject;
+                }
+            }
+            else if (c.ConversationType == ConversationType.GroupChatroom)
+            {
+                participantSummary = c.PropertyId.HasValue && !string.IsNullOrWhiteSpace(propName)
+                    ? $"{propName} — Building Tenants Room"
+                    : $"{orgName ?? "Landlord Portfolio"} — All Properties Tenants Room";
+            }
+
+            var myMember = convMembers.FirstOrDefault(m => m.UserId == uid);
+            var lastMsg = latestMsgByConv.GetValueOrDefault(c.Id);
+            string? previewText = null;
+            bool hasUnread = false;
+            if (lastMsg is not null)
+            {
+                string snippet = !string.IsNullOrWhiteSpace(lastMsg.Body)
+                    ? lastMsg.Body
+                    : $"Shared {Math.Max(1, lastMsg.Attachments.Count)} file(s)";
+                previewText = $"{lastMsg.SenderName}: {snippet}";
+                hasUnread = lastMsg.SenderUserId != uid &&
+                            (!myMember?.LastReadAtUtc.HasValue == true ||
+                             myMember!.LastReadAtUtc!.Value < lastMsg.CreatedAtUtc);
+            }
+            return (object)new
+            {
+                c.Id,
+                c.OrganisationId,
+                OrganisationName = orgName,
+                c.PropertyId,
+                PropertyName = propName,
+                c.ListingId,
+                ConversationType = c.ConversationType.ToString(),
+                c.Subject,
+                ParticipantSummary = participantSummary,
+                MemberCount = convMembers.Count,
+                LastMessagePreview = previewText,
+                HasUnread = hasUnread,
+                c.LastMessageAtUtc,
+                c.IsClosed
+            };
+        }).ToList();
+
+        return Ok(new ApiEnvelope<object>(true, enriched));
     }
 
     [HttpPost("conversations")]
     public async Task<ActionResult<ApiEnvelope<object>>> CreateConversation([FromBody] CreateConversationRequest req, CancellationToken ct)
     {
+        if (string.IsNullOrWhiteSpace(req.Subject))
+            throw new InvalidOperationException("Conversation subject is required.");
+
         var uid = _currentUser.UserId!.Value;
+        Guid? resolvedOrgId = req.OrganisationId;
+
+        if (req.ListingId.HasValue && !resolvedOrgId.HasValue)
+        {
+            resolvedOrgId = await _db.PropertyListings.AsNoTracking()
+                .Where(l => l.Id == req.ListingId.Value)
+                .Select(l => (Guid?)l.OrganisationId)
+                .FirstOrDefaultAsync(ct);
+        }
+
+        if (resolvedOrgId.HasValue && !_currentUser.IsPlatformAdmin)
+        {
+            bool isOrgStaff = await _db.UserOrganisationMemberships.AsNoTracking()
+                .AnyAsync(m => m.OrganisationId == resolvedOrgId.Value && m.UserId == uid && m.IsActive, ct);
+            bool isOrgTenant = await _db.Tenants.AsNoTracking()
+                .AnyAsync(t => t.OrganisationId == resolvedOrgId.Value && t.UserId == uid, ct);
+            bool isListingEnquiry = req.ListingId.HasValue && req.ConversationType == ConversationType.MarketplaceEnquiry;
+
+            if (!isOrgStaff && !isOrgTenant && !isListingEnquiry)
+                throw new UnauthorizedAccessException("Not authorised to start a conversation in this organisation.");
+        }
+
+        var requestedOthers = ((IEnumerable<Guid>?)req.MemberUserIds ?? Array.Empty<Guid>())
+            .Where(x => x != Guid.Empty && x != uid)
+            .Distinct()
+            .ToList();
+        if (requestedOthers.Count > 0 && !_currentUser.IsPlatformAdmin)
+        {
+            if (!resolvedOrgId.HasValue)
+                throw new UnauthorizedAccessException("Organisation or listing context is required when inviting participants.");
+
+            var allowedStaffIds = await _db.UserOrganisationMemberships.AsNoTracking()
+                .Where(m => m.OrganisationId == resolvedOrgId.Value && m.IsActive)
+                .Select(m => m.UserId)
+                .ToListAsync(ct);
+            var orgOwnerId = await _db.Organisations.AsNoTracking()
+                .Where(o => o.Id == resolvedOrgId.Value)
+                .Select(o => (Guid?)o.OwnerUserId)
+                .FirstOrDefaultAsync(ct);
+            var allowedTenantUserIds = await _db.Tenants.AsNoTracking()
+                .Where(t => t.OrganisationId == resolvedOrgId.Value && t.UserId.HasValue)
+                .Select(t => t.UserId!.Value)
+                .ToListAsync(ct);
+
+            var permittedSet = allowedStaffIds.Concat(allowedTenantUserIds).ToHashSet();
+            if (orgOwnerId.HasValue) permittedSet.Add(orgOwnerId.Value);
+
+            if (requestedOthers.Any(mId => !permittedSet.Contains(mId)))
+                throw new UnauthorizedAccessException("One or more requested participants do not belong to this organisation.");
+        }
+
         var profile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == uid, ct);
         string senderName = profile is not null ? $"{profile.FirstName} {profile.LastName}" : (_currentUser.Email ?? "User");
 
         var conv = new Conversation
         {
-            OrganisationId = req.OrganisationId,
+            OrganisationId = resolvedOrgId,
             PropertyId = req.PropertyId,
             ListingId = req.ListingId,
             ConversationType = req.ConversationType,
@@ -474,7 +787,7 @@ public class OperationsAndCommsController : ControllerBase
         };
         _db.Conversations.Add(conv);
 
-        var allMemberIds = req.MemberUserIds.Append(uid).Distinct().ToList();
+        var allMemberIds = requestedOthers.Append(uid).Distinct().ToList();
         foreach (var mid in allMemberIds)
         {
             _db.ConversationMembers.Add(new ConversationMember
@@ -508,8 +821,11 @@ public class OperationsAndCommsController : ControllerBase
         var uid = _currentUser.UserId!.Value;
         var tenancy = await _db.Tenancies.AsNoTracking().FirstOrDefaultAsync(t => t.Id == req.TenancyId, ct)
                       ?? throw new KeyNotFoundException("Tenancy not found.");
-        var tenant = await _db.Tenants.AsNoTracking().FirstOrDefaultAsync(t => t.Id == tenancy.TenantId && t.UserId == uid, ct)
-                     ?? throw new UnauthorizedAccessException("You are not the registered tenant on this tenancy.");
+        bool isActivatedTenant = await OgaLandLord.Application.Modules.Tenancies.TenancyDomainService
+            .IsTenancyActivatedForTenantUserAsync(_db, tenancy.Id, uid, ct);
+        if (!isActivatedTenant)
+            throw new UnauthorizedAccessException("Direct landlord messaging is locked until an active tenancy is activated on your account.");
+        var tenant = await _db.Tenants.AsNoTracking().FirstAsync(t => t.Id == tenancy.TenantId, ct);
 
         var prop = await _db.Properties.AsNoTracking().FirstAsync(p => p.Id == tenancy.PropertyId, ct);
         var unit = await _db.Units.AsNoTracking().FirstAsync(u => u.Id == tenancy.UnitId, ct);
@@ -565,6 +881,26 @@ public class OperationsAndCommsController : ControllerBase
                 });
             }
         }
+        else
+        {
+            var existingMemberIds = (await _db.ConversationMembers.AsNoTracking()
+                .Where(m => m.ConversationId == conv.Id)
+                .Select(m => m.UserId)
+                .ToListAsync(ct)).ToHashSet();
+
+            foreach (var mid in staffIds.Append(uid).Distinct())
+            {
+                if (existingMemberIds.Add(mid))
+                {
+                    _db.ConversationMembers.Add(new ConversationMember
+                    {
+                        ConversationId = conv.Id,
+                        UserId = mid,
+                        DisplayRole = mid == uid ? "Tenant" : "Landlord/Manager"
+                    });
+                }
+            }
+        }
 
         if (!string.IsNullOrWhiteSpace(req.InitialMessage))
         {
@@ -582,13 +918,16 @@ public class OperationsAndCommsController : ControllerBase
 
             foreach (var sUid in staffIds.Where(x => x != uid))
             {
-                await _notifications.NotifyUserAsync(
-                    sUid, conv.OrganisationId,
-                    "NewMessage",
+                await UpsertUnreadChatNotificationAsync(
+                    sUid,
+                    conv.OrganisationId,
+                    conv.Id,
+                    msg.Id,
                     $"Message from {tenant.FullName} ({prop.Name} — {unit.UnitNumber})",
                     msg.Body,
                     "New message from your tenant.",
-                    "/landlord", null, ct);
+                    "/landlord",
+                    ct);
             }
 
             await _realtime.BroadcastConversationMessageAsync(conv.Id, new
@@ -609,34 +948,383 @@ public class OperationsAndCommsController : ControllerBase
         return Ok(new ApiEnvelope<object>(true, conv, "Direct landlord conversation ready."));
     }
 
-    [HttpPost("tenant-portal/join-property-chatroom")]
-    public async Task<ActionResult<ApiEnvelope<object>>> JoinOrCreatePropertyChatRoom(
-        [FromBody] TenantJoinPropertyChatRoomRequest req,
+    [HttpPost("landlord/message-tenant")]
+    public async Task<ActionResult<ApiEnvelope<object>>> LandlordStartOrGetTenantConversation(
+        [FromBody] LandlordStartTenantChatRequest req,
+        CancellationToken ct)
+    {
+        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        await SubscriptionAccessGuard.RequireLandlordFeatureAsync(
+            _db, _currentUser, orgId, SubscriptionFeatureCatalog.TenantMessaging, ct);
+
+        var uid = _currentUser.UserId!.Value;
+        var tenancy = await _db.Tenancies.AsNoTracking()
+            .FirstOrDefaultAsync(t => t.Id == req.TenancyId && t.OrganisationId == orgId, ct)
+            ?? throw new KeyNotFoundException("Tenancy not found in your organisation.");
+
+        var tenant = await _db.Tenants.AsNoTracking()
+            .FirstOrDefaultAsync(tn => tn.Id == tenancy.TenantId && tn.OrganisationId == orgId, ct)
+            ?? throw new KeyNotFoundException("Tenant record not found.");
+
+        if (!tenant.UserId.HasValue || !tenant.PortalConsentAccepted)
+        {
+            throw new InvalidOperationException(
+                $"{tenant.FullName} has not activated their tenancy invitation code yet. Direct portal chat unlocks automatically as soon as the tenant activates their invitation code.");
+        }
+
+        var tenantUserId = tenant.UserId.Value;
+        var prop = await _db.Properties.AsNoTracking().FirstAsync(p => p.Id == tenancy.PropertyId, ct);
+        var unit = await _db.Units.AsNoTracking().FirstAsync(u => u.Id == tenancy.UnitId, ct);
+        var org = await _db.Organisations.AsNoTracking().FirstAsync(o => o.Id == orgId, ct);
+
+        string targetSubject = string.IsNullOrWhiteSpace(req.Subject)
+            ? $"Direct Landlord Chat — {prop.Name} ({unit.UnitNumber})"
+            : req.Subject.Trim();
+
+        Conversation? conv = null;
+        if (string.IsNullOrWhiteSpace(req.Subject))
+        {
+            var tenantConvIds = await _db.ConversationMembers.AsNoTracking()
+                .Where(m => m.UserId == tenantUserId && !m.IsBlocked)
+                .Select(m => m.ConversationId)
+                .ToListAsync(ct);
+
+            conv = await _db.Conversations.FirstOrDefaultAsync(
+                c => tenantConvIds.Contains(c.Id) &&
+                     c.OrganisationId == orgId &&
+                     c.PropertyId == tenancy.PropertyId &&
+                     c.ConversationType == ConversationType.PrivateLandlordTenant, ct);
+        }
+
+        var staffIds = await _db.UserOrganisationMemberships.AsNoTracking()
+            .Where(m => m.OrganisationId == orgId && m.IsActive)
+            .Select(m => m.UserId)
+            .ToListAsync(ct);
+        if (!staffIds.Contains(org.OwnerUserId))
+            staffIds.Add(org.OwnerUserId);
+        if (!staffIds.Contains(uid))
+            staffIds.Add(uid);
+
+        if (conv is null)
+        {
+            conv = new Conversation
+            {
+                OrganisationId = orgId,
+                PropertyId = tenancy.PropertyId,
+                ConversationType = ConversationType.PrivateLandlordTenant,
+                Subject = targetSubject,
+                LastMessageAtUtc = DateTime.UtcNow
+            };
+            _db.Conversations.Add(conv);
+
+            foreach (var mid in staffIds.Append(tenantUserId).Distinct())
+            {
+                _db.ConversationMembers.Add(new ConversationMember
+                {
+                    ConversationId = conv.Id,
+                    UserId = mid,
+                    DisplayRole = mid == tenantUserId ? "Tenant" : "Landlord/Manager"
+                });
+            }
+        }
+        else
+        {
+            var existingMemberIds = (await _db.ConversationMembers.AsNoTracking()
+                .Where(m => m.ConversationId == conv.Id)
+                .Select(m => m.UserId)
+                .ToListAsync(ct)).ToHashSet();
+
+            foreach (var mid in staffIds.Append(tenantUserId).Distinct())
+            {
+                if (existingMemberIds.Add(mid))
+                {
+                    _db.ConversationMembers.Add(new ConversationMember
+                    {
+                        ConversationId = conv.Id,
+                        UserId = mid,
+                        DisplayRole = mid == tenantUserId ? "Tenant" : "Landlord/Manager"
+                    });
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(req.InitialMessage))
+        {
+            var profile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == uid, ct);
+            string senderName = profile is not null
+                ? $"{profile.FirstName} {profile.LastName}".Trim()
+                : org.Name;
+
+            var msg = new Message
+            {
+                ConversationId = conv.Id,
+                SenderUserId = uid,
+                SenderName = senderName,
+                Body = req.InitialMessage.Trim()
+            };
+            _db.Messages.Add(msg);
+            conv.LastMessageAtUtc = DateTime.UtcNow;
+
+            await _db.SaveChangesAsync(ct);
+
+            await UpsertUnreadChatNotificationAsync(
+                tenantUserId,
+                orgId,
+                conv.Id,
+                msg.Id,
+                $"Message from {org.Name} ({prop.Name} — {unit.UnitNumber})",
+                msg.Body,
+                "New message from your landlord.",
+                "/tenant?tab=messages",
+                ct);
+
+            await _realtime.BroadcastConversationMessageAsync(conv.Id, new
+            {
+                msg.Id,
+                msg.ConversationId,
+                msg.SenderUserId,
+                msg.SenderName,
+                msg.Body,
+                msg.CreatedAtUtc
+            }, ct);
+        }
+        else
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+
+        return Ok(new ApiEnvelope<object>(true, conv, $"Direct conversation with {tenant.FullName} ready."));
+    }
+
+    [HttpGet("tenant-portal/fellow-tenants")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetFellowTenantsUnderSameLandlord(
+        [FromQuery] Guid tenancyId,
         CancellationToken ct)
     {
         var uid = _currentUser.UserId!.Value;
-        var tenancy = await _db.Tenancies.AsNoTracking().FirstOrDefaultAsync(t => t.Id == req.TenancyId, ct)
-                      ?? throw new KeyNotFoundException("Tenancy not found.");
-        var isMyTenancy = await _db.Tenants.AsNoTracking().AnyAsync(t => t.Id == tenancy.TenantId && t.UserId == uid, ct);
-        if (!isMyTenancy)
-            throw new UnauthorizedAccessException("You are not registered on this property.");
+        bool isActivated = await OgaLandLord.Application.Modules.Tenancies.TenancyDomainService
+            .IsTenancyActivatedForTenantUserAsync(_db, tenancyId, uid, ct);
+        if (!isActivated)
+            throw new UnauthorizedAccessException("Fellow tenant directory is locked until you activate an active tenancy.");
 
-        var prop = await _db.Properties.AsNoTracking().FirstAsync(p => p.Id == tenancy.PropertyId, ct);
-        var org = await _db.Organisations.AsNoTracking().FirstAsync(o => o.Id == tenancy.OrganisationId, ct);
+        var myTenancy = await _db.Tenancies.AsNoTracking().FirstAsync(t => t.Id == tenancyId, ct);
+        var now = DateTime.UtcNow;
+        var activeStatuses = new[] { TenancyStatus.Active, TenancyStatus.ExpiringSoon };
+
+        var peersRaw = await (
+            from t in _db.Tenancies.AsNoTracking()
+            join tn in _db.Tenants.AsNoTracking() on t.TenantId equals tn.Id
+            join p in _db.Properties.AsNoTracking() on t.PropertyId equals p.Id
+            join u in _db.Units.AsNoTracking() on t.UnitId equals u.Id
+            where t.OrganisationId == myTenancy.OrganisationId &&
+                  activeStatuses.Contains(t.Status) &&
+                  t.EndDateUtc >= now &&
+                  tn.UserId.HasValue &&
+                  tn.UserId.Value != uid &&
+                  tn.PortalConsentAccepted &&
+                  tn.IsEnabled
+            orderby p.Name, u.UnitNumber
+            select new
+            {
+                TenancyId = t.Id,
+                UserId = tn.UserId!.Value,
+                TenantId = tn.Id,
+                tn.FullName,
+                PropertyId = p.Id,
+                PropertyName = p.Name,
+                u.UnitNumber,
+                IsSameBuilding = p.Id == myTenancy.PropertyId
+            }).ToListAsync(ct);
+
+        var peerTenancyIds = peersRaw.Select(x => x.TenancyId).ToList();
+        var peerInvs = peerTenancyIds.Count == 0
+            ? new List<Domain.Modules.Tenancies.TenantInvitation>()
+            : await _db.TenantInvitations.AsNoTracking()
+                .Where(i => i.DraftTenancyId != null && peerTenancyIds.Contains(i.DraftTenancyId.Value))
+                .OrderByDescending(i => i.CreatedAtUtc)
+                .ToListAsync(ct);
+
+        var activePeers = peersRaw
+            .Where(x =>
+            {
+                var latest = peerInvs.FirstOrDefault(i => i.DraftTenancyId == x.TenancyId);
+                return latest is null || (latest.IsUsed && !latest.IsDeactivated);
+            })
+            .GroupBy(x => x.UserId)
+            .Select(g => g.First())
+            .ToList();
+
+        return Ok(new ApiEnvelope<object>(true, activePeers));
+    }
+
+    [HttpPost("tenant-portal/message-peer-tenant")]
+    public async Task<ActionResult<ApiEnvelope<object>>> StartOrGetPeerTenantConversation(
+        [FromBody] TenantStartPeerChatRequest req,
+        CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        if (req.TargetTenantUserId == uid)
+            throw new InvalidOperationException("Please select a fellow tenant other than yourself.");
+
+        bool isMyActivatedTenancy = await OgaLandLord.Application.Modules.Tenancies.TenancyDomainService
+            .IsTenancyActivatedForTenantUserAsync(_db, req.TenancyId, uid, ct);
+        if (!isMyActivatedTenancy)
+            throw new UnauthorizedAccessException("Tenant community messaging is locked until you activate an active tenancy.");
+
+        var myTenancy = await _db.Tenancies.AsNoTracking().FirstAsync(t => t.Id == req.TenancyId, ct);
+        var myTenant = await _db.Tenants.AsNoTracking().FirstAsync(tn => tn.Id == myTenancy.TenantId, ct);
+        var myProp = await _db.Properties.AsNoTracking().FirstAsync(p => p.Id == myTenancy.PropertyId, ct);
+        var myUnit = await _db.Units.AsNoTracking().FirstAsync(u => u.Id == myTenancy.UnitId, ct);
+
+        var now = DateTime.UtcNow;
+        var activeStatuses = new[] { TenancyStatus.Active, TenancyStatus.ExpiringSoon };
+
+        var peerTenancyInfo = await (
+            from t in _db.Tenancies.AsNoTracking()
+            join tn in _db.Tenants.AsNoTracking() on t.TenantId equals tn.Id
+            join p in _db.Properties.AsNoTracking() on t.PropertyId equals p.Id
+            join u in _db.Units.AsNoTracking() on t.UnitId equals u.Id
+            where t.OrganisationId == myTenancy.OrganisationId &&
+                  activeStatuses.Contains(t.Status) &&
+                  t.EndDateUtc >= now &&
+                  tn.UserId == req.TargetTenantUserId &&
+                  tn.PortalConsentAccepted &&
+                  tn.IsEnabled
+            orderby t.CreatedAtUtc descending
+            select new
+            {
+                TenancyId = t.Id,
+                TenantName = tn.FullName,
+                PropertyId = p.Id,
+                PropertyName = p.Name,
+                u.UnitNumber
+            }).FirstOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("The selected tenant does not currently have an active tenancy under your landlord's properties.");
+
+        if (!await OgaLandLord.Application.Modules.Tenancies.TenancyDomainService
+                .IsTenancyActivatedForTenantUserAsync(_db, peerTenancyInfo.TenancyId, req.TargetTenantUserId, ct))
+        {
+            throw new InvalidOperationException("The selected fellow tenant does not have an active tenancy under your landlord.");
+        }
+
+        // Reuse existing 1-on-1 PeerTenantChat between these two tenants in the same landlord organisation
+        var myPeerConvIds = await _db.ConversationMembers.AsNoTracking()
+            .Where(m => m.UserId == uid && !m.IsBlocked)
+            .Select(m => m.ConversationId)
+            .ToListAsync(ct);
+        var targetPeerConvIds = (await _db.ConversationMembers.AsNoTracking()
+            .Where(m => m.UserId == req.TargetTenantUserId && !m.IsBlocked)
+            .Select(m => m.ConversationId)
+            .ToListAsync(ct)).ToHashSet();
+
+        var sharedIds = myPeerConvIds.Where(id => targetPeerConvIds.Contains(id)).ToList();
+        Conversation? conv = sharedIds.Count == 0
+            ? null
+            : await _db.Conversations.FirstOrDefaultAsync(
+                c => sharedIds.Contains(c.Id) &&
+                     c.OrganisationId == myTenancy.OrganisationId &&
+                     c.ConversationType == ConversationType.PeerTenantChat,
+                ct);
+
+        if (conv is null)
+        {
+            conv = new Conversation
+            {
+                OrganisationId = myTenancy.OrganisationId,
+                PropertyId = myTenancy.PropertyId == peerTenancyInfo.PropertyId ? myTenancy.PropertyId : null,
+                ConversationType = ConversationType.PeerTenantChat,
+                Subject = $"{myTenant.FullName} ({myProp.Name} · {myUnit.UnitNumber}) & {peerTenancyInfo.TenantName} ({peerTenancyInfo.PropertyName} · {peerTenancyInfo.UnitNumber})",
+                LastMessageAtUtc = DateTime.UtcNow
+            };
+            _db.Conversations.Add(conv);
+            _db.ConversationMembers.Add(new ConversationMember
+            {
+                ConversationId = conv.Id,
+                UserId = uid,
+                DisplayRole = "Resident"
+            });
+            _db.ConversationMembers.Add(new ConversationMember
+            {
+                ConversationId = conv.Id,
+                UserId = req.TargetTenantUserId,
+                DisplayRole = "Resident"
+            });
+        }
+
+        if (!string.IsNullOrWhiteSpace(req.InitialMessage))
+        {
+            var msg = new Message
+            {
+                ConversationId = conv.Id,
+                SenderUserId = uid,
+                SenderName = myTenant.FullName,
+                Body = req.InitialMessage.Trim()
+            };
+            _db.Messages.Add(msg);
+            conv.LastMessageAtUtc = DateTime.UtcNow;
+
+            await _db.SaveChangesAsync(ct);
+
+            await UpsertUnreadChatNotificationAsync(
+                req.TargetTenantUserId,
+                conv.OrganisationId,
+                conv.Id,
+                msg.Id,
+                $"Message from neighbour {myTenant.FullName} ({myProp.Name})",
+                msg.Body,
+                "New message from a fellow tenant under your landlord.",
+                "/tenant?tab=messages",
+                ct);
+
+            await _realtime.BroadcastConversationMessageAsync(conv.Id, new
+            {
+                msg.Id,
+                msg.ConversationId,
+                msg.SenderUserId,
+                msg.SenderName,
+                msg.Body,
+                msg.CreatedAtUtc
+            }, ct);
+        }
+        else
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+
+        return Ok(new ApiEnvelope<object>(true, conv, $"Conversation with {peerTenancyInfo.TenantName} ready."));
+    }
+
+    private async Task<Conversation> EnsureAndSyncCommunityRoomInternalAsync(
+        Guid orgId,
+        Guid? propertyId,
+        Guid callerUserId,
+        bool callerIsStaff,
+        CancellationToken ct)
+    {
+        var org = await _db.Organisations.AsNoTracking().FirstAsync(o => o.Id == orgId, ct);
+        Domain.Modules.Properties.Property? prop = propertyId.HasValue
+            ? await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == propertyId.Value && p.OrganisationId == orgId, ct)
+              ?? throw new KeyNotFoundException("Property not found.")
+            : null;
 
         var room = await _db.Conversations.FirstOrDefaultAsync(
-            c => c.OrganisationId == tenancy.OrganisationId &&
-                 c.PropertyId == tenancy.PropertyId &&
-                 c.ConversationType == ConversationType.GroupChatroom, ct);
+            c => c.OrganisationId == orgId &&
+                 c.PropertyId == propertyId &&
+                 c.ConversationType == ConversationType.GroupChatroom,
+            ct);
+
+        string expectedSubject = prop is not null
+            ? $"{prop.Name} — Building Tenants & Management Room"
+            : $"{org.Name} — All Properties Tenants Community";
 
         if (room is null)
         {
             room = new Conversation
             {
-                OrganisationId = tenancy.OrganisationId,
-                PropertyId = tenancy.PropertyId,
+                OrganisationId = orgId,
+                PropertyId = propertyId,
                 ConversationType = ConversationType.GroupChatroom,
-                Subject = $"{prop.Name} — Residents & Management Chat Room",
+                Subject = expectedSubject,
                 LastMessageAtUtc = DateTime.UtcNow
             };
             _db.Conversations.Add(room);
@@ -648,27 +1336,37 @@ public class OperationsAndCommsController : ControllerBase
             .Select(m => m.UserId)
             .ToListAsync(ct)).ToHashSet();
 
-        // Ensure landlord/managers and all consented property tenants are members of the chat room
         var staffIds = await _db.UserOrganisationMemberships.AsNoTracking()
-            .Where(m => m.OrganisationId == tenancy.OrganisationId && m.IsActive)
+            .Where(m => m.OrganisationId == orgId && m.IsActive)
             .Select(m => m.UserId)
             .ToListAsync(ct);
         if (!staffIds.Contains(org.OwnerUserId))
             staffIds.Add(org.OwnerUserId);
+        if (callerIsStaff && !staffIds.Contains(callerUserId))
+            staffIds.Add(callerUserId);
 
-        var propTenantIds = await _db.Tenancies.AsNoTracking()
-            .Where(t => t.PropertyId == tenancy.PropertyId)
+        var now = DateTime.UtcNow;
+        var activeStatuses = new[] { TenancyStatus.Active, TenancyStatus.ExpiringSoon };
+        var tenanciesQuery = _db.Tenancies.AsNoTracking()
+            .Where(t => t.OrganisationId == orgId && activeStatuses.Contains(t.Status) && t.EndDateUtc >= now);
+        if (propertyId.HasValue)
+            tenanciesQuery = tenanciesQuery.Where(t => t.PropertyId == propertyId.Value);
+
+        var scopedTenantIds = await tenanciesQuery
             .Select(t => t.TenantId)
             .Distinct()
             .ToListAsync(ct);
 
-        var residentUserIds = await _db.Tenants.AsNoTracking()
-            .Where(t => propTenantIds.Contains(t.Id) && t.UserId.HasValue && t.PortalConsentAccepted)
-            .Select(t => t.UserId!.Value)
-            .Distinct()
-            .ToListAsync(ct);
-        if (!residentUserIds.Contains(uid))
-            residentUserIds.Add(uid);
+        var residentUserIds = scopedTenantIds.Count == 0
+            ? new List<Guid>()
+            : await _db.Tenants.AsNoTracking()
+                .Where(t => scopedTenantIds.Contains(t.Id) && t.UserId.HasValue && t.PortalConsentAccepted && t.IsEnabled)
+                .Select(t => t.UserId!.Value)
+                .Distinct()
+                .ToListAsync(ct);
+
+        if (!callerIsStaff && !residentUserIds.Contains(callerUserId))
+            residentUserIds.Add(callerUserId);
 
         bool addedAny = false;
         foreach (var sUid in staffIds.Distinct())
@@ -684,7 +1382,8 @@ public class OperationsAndCommsController : ControllerBase
                 addedAny = true;
             }
         }
-        foreach (var rUid in residentUserIds)
+
+        foreach (var rUid in residentUserIds.Distinct())
         {
             if (existingMembers.Add(rUid))
             {
@@ -699,11 +1398,474 @@ public class OperationsAndCommsController : ControllerBase
         }
 
         if (addedAny)
-        {
             await _db.SaveChangesAsync(ct);
+
+        return room;
+    }
+
+    [HttpPost("landlord/join-community-chatroom")]
+    public async Task<ActionResult<ApiEnvelope<object>>> LandlordJoinOrCreateCommunityChatRoom(
+        [FromBody] LandlordJoinCommunityChatRoomRequest req,
+        CancellationToken ct)
+    {
+        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        await SubscriptionAccessGuard.RequireLandlordFeatureAsync(
+            _db, _currentUser, orgId, SubscriptionFeatureCatalog.TenantMessaging, ct);
+
+        var room = await EnsureAndSyncCommunityRoomInternalAsync(
+            orgId,
+            req.PropertyId,
+            _currentUser.UserId!.Value,
+            callerIsStaff: true,
+            ct);
+
+        return Ok(new ApiEnvelope<object>(true, room, "Community chat room ready."));
+    }
+
+    [HttpPost("tenant-portal/join-property-chatroom")]
+    public async Task<ActionResult<ApiEnvelope<object>>> JoinOrCreatePropertyChatRoom(
+        [FromBody] TenantJoinPropertyChatRoomRequest req,
+        CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var tenancy = await _db.Tenancies.AsNoTracking().FirstOrDefaultAsync(t => t.Id == req.TenancyId, ct)
+                      ?? throw new KeyNotFoundException("Tenancy not found.");
+        bool isMyActivatedTenancy = await OgaLandLord.Application.Modules.Tenancies.TenancyDomainService
+            .IsTenancyActivatedForTenantUserAsync(_db, tenancy.Id, uid, ct);
+        if (!isMyActivatedTenancy)
+            throw new UnauthorizedAccessException("Property residents chat room is locked until an active tenancy is activated on your account.");
+
+        bool buildingScope = string.Equals(req.Scope, "Property", StringComparison.OrdinalIgnoreCase);
+        var room = await EnsureAndSyncCommunityRoomInternalAsync(
+            tenancy.OrganisationId,
+            buildingScope ? tenancy.PropertyId : null,
+            uid,
+            callerIsStaff: false,
+            ct);
+
+        return Ok(new ApiEnvelope<object>(
+            true,
+            room,
+            buildingScope
+                ? "Joined building tenants & management chat room."
+                : "Joined all-properties landlord tenants community chat room."));
+    }
+
+    private static readonly HashSet<string> AllowedChatAttachmentExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".pdf", ".jpg", ".jpeg", ".png", ".webp", ".gif"
+    };
+
+    private static readonly HashSet<string> AllowedChatAttachmentMimeTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "application/pdf",
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif"
+    };
+
+    private static string ResolveAllowedChatContentType(string? rawContentType, string fileName)
+    {
+        string ext = Path.GetExtension(fileName ?? string.Empty).Trim().ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(ext) || !AllowedChatAttachmentExtensions.Contains(ext))
+        {
+            throw new InvalidOperationException(
+                "Only PDF documents and image files (JPG, PNG, WebP, GIF) can be shared in chat.");
         }
 
-        return Ok(new ApiEnvelope<object>(true, room, "Joined property residents chat room."));
+        string inferred = ext switch
+        {
+            ".pdf" => "application/pdf",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".png" => "image/png",
+            ".webp" => "image/webp",
+            ".gif" => "image/gif",
+            _ => throw new InvalidOperationException("Only PDF documents and image files (JPG, PNG, WebP, GIF) can be shared in chat.")
+        };
+
+        string provided = (rawContentType ?? string.Empty).Trim().ToLowerInvariant();
+        if (!string.IsNullOrWhiteSpace(provided) &&
+            provided != "application/octet-stream" &&
+            !AllowedChatAttachmentMimeTypes.Contains(provided))
+        {
+            throw new InvalidOperationException(
+                "Only PDF documents and image files (JPG, PNG, WebP, GIF) can be shared in chat.");
+        }
+
+        bool providedIsPdf = provided == "application/pdf";
+        bool extIsPdf = ext == ".pdf";
+        if (!string.IsNullOrWhiteSpace(provided) && provided != "application/octet-stream" && providedIsPdf != extIsPdf)
+        {
+            throw new InvalidOperationException("Chat attachment file extension does not match its content type.");
+        }
+
+        return inferred;
+    }
+
+    private static void ValidateChatFileSignatureBytes(ReadOnlySpan<byte> header, string resolvedContentType)
+    {
+        if (resolvedContentType == "application/pdf")
+        {
+            if (header.Length < 5 || header[0] != (byte)'%' || header[1] != (byte)'P' || header[2] != (byte)'D' || header[3] != (byte)'F' || header[4] != (byte)'-')
+                throw new InvalidOperationException("Uploaded file is not a valid PDF document.");
+            return;
+        }
+        if (resolvedContentType == "image/png")
+        {
+            if (header.Length < 8 || header[0] != 0x89 || header[1] != (byte)'P' || header[2] != (byte)'N' || header[3] != (byte)'G')
+                throw new InvalidOperationException("Uploaded file is not a valid PNG image.");
+            return;
+        }
+        if (resolvedContentType == "image/jpeg")
+        {
+            if (header.Length < 3 || header[0] != 0xFF || header[1] != 0xD8 || header[2] != 0xFF)
+                throw new InvalidOperationException("Uploaded file is not a valid JPEG image.");
+            return;
+        }
+        if (resolvedContentType == "image/gif")
+        {
+            if (header.Length < 6 || header[0] != (byte)'G' || header[1] != (byte)'I' || header[2] != (byte)'F' || header[3] != (byte)'8')
+                throw new InvalidOperationException("Uploaded file is not a valid GIF image.");
+            return;
+        }
+        if (resolvedContentType == "image/webp")
+        {
+            if (header.Length < 12 ||
+                header[0] != (byte)'R' || header[1] != (byte)'I' || header[2] != (byte)'F' || header[3] != (byte)'F' ||
+                header[8] != (byte)'W' || header[9] != (byte)'E' || header[10] != (byte)'B' || header[11] != (byte)'P')
+                throw new InvalidOperationException("Uploaded file is not a valid WebP image.");
+        }
+    }
+
+    private async Task EnsureActiveMemberAndTenancyForConversationAsync(Conversation conv, Guid uid, CancellationToken ct)
+    {
+        bool isMember = await _db.ConversationMembers.AsNoTracking()
+            .AnyAsync(m => m.ConversationId == conv.Id && m.UserId == uid && !m.IsBlocked, ct);
+        if (!isMember)
+            throw new UnauthorizedAccessException("Not authorised to access this conversation.");
+
+        if (!_currentUser.IsPlatformAdmin &&
+            (conv.ConversationType == ConversationType.PrivateLandlordTenant ||
+             conv.ConversationType == ConversationType.GroupChatroom ||
+             conv.ConversationType == ConversationType.PeerTenantChat))
+        {
+            bool isStaff = conv.OrganisationId.HasValue &&
+                           (await _db.UserOrganisationMemberships.AsNoTracking()
+                                .AnyAsync(m => m.OrganisationId == conv.OrganisationId.Value && m.UserId == uid && m.IsActive, ct) ||
+                            await _db.Organisations.AsNoTracking()
+                                .AnyAsync(o => o.Id == conv.OrganisationId.Value && o.OwnerUserId == uid, ct));
+
+            if (!isStaff &&
+                !await OgaLandLord.Application.Modules.Tenancies.TenancyDomainService.UserHasActiveActivatedTenancyAsync(_db, uid, ct))
+            {
+                throw new UnauthorizedAccessException("Tenancy messaging is locked until an active tenancy is activated on your account.");
+            }
+        }
+    }
+
+    private async Task<object> MapMessageWithSignedAttachmentsAsync(Message m, CancellationToken ct)
+    {
+        var attDtos = new List<object>();
+        foreach (var att in m.Attachments.OrderBy(a => a.CreatedAtUtc))
+        {
+            string viewUrl = att.FileUrl;
+            if (!string.IsNullOrWhiteSpace(att.FileUrl) &&
+                !att.FileUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                !att.FileUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    viewUrl = await _storage.SignObjectReadUrlAsync(att.FileUrl, 180, ct);
+                }
+                catch
+                {
+                    viewUrl = att.FileUrl;
+                }
+            }
+
+            string ctype = !string.IsNullOrWhiteSpace(att.ContentType) && att.ContentType != "application/octet-stream"
+                ? att.ContentType
+                : (Path.GetExtension(att.FileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+                    ? "application/pdf"
+                    : "image/jpeg");
+
+            attDtos.Add(new
+            {
+                att.Id,
+                att.MessageId,
+                att.StorageFileId,
+                att.FileName,
+                ObjectKey = att.FileUrl,
+                ViewUrl = viewUrl,
+                ContentType = ctype,
+                IsImage = ctype.StartsWith("image/", StringComparison.OrdinalIgnoreCase),
+                IsPdf = ctype.Equals("application/pdf", StringComparison.OrdinalIgnoreCase)
+            });
+        }
+
+        return new
+        {
+            m.Id,
+            m.ConversationId,
+            m.SenderUserId,
+            m.SenderName,
+            m.Body,
+            m.CreatedAtUtc,
+            Attachments = attDtos
+        };
+    }
+
+    [HttpPost("conversations/{id:guid}/upload-attachment")]
+    [RequestSizeLimit(15_728_640)]
+    public async Task<ActionResult<ApiEnvelope<object>>> UploadChatAttachment(
+        Guid id,
+        IFormFile file,
+        CancellationToken ct = default)
+    {
+        if (file is null || file.Length == 0)
+            throw new InvalidOperationException("Please select a PDF or image file to share.");
+        if (file.Length > 15 * 1024 * 1024)
+            throw new InvalidOperationException("Chat attachment size cannot exceed 15 MB.");
+
+        var uid = _currentUser.UserId!.Value;
+        var conv = await _db.Conversations.AsNoTracking().FirstOrDefaultAsync(c => c.Id == id, ct)
+                   ?? throw new KeyNotFoundException("Conversation not found.");
+
+        await EnsureActiveMemberAndTenancyForConversationAsync(conv, uid, ct);
+
+        string resolvedContentType = ResolveAllowedChatContentType(file.ContentType, file.FileName);
+
+        await using var rawStream = file.OpenReadStream();
+        using var ms = new MemoryStream();
+        await rawStream.CopyToAsync(ms, ct);
+        var bytes = ms.ToArray();
+        ValidateChatFileSignatureBytes(bytes.AsSpan(0, Math.Min(bytes.Length, 32)), resolvedContentType);
+
+        ms.Position = 0;
+        var stored = await _storage.UploadDirectAsync(
+            uid,
+            conv.OrganisationId,
+            file.FileName,
+            resolvedContentType,
+            ms,
+            isPublic: false,
+            scope: conv.OrganisationId.HasValue ? "organisation" : "personal",
+            category: "chat",
+            ct);
+
+        string previewUrl = await _storage.SignObjectReadUrlAsync(stored.ObjectKey, 180, ct);
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            StorageFileId = stored.Id,
+            ObjectKey = stored.ObjectKey,
+            FileName = stored.OriginalFileName,
+            ContentType = resolvedContentType,
+            PreviewUrl = previewUrl,
+            IsImage = resolvedContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase),
+            IsPdf = resolvedContentType.Equals("application/pdf", StringComparison.OrdinalIgnoreCase)
+        }, "Chat attachment uploaded."));
+    }
+
+    [HttpGet("conversations/{id:guid}/attachments/{attachmentId:guid}/url")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetChatAttachmentSignedUrl(
+        Guid id,
+        Guid attachmentId,
+        CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var conv = await _db.Conversations.AsNoTracking().FirstOrDefaultAsync(c => c.Id == id, ct)
+                   ?? throw new KeyNotFoundException("Conversation not found.");
+
+        await EnsureActiveMemberAndTenancyForConversationAsync(conv, uid, ct);
+
+        var att = await (
+            from a in _db.MessageAttachments.AsNoTracking()
+            join m in _db.Messages.AsNoTracking() on a.MessageId equals m.Id
+            where a.Id == attachmentId && m.ConversationId == id
+            select a).FirstOrDefaultAsync(ct)
+            ?? throw new KeyNotFoundException("Chat attachment not found.");
+
+        string url = att.FileUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+            ? att.FileUrl
+            : await _storage.SignObjectReadUrlAsync(att.FileUrl, 120, ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            Url = url,
+            att.FileName,
+            att.ContentType
+        }));
+    }
+
+    [HttpPost("conversations/{id:guid}/typing")]
+    public async Task<ActionResult<ApiEnvelope<object>>> SendTypingIndicator(
+        Guid id,
+        [FromBody] TypingStatusRequest req,
+        CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var conv = await _db.Conversations.AsNoTracking().FirstOrDefaultAsync(c => c.Id == id, ct)
+                   ?? throw new KeyNotFoundException("Conversation not found.");
+
+        await EnsureActiveMemberAndTenancyForConversationAsync(conv, uid, ct);
+
+        string senderName = !string.IsNullOrWhiteSpace(req.SenderName)
+            ? req.SenderName.Trim()
+            : (_currentUser.Email ?? "Participant");
+
+        await _realtime.BroadcastTypingStatusAsync(id, uid, senderName, req.IsTyping, ct);
+        return Ok(new ApiEnvelope<object>(true, new { Sent = true }));
+    }
+
+    private static bool IsChatNotificationEvent(string? eventType) =>
+        string.Equals(eventType, "NewMessage", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(eventType, "UnansweredChatMessage", StringComparison.OrdinalIgnoreCase);
+
+    private static Guid? TryExtractConversationIdFromNotificationKey(string? deduplicationKey)
+    {
+        if (string.IsNullOrWhiteSpace(deduplicationKey))
+            return null;
+
+        const string chatPrefix = "chat-conv:";
+        const string unansweredPrefix = "unanswered-chat-30m:";
+        string? remainder = null;
+
+        if (deduplicationKey.StartsWith(chatPrefix, StringComparison.OrdinalIgnoreCase))
+            remainder = deduplicationKey[chatPrefix.Length..];
+        else if (deduplicationKey.StartsWith(unansweredPrefix, StringComparison.OrdinalIgnoreCase))
+            remainder = deduplicationKey[unansweredPrefix.Length..];
+
+        if (string.IsNullOrWhiteSpace(remainder))
+            return null;
+
+        int colonIdx = remainder.IndexOf(':');
+        string guidPart = colonIdx > 0 ? remainder[..colonIdx] : remainder;
+        return Guid.TryParse(guidPart, out var parsed) ? parsed : null;
+    }
+
+    /// <summary>
+    /// Logs a single unread chat notification per conversation for the recipient (updating in-place if already unread)
+    /// without sending immediate emails. Once the chat is read, the notification is purged from the notification log.
+    /// </summary>
+    private async Task UpsertUnreadChatNotificationAsync(
+        Guid recipientUserId,
+        Guid? orgId,
+        Guid conversationId,
+        Guid messageId,
+        string title,
+        string body,
+        string safePreview,
+        string actionRoute,
+        CancellationToken ct)
+    {
+        string convKeyPrefix = $"chat-conv:{conversationId}:";
+        string newDedupKey = $"{convKeyPrefix}{messageId}";
+
+        var existingUnread = await _db.Notifications
+            .Where(n => n.UserId == recipientUserId &&
+                        !n.IsRead &&
+                        n.EventType == "NewMessage" &&
+                        n.DeduplicationKey != null &&
+                        n.DeduplicationKey.StartsWith(convKeyPrefix))
+            .OrderByDescending(n => n.CreatedAtUtc)
+            .FirstOrDefaultAsync(ct);
+
+        if (existingUnread is not null)
+        {
+            existingUnread.Title = title;
+            existingUnread.Body = body;
+            existingUnread.SafePushPreviewText = safePreview;
+            existingUnread.ActionRoute = actionRoute;
+            existingUnread.DeduplicationKey = newDedupKey;
+            existingUnread.CreatedAtUtc = DateTime.UtcNow;
+            await _db.SaveChangesAsync(ct);
+
+            await _realtime.SendUserNotificationAsync(recipientUserId, new
+            {
+                existingUnread.Id,
+                existingUnread.EventType,
+                existingUnread.Title,
+                existingUnread.SafePushPreviewText,
+                existingUnread.ActionRoute,
+                existingUnread.CreatedAtUtc
+            }, ct);
+            return;
+        }
+
+        await _notifications.NotifyUserAsync(
+            recipientUserId,
+            orgId,
+            "NewMessage",
+            title,
+            body,
+            safePreview,
+            actionRoute,
+            deduplicationKey: newDedupKey,
+            sendEmail: false,
+            ct: ct);
+    }
+
+    /// <summary>
+    /// Removes read chat notifications for a user so the notification log ONLY contains unread chats
+    /// (non-chat platform notifications remain preserved in the notification log).
+    /// </summary>
+    private async Task<int> PurgeReadChatNotificationsForUserAsync(
+        Guid uid,
+        Guid? specificReadConversationId,
+        CancellationToken ct)
+    {
+        var userChatNotifs = await _db.Notifications
+            .Where(n => n.UserId == uid &&
+                        (n.EventType == "NewMessage" || n.EventType == "UnansweredChatMessage"))
+            .ToListAsync(ct);
+
+        if (userChatNotifs.Count == 0)
+            return 0;
+
+        var memberReadByConv = await _db.ConversationMembers.AsNoTracking()
+            .Where(m => m.UserId == uid)
+            .ToDictionaryAsync(m => m.ConversationId, m => m.LastReadAtUtc, ct);
+
+        var toRemove = userChatNotifs.Where(n =>
+        {
+            if (n.IsRead)
+                return true;
+
+            var convId = TryExtractConversationIdFromNotificationKey(n.DeduplicationKey);
+            if (specificReadConversationId.HasValue)
+            {
+                if (convId == specificReadConversationId.Value)
+                    return true;
+                // Legacy chat notification without conversation key created before or at read time
+                if (!convId.HasValue && n.CreatedAtUtc <= DateTime.UtcNow)
+                    return true;
+            }
+
+            if (convId.HasValue &&
+                memberReadByConv.TryGetValue(convId.Value, out var lastRead) &&
+                lastRead.HasValue &&
+                lastRead.Value >= n.CreatedAtUtc)
+            {
+                return true;
+            }
+
+            return false;
+        }).ToList();
+
+        if (toRemove.Count == 0)
+            return 0;
+
+        var removeIds = toRemove.Select(x => x.Id).ToList();
+        var deliveries = await _db.NotificationDeliveries
+            .Where(d => removeIds.Contains(d.NotificationId))
+            .ToListAsync(ct);
+        if (deliveries.Count > 0)
+            _db.NotificationDeliveries.RemoveRange(deliveries);
+
+        _db.Notifications.RemoveRange(toRemove);
+        await _db.SaveChangesAsync(ct);
+        return toRemove.Count;
     }
 
     [HttpGet("conversations/{id:guid}/messages")]
@@ -716,79 +1878,134 @@ public class OperationsAndCommsController : ControllerBase
         member.LastReadAtUtc = DateTime.UtcNow;
         await _db.SaveChangesAsync(ct);
 
+        int purgedCount = await PurgeReadChatNotificationsForUserAsync(uid, id, ct);
+        if (purgedCount > 0)
+        {
+            await _realtime.SendUserNotificationAsync(uid, new { EventType = "ChatReadSync", ConversationId = id }, ct);
+        }
+
         var messages = await _db.Messages.AsNoTracking()
             .Include(m => m.Attachments)
             .Where(m => m.ConversationId == id)
             .OrderBy(m => m.CreatedAtUtc)
             .ToListAsync(ct);
 
-        return Ok(new ApiEnvelope<object>(true, messages));
+        var mapped = new List<object>(messages.Count);
+        foreach (var m in messages)
+        {
+            mapped.Add(await MapMessageWithSignedAttachmentsAsync(m, ct));
+        }
+
+        return Ok(new ApiEnvelope<object>(true, mapped));
     }
 
     [HttpPost("conversations/{id:guid}/messages")]
     public async Task<ActionResult<ApiEnvelope<object>>> SendMessage(Guid id, [FromBody] SendMessageRequest req, CancellationToken ct)
     {
         var uid = _currentUser.UserId!.Value;
-        bool isMember = await _db.ConversationMembers.AsNoTracking()
-            .AnyAsync(m => m.ConversationId == id && m.UserId == uid && !m.IsBlocked, ct);
-        if (!isMember)
-            throw new UnauthorizedAccessException("Not authorised to post to this conversation.");
+        var conv = await _db.Conversations.FirstOrDefaultAsync(c => c.Id == id, ct)
+                   ?? throw new KeyNotFoundException("Conversation not found.");
 
-        var conv = await _db.Conversations.FirstAsync(c => c.Id == id, ct);
+        await EnsureActiveMemberAndTenancyForConversationAsync(conv, uid, ct);
+
+        bool hasTypedAttachments = req.Attachments is { Count: > 0 };
+        bool hasLegacyUrls = req.AttachmentUrls is not null && req.AttachmentUrls.Any(x => !string.IsNullOrWhiteSpace(x));
+        string trimmedBody = req.Body?.Trim() ?? string.Empty;
+
+        if (string.IsNullOrWhiteSpace(trimmedBody) && !hasTypedAttachments && !hasLegacyUrls)
+            throw new InvalidOperationException("Please enter a message or attach a PDF or image file.");
+
         var profile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == uid, ct);
-        string senderName = profile is not null ? $"{profile.FirstName} {profile.LastName}" : (_currentUser.Email ?? "User");
+        var tenantSender = conv.OrganisationId.HasValue
+            ? await _db.Tenants.AsNoTracking().FirstOrDefaultAsync(t => t.OrganisationId == conv.OrganisationId.Value && t.UserId == uid, ct)
+            : null;
+        string senderName = tenantSender is not null && !string.IsNullOrWhiteSpace(tenantSender.FullName)
+            ? tenantSender.FullName
+            : (profile is not null ? $"{profile.FirstName} {profile.LastName}".Trim() : (_currentUser.Email ?? "User"));
 
         var msg = new Message
         {
             ConversationId = id,
             SenderUserId = uid,
             SenderName = senderName,
-            Body = req.Body.Trim()
+            Body = trimmedBody
         };
         _db.Messages.Add(msg);
 
-        if (req.AttachmentUrls is not null)
+        if (hasTypedAttachments)
         {
-            foreach (var u in req.AttachmentUrls.Where(x => !string.IsNullOrWhiteSpace(x)))
+            var objectKeys = req.Attachments!.Select(a => a.ObjectKey).Where(k => !string.IsNullOrWhiteSpace(k)).ToList();
+            await ValidateAttachmentReferencesAsync(uid, conv.OrganisationId, objectKeys, ct);
+
+            foreach (var att in req.Attachments!.Where(a => !string.IsNullOrWhiteSpace(a.ObjectKey)))
             {
-                _db.MessageAttachments.Add(new MessageAttachment
+                string safeContentType = ResolveAllowedChatContentType(att.ContentType, att.FileName);
+                var entity = new MessageAttachment
                 {
                     MessageId = msg.Id,
-                    FileName = Path.GetFileName(u),
-                    FileUrl = u.Trim()
-                });
+                    StorageFileId = att.StorageFileId,
+                    FileName = Path.GetFileName(att.FileName),
+                    FileUrl = att.ObjectKey.Trim(),
+                    ContentType = safeContentType
+                };
+                msg.Attachments.Add(entity);
+                _db.MessageAttachments.Add(entity);
+            }
+        }
+
+        if (hasLegacyUrls)
+        {
+            await ValidateAttachmentReferencesAsync(uid, conv.OrganisationId, req.AttachmentUrls!, ct);
+            foreach (var u in req.AttachmentUrls!.Where(x => !string.IsNullOrWhiteSpace(x)))
+            {
+                string fileName = Path.GetFileName(u.Split('?')[0]);
+                string safeContentType = ResolveAllowedChatContentType(null, fileName);
+                var entity = new MessageAttachment
+                {
+                    MessageId = msg.Id,
+                    FileName = fileName,
+                    FileUrl = u.Trim(),
+                    ContentType = safeContentType
+                };
+                msg.Attachments.Add(entity);
+                _db.MessageAttachments.Add(entity);
             }
         }
 
         conv.LastMessageAtUtc = DateTime.UtcNow;
         await _db.SaveChangesAsync(ct);
 
-        var recipientUserIds = await _db.ConversationMembers.AsNoTracking()
+        string notifPreview = !string.IsNullOrWhiteSpace(msg.Body)
+            ? $"{senderName}: {msg.Body}"
+            : $"{senderName} shared {msg.Attachments.Count} file(s)";
+
+        var recipientMembers = await _db.ConversationMembers.AsNoTracking()
             .Where(m => m.ConversationId == id && m.UserId != uid && !m.IsBlocked && !m.IsMuted)
-            .Select(m => m.UserId)
+            .Select(m => new { m.UserId, m.DisplayRole })
             .ToListAsync(ct);
-        foreach (var rUid in recipientUserIds)
+        foreach (var rec in recipientMembers)
         {
-            await _notifications.NotifyUserAsync(
-                rUid, conv.OrganisationId,
-                "NewMessage",
+            bool isRecipientTenant = rec.DisplayRole == "Tenant" || rec.DisplayRole == "Resident";
+            string targetRoute = isRecipientTenant
+                ? (conv.ConversationType == ConversationType.GroupChatroom ? "/tenant?tab=chat-room" : "/tenant?tab=messages")
+                : "/landlord";
+            await UpsertUnreadChatNotificationAsync(
+                rec.UserId,
+                conv.OrganisationId,
+                id,
+                msg.Id,
                 $"New Message in '{conv.Subject}'",
-                $"{senderName}: {msg.Body}",
+                notifPreview,
                 "You have a new message on OgaLandLord.",
-                "/landlord", null, ct);
+                targetRoute,
+                ct);
         }
 
-        await _realtime.BroadcastConversationMessageAsync(id, new
-        {
-            msg.Id,
-            msg.ConversationId,
-            msg.SenderUserId,
-            msg.SenderName,
-            msg.Body,
-            msg.CreatedAtUtc
-        }, ct);
+        var mappedPayload = await MapMessageWithSignedAttachmentsAsync(msg, ct);
+        await _realtime.BroadcastConversationMessageAsync(id, mappedPayload, ct);
+        await _realtime.BroadcastTypingStatusAsync(id, uid, senderName, false, ct);
 
-        return Ok(new ApiEnvelope<object>(true, msg));
+        return Ok(new ApiEnvelope<object>(true, mappedPayload));
     }
 
     // --- Announcements & Notifications & Signed Files ---
@@ -842,11 +2059,23 @@ public class OperationsAndCommsController : ControllerBase
     }
 
     [HttpGet("notifications")]
-    public async Task<ActionResult<ApiEnvelope<object>>> GetNotifications(CancellationToken ct)
+    public async Task<ActionResult<ApiEnvelope<object>>> GetNotifications(
+        [FromQuery] bool includeRead = false,
+        CancellationToken ct = default)
     {
         var uid = _currentUser.UserId!.Value;
-        var list = await _db.Notifications.AsNoTracking()
-            .Where(n => n.UserId == uid)
+        await PurgeReadChatNotificationsForUserAsync(uid, null, ct);
+
+        var query = _db.Notifications.AsNoTracking()
+            .Where(n => n.UserId == uid &&
+                        !((n.EventType == "NewMessage" || n.EventType == "UnansweredChatMessage") && n.IsRead));
+
+        if (!includeRead)
+        {
+            query = query.Where(n => !n.IsRead);
+        }
+
+        var list = await query
             .OrderByDescending(n => n.CreatedAtUtc)
             .Take(50)
             .ToListAsync(ct);
@@ -859,10 +2088,82 @@ public class OperationsAndCommsController : ControllerBase
         var uid = _currentUser.UserId!.Value;
         var n = await _db.Notifications.FirstOrDefaultAsync(x => x.Id == id && x.UserId == uid, ct)
                 ?? throw new KeyNotFoundException("Notification not found.");
+
+        if (IsChatNotificationEvent(n.EventType))
+        {
+            var convId = TryExtractConversationIdFromNotificationKey(n.DeduplicationKey);
+            if (convId.HasValue)
+            {
+                var member = await _db.ConversationMembers
+                    .FirstOrDefaultAsync(m => m.ConversationId == convId.Value && m.UserId == uid, ct);
+                if (member is not null)
+                    member.LastReadAtUtc = DateTime.UtcNow;
+            }
+
+            var deliveries = await _db.NotificationDeliveries.Where(d => d.NotificationId == n.Id).ToListAsync(ct);
+            if (deliveries.Count > 0)
+                _db.NotificationDeliveries.RemoveRange(deliveries);
+
+            _db.Notifications.Remove(n);
+            await _db.SaveChangesAsync(ct);
+
+            if (convId.HasValue)
+                await PurgeReadChatNotificationsForUserAsync(uid, convId.Value, ct);
+
+            return Ok(new ApiEnvelope<object>(true, new { Id = id, RemovedReadChat = true }));
+        }
+
         n.IsRead = true;
         n.ReadAtUtc = DateTime.UtcNow;
         await _db.SaveChangesAsync(ct);
         return Ok(new ApiEnvelope<object>(true, n));
+    }
+
+    [HttpPost("notifications/read-all")]
+    public async Task<ActionResult<ApiEnvelope<object>>> MarkAllNotificationsRead(CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var unread = await _db.Notifications
+            .Where(x => x.UserId == uid && !x.IsRead)
+            .ToListAsync(ct);
+
+        var now = DateTime.UtcNow;
+        var chatNotifIds = new List<Guid>();
+        foreach (var n in unread)
+        {
+            if (IsChatNotificationEvent(n.EventType))
+            {
+                chatNotifIds.Add(n.Id);
+            }
+            else
+            {
+                n.IsRead = true;
+                n.ReadAtUtc = now;
+            }
+        }
+
+        var myMemberships = await _db.ConversationMembers.Where(m => m.UserId == uid).ToListAsync(ct);
+        foreach (var m in myMemberships)
+        {
+            m.LastReadAtUtc = now;
+        }
+
+        if (chatNotifIds.Count > 0)
+        {
+            var deliveries = await _db.NotificationDeliveries
+                .Where(d => chatNotifIds.Contains(d.NotificationId))
+                .ToListAsync(ct);
+            if (deliveries.Count > 0)
+                _db.NotificationDeliveries.RemoveRange(deliveries);
+
+            var chatRows = unread.Where(x => chatNotifIds.Contains(x.Id)).ToList();
+            _db.Notifications.RemoveRange(chatRows);
+        }
+
+        await _db.SaveChangesAsync(ct);
+        await PurgeReadChatNotificationsForUserAsync(uid, null, ct);
+
+        return Ok(new ApiEnvelope<object>(true, new { MarkedReadCount = unread.Count }));
     }
 
     [HttpGet("notifications/preferences")]
@@ -958,6 +2259,13 @@ public class OperationsAndCommsController : ControllerBase
     [HttpPost("files/{id:guid}/complete")]
     public async Task<ActionResult<ApiEnvelope<object>>> CompleteSignedUpload(Guid id, [FromQuery] string? sha256, CancellationToken ct)
     {
+        var uid = _currentUser.UserId!.Value;
+        var file = await _db.StoredFiles.AsNoTracking().FirstOrDefaultAsync(f => f.Id == id, ct)
+                   ?? throw new KeyNotFoundException("Pending file record not found.");
+
+        if (!_currentUser.IsPlatformAdmin && file.UploadedByUserId != uid)
+            throw new UnauthorizedAccessException("Not authorised to complete this upload.");
+
         var completed = await _storage.CompleteAndVerifyUploadAsync(id, sha256, ct);
         return Ok(new ApiEnvelope<object>(true, completed, "File scanned and activated."));
     }

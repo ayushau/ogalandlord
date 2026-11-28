@@ -52,6 +52,7 @@ public class AIUsageRecord : BaseEntity
     public decimal CreditsUsed { get; set; } // WeightedTokens / 1000m (1 credit = 1000 in / 250 out)
     public decimal? CreditsBalanceAfter { get; set; }
     public decimal PricePerCreditNgn { get; set; }
+    public decimal ProfitMarginPercent { get; set; } = AiCreditCalculator.DefaultTenantProfitMarginPercent;
     public decimal ChargedAmountNgn { get; set; }
     public decimal ChargedAmountUsd { get; set; }
     public decimal InputCostPer1kTokensUsd { get; set; }
@@ -100,6 +101,7 @@ public class TenantAiCreditTransaction : BaseEntity
     public decimal BalanceBefore { get; set; }
     public decimal BalanceAfter { get; set; }
     public decimal PricePerCreditNgn { get; set; }
+    public decimal ProfitMarginPercent { get; set; } = AiCreditCalculator.DefaultTenantProfitMarginPercent;
     public decimal ChargedAmountNgn { get; set; }
     public decimal ProviderCostNgn { get; set; }
     public decimal ProfitNgn { get; set; }
@@ -113,11 +115,13 @@ public static class AiCreditCalculator
     public const int OutputToInputWeight = 4; // 1 output token = 4 input tokens (1000 / 250 = 4:1)
     public const decimal DefaultPricePerCreditNgn = 50.00m;
     public const decimal DefaultMinCreditPurchase = 10.00m;
+    public const decimal DefaultTenantProfitMarginPercent = 500.00m;
 
     public sealed record TenantCallCreditEconomics(
         int WeightedTokens,
         decimal CreditsUsed,
         decimal PricePerCreditNgn,
+        decimal ProfitMarginPercent,
         decimal ChargedAmountNgn,
         decimal ChargedAmountUsd,
         decimal ProfitNgn,
@@ -132,27 +136,41 @@ public static class AiCreditCalculator
         return (weighted, credits);
     }
 
+    /// <summary>
+    /// Computes Tenant AI request billing from the provider amount spent (NGN) and configured provider profit margin (%).
+    /// Example: If provider spend = ₦1.00 and profit margin = 500%, ChargedAmountNgn = ₦1.00 * (500 / 100) = ₦5.00,
+    /// and equivalent credits deducted = ChargedAmountNgn / PricePerCreditNgn.
+    /// </summary>
     public static TenantCallCreditEconomics CalculateTenantCallEconomics(
         int promptTokens,
         int completionTokens,
         decimal pricePerCreditNgn,
         decimal providerCostUsd,
         decimal providerCostNgn,
-        decimal usdToNgnRate)
+        decimal usdToNgnRate,
+        decimal profitMarginPercent = DefaultTenantProfitMarginPercent)
     {
-        var (weighted, creditsUsed) = CalculateCreditsFromTokens(promptTokens, completionTokens);
+        var (weighted, _) = CalculateCreditsFromTokens(promptTokens, completionTokens);
         decimal effectiveCreditPrice = pricePerCreditNgn > 0m ? pricePerCreditNgn : DefaultPricePerCreditNgn;
+        decimal effectiveMarginPercent = profitMarginPercent > 0m ? profitMarginPercent : DefaultTenantProfitMarginPercent;
         decimal effectiveFx = usdToNgnRate > 0m ? usdToNgnRate : AiModelPricingCatalog.DefaultUsdToNgnRate;
 
-        decimal chargedNgn = decimal.Round(creditsUsed * effectiveCreditPrice, 4);
+        decimal safeProviderCostNgn = Math.Max(0m, providerCostNgn);
+        decimal safeProviderCostUsd = Math.Max(0m, providerCostUsd);
+
+        decimal chargedNgn = decimal.Round(safeProviderCostNgn * (effectiveMarginPercent / 100m), 4);
         decimal chargedUsd = decimal.Round(chargedNgn / effectiveFx, 6);
-        decimal profitNgn = decimal.Round(chargedNgn - providerCostNgn, 4);
-        decimal profitUsd = decimal.Round(chargedUsd - providerCostUsd, 6);
+        decimal creditsUsed = effectiveCreditPrice > 0m
+            ? decimal.Round(chargedNgn / effectiveCreditPrice, 4)
+            : 0m;
+        decimal profitNgn = decimal.Round(chargedNgn - safeProviderCostNgn, 4);
+        decimal profitUsd = decimal.Round(chargedUsd - safeProviderCostUsd, 6);
 
         return new TenantCallCreditEconomics(
             weighted,
             creditsUsed,
             effectiveCreditPrice,
+            effectiveMarginPercent,
             chargedNgn,
             chargedUsd,
             profitNgn,
@@ -219,6 +237,63 @@ public static class AiModelPricingCatalog
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Determines whether a configured provider + model supports live web browsing / web search tools.
+    /// Local Ollama models and non-web OpenAI models (e.g., gpt-4.1-nano, o1-mini, o3-mini, gpt-3.5)
+    /// operate strictly in OgaLandLord database-only mode.
+    /// </summary>
+    public static bool SupportsWebBrowsing(string? provider, string? rawModelName)
+    {
+        if (string.IsNullOrWhiteSpace(rawModelName))
+            return false;
+
+        if (string.Equals(provider?.Trim(), "Ollama", StringComparison.OrdinalIgnoreCase) ||
+            IsOllamaModel(rawModelName))
+        {
+            return false;
+        }
+
+        string cleaned = rawModelName.Trim();
+        if (cleaned.StartsWith("openai:", StringComparison.OrdinalIgnoreCase))
+            cleaned = cleaned["openai:".Length..].Trim();
+        if (cleaned.Contains(" (", StringComparison.Ordinal))
+            cleaned = cleaned.Split(" (", 2)[0].Trim();
+
+        string lower = cleaned.ToLowerInvariant();
+        if (lower.Contains("deterministic") ||
+            lower.StartsWith("ogl-") ||
+            lower.Contains("noweb") ||
+            lower.Contains("offline"))
+        {
+            return false;
+        }
+
+        if (lower.Contains("gpt-4.1-nano") ||
+            lower.StartsWith("gpt-3.5") ||
+            lower.StartsWith("gpt-4-turbo") ||
+            lower.StartsWith("gpt-4-0613") ||
+            lower.StartsWith("gpt-4-0314") ||
+            lower.StartsWith("gpt-4-32k") ||
+            lower == "gpt-4" ||
+            lower.StartsWith("o1") ||
+            lower.StartsWith("o3-mini") ||
+            lower.StartsWith("babbage") ||
+            lower.StartsWith("davinci") ||
+            lower.Contains("instruct"))
+        {
+            return false;
+        }
+
+        return lower.StartsWith("gpt-5") ||
+               lower.StartsWith("gpt-4o") ||
+               lower.StartsWith("gpt-4.1") ||
+               lower.StartsWith("gpt-6") ||
+               lower.StartsWith("o3") ||
+               lower.StartsWith("o4") ||
+               lower.Contains("search") ||
+               lower.Contains("web");
     }
 
     public static ModelRateSpec ResolveModelRates(string? rawModelName, IEnumerable<AIModel>? configuredModels = null)
