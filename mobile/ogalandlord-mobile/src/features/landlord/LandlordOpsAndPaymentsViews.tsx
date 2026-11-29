@@ -25,18 +25,20 @@ import {
   SecondaryButton,
   StatusBadge,
 } from '../../design-system/DesignSystem';
+import { LandlordReceivablesMobileView } from '../shared/BillsAndReceivablesViews';
 
 /**
- * 1. LANDLORD PAYMENTS & OFF-PLATFORM RENT LEDGER VIEW
+ * 1. LANDLORD PAYMENTS, RECEIVABLES & OFF-PLATFORM RENT LEDGER VIEW
  * Strictly enforces Commercial Rule §10: Rent, service charges, deposits & utilities are paid directly off-platform!
  */
 export const LandlordPaymentsView: React.FC<{
   organisationId: string | null;
   properties: any[];
-  initialFilter?: 'all' | 'arrears' | 'receipts' | 'expenses';
-}> = ({ organisationId, properties, initialFilter = 'all' }) => {
+  initialFilter?: 'receivables' | 'all' | 'arrears' | 'receipts' | 'expenses';
+  onOpenChatWithTenant?: (tenancyId: string) => void;
+}> = ({ organisationId, properties, initialFilter = 'receivables', onOpenChatWithTenant }) => {
   const { fs, t } = usePreferences();
-  const [subView, setSubView] = useState<'all' | 'arrears' | 'receipts' | 'expenses'>(
+  const [subView, setSubView] = useState<'receivables' | 'all' | 'arrears' | 'receipts' | 'expenses'>(
     initialFilter
   );
   const [loading, setLoading] = useState(false);
@@ -145,6 +147,7 @@ export const LandlordPaymentsView: React.FC<{
       {/* Filter Pills */}
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
         {[
+          ['receivables', '💰 Receivables (≤ 10d)'],
           ['all', `All Rent Records (${obligations.length})`],
           ['arrears', `Outstanding (${arrearsOnly.length})`],
           ['receipts', `Receipts (${receipts.length})`],
@@ -171,7 +174,12 @@ export const LandlordPaymentsView: React.FC<{
         })}
       </ScrollView>
 
-      {loading ? (
+      {subView === 'receivables' ? (
+        <LandlordReceivablesMobileView
+          organisationId={organisationId}
+          onOpenChatWithTenant={(tenancyId) => onOpenChatWithTenant?.(tenancyId)}
+        />
+      ) : loading ? (
         <ActivityIndicator size="large" color={COLORS.emerald} />
       ) : subView === 'all' || subView === 'arrears' ? (
         displayedObligations.length === 0 ? (

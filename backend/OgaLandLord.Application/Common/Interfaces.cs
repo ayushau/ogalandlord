@@ -75,6 +75,7 @@ public interface IAppDbContext
     DbSet<Refund> Refunds { get; }
     DbSet<Expense> Expenses { get; }
     DbSet<PaymentReconciliation> PaymentReconciliations { get; }
+    DbSet<TenancyBill> TenancyBills { get; }
 
     // Maintenance
     DbSet<MaintenanceRequest> MaintenanceRequests { get; }

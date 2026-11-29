@@ -40,7 +40,8 @@ public static class AuditLogHumaniser
             code.StartsWith("Deposit.", StringComparison.OrdinalIgnoreCase) ||
             code.StartsWith("Refund.", StringComparison.OrdinalIgnoreCase) ||
             code.StartsWith("Expense.", StringComparison.OrdinalIgnoreCase) ||
-            entity is "Payment" or "RentObligation" or "RentSchedule" or "Receipt" or "Deposit" or "Refund" or "Expense")
+            code.StartsWith("TenancyBill.", StringComparison.OrdinalIgnoreCase) ||
+            entity is "Payment" or "RentObligation" or "RentSchedule" or "Receipt" or "Deposit" or "Refund" or "Expense" or "TenancyBill")
             return "Finance & Payments";
 
         if (code.StartsWith("Maintenance.", StringComparison.OrdinalIgnoreCase) ||
@@ -168,6 +169,11 @@ public static class AuditLogHumaniser
             "Payment.GatewayVerified" or "Payment.Confirmed" => ("Payments", "Online rent payment was received and confirmed"),
             "Payment.Reversed" => ("Payments", "Reversed a recorded payment and cancelled its receipt"),
 
+            "TenancyBill.Created" => ("Receivables", detail ?? "Scheduled an upcoming service charge bill"),
+            "TenancyBill.TenantMarkedPaid" => ("Receivables", detail ?? "Tenant uploaded payment receipt and marked service bill(s) as paid"),
+            "TenancyBill.ConfirmedPaid" => ("Receivables", detail ?? "Confirmed service bill payment as Paid"),
+            "TenancyBill.Disputed" => ("Receivables", detail ?? "Added a dispute comment on a tenant bill payment"),
+
             "Maintenance.Submitted" => ("Maintenance", detail is not null
                 ? $"Submitted a maintenance request ({detail})"
                 : "Submitted a new apartment maintenance request"),
@@ -197,6 +203,10 @@ public static class AuditLogHumaniser
 
             if (root.TryGetProperty("summary", out var s) && s.ValueKind == JsonValueKind.String)
                 return s.GetString();
+            if (root.TryGetProperty("Detail", out var dt) && dt.ValueKind == JsonValueKind.String)
+                return dt.GetString();
+            if (root.TryGetProperty("detail", out var dt2) && dt2.ValueKind == JsonValueKind.String)
+                return dt2.GetString();
             if (root.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String)
                 return t.GetString();
             if (root.TryGetProperty("billName", out var bn) && bn.ValueKind == JsonValueKind.String)

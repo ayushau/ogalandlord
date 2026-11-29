@@ -7,6 +7,7 @@ import {
   Bath,
   BedDouble,
   Bell,
+  BellRing,
   Bot,
   Building2,
   Camera,
@@ -77,6 +78,10 @@ import { performPlatformCheckout } from '../lib/checkout';
 import { useAuth } from '../context/AuthContext';
 import { useRuntimeMode } from '../hooks/useRuntimeMode';
 import { useNigeriaLocations } from '../hooks/useNigeriaLocations';
+import {
+  TenantUpcomingBillsModule,
+  TenantUpcomingBillsPayload,
+} from '../components/TenantUpcomingBillsModule';
 
 interface UploadedPhotoDraft {
   localId: string;
@@ -91,6 +96,7 @@ type TenantSection =
   | 'my-tenancy'
   | 'activate-invitation'
   | 'agreements'
+  | 'upcoming-bills'
   | 'payments'
   | 'maintenance'
   | 'announcements'
@@ -155,6 +161,13 @@ const TENANT_NAV_GROUPS: TenantNavGroup[] = [
     groupLabel: 'Payments & Records',
     parentIcon: CreditCard,
     items: [
+      {
+        id: 'upcoming-bills',
+        icon: BellRing,
+        label: 'Upcoming Bills',
+        pageTitle: 'Upcoming Service Charges & Bills (Next 10 Days)',
+        requiresTenancy: true,
+      },
       {
         id: 'payments',
         icon: CreditCard,
@@ -281,6 +294,10 @@ export const TenantPortalPage: React.FC = () => {
   const [summaryLoaded, setSummaryLoaded] = useState<boolean>(false);
   const [selectedTenancyId, setSelectedTenancyId] = useState<string>('');
   const [banner, setBanner] = useState<string | null>(null);
+  const [upcomingBillsData, setUpcomingBillsData] = useState<TenantUpcomingBillsPayload | null>(
+    null
+  );
+  const [upcomingBillsLoading, setUpcomingBillsLoading] = useState<boolean>(false);
 
   // Credits & Top-Up State
   const [creditWallet, setCreditWallet] = useState<any | null>(null);
@@ -518,6 +535,10 @@ export const TenantPortalPage: React.FC = () => {
   const activeTenancy = hasActiveTenancy
     ? ongoingTenancies.find((t) => t.id === selectedTenancyId) || ongoingTenancies[0] || null
     : null;
+  const hasBillsIn10DayWindow = Boolean(
+    hasActiveTenancy &&
+      (upcomingBillsData?.upcomingBills || []).some((b) => b.isWithin10Days || b.isOverdue)
+  );
   const activeUnitBills: any[] = (summary?.unitBills || []).filter(
     (b: any) => activeTenancy && b.unitId === activeTenancy.unitId
   );
@@ -527,6 +548,12 @@ export const TenantPortalPage: React.FC = () => {
       setAiDomain('HouseHunting');
     }
   }, [hasActiveTenancy, aiDomain]);
+
+  useEffect(() => {
+    if (section === 'upcoming-bills' && upcomingBillsData !== null && !hasBillsIn10DayWindow) {
+      switchSection('dashboard');
+    }
+  }, [section, upcomingBillsData, hasBillsIn10DayWindow]);
 
   const [inviteCodeInput, setInviteCodeInput] = useState(
     () => sessionStorage.getItem('ogl_pending_invite_code') || ''
@@ -585,11 +612,28 @@ export const TenantPortalPage: React.FC = () => {
     }
   };
 
+  const loadTenantUpcomingBills = async (tenancyIdOverride?: string) => {
+    setUpcomingBillsLoading(true);
+    try {
+      const qs = tenancyIdOverride ? `?tenancyId=${encodeURIComponent(tenancyIdOverride)}` : '';
+      const billsRes = await apiFetch<TenantUpcomingBillsPayload>(
+        `/tenant-portal/upcoming-bills${qs}`
+      );
+      setUpcomingBillsData(billsRes);
+    } catch {
+      // Keep portal resilient if bills endpoint fails
+    } finally {
+      setUpcomingBillsLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (activeTenancy?.id && hasActiveTenancy) {
       loadFellowTenants(activeTenancy.id);
+      loadTenantUpcomingBills(activeTenancy.id);
     } else {
       setFellowTenants([]);
+      setUpcomingBillsData(null);
     }
   }, [activeTenancy?.id, hasActiveTenancy]);
 
@@ -649,6 +693,9 @@ export const TenantPortalPage: React.FC = () => {
           if (Array.isArray(list)) setNotifications(list);
         })
         .catch(() => {});
+      if (hasActiveTenancy) {
+        loadTenantUpcomingBills(activeTenancy?.id);
+      }
     };
 
     conn.on('ReceiveConversationMessage', onIncoming);
@@ -1513,7 +1560,14 @@ export const TenantPortalPage: React.FC = () => {
     setNotifications((prev) => prev.filter((x) => x.id !== n.id));
     apiFetch(`/notifications/${n.id}/read`, { method: 'POST' }).catch(() => {});
 
-    if (isChatNotif && hasActiveTenancy) {
+    const route = String(n.actionRoute || '').toLowerCase();
+    if (
+      hasBillsIn10DayWindow &&
+      (route.includes('upcoming-bills') || ev.includes('servicecharge') || ev.includes('bill'))
+    ) {
+      await loadTenantUpcomingBills(activeTenancy?.id);
+      switchSection('upcoming-bills');
+    } else if (isChatNotif && hasActiveTenancy) {
       const convs = await refreshDirectConversations();
       const targetConvId = extractTenantConvIdFromNotif(n);
       if (targetConvId && chatRoomConv?.id === targetConvId) {
@@ -1699,7 +1753,9 @@ export const TenantPortalPage: React.FC = () => {
 
             {!isCollapsed && (
               <div className="ml-5 pl-2.5 pr-1.5 py-1.5 border-l border-white/15 space-y-1">
-                {group.items.map(({ id, icon: Icon, label, requiresTenancy }) => {
+                {group.items
+                  .filter((item) => item.id !== 'upcoming-bills' || hasBillsIn10DayWindow)
+                  .map(({ id, icon: Icon, label, requiresTenancy }) => {
                   const isLockedItem = Boolean(requiresTenancy && !hasActiveTenancy);
                   return (
                     <button
@@ -1731,6 +1787,19 @@ export const TenantPortalPage: React.FC = () => {
                         </span>
                       ) : (
                         <>
+                          {id === 'upcoming-bills' && upcomingBillsData?.shouldBlink && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#C94B4B] text-white text-[10px] font-extrabold animate-pulse ring-2 ring-white/40 shrink-0">
+                              <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping" />
+                              {upcomingBillsData.actionRequiredCount}
+                            </span>
+                          )}
+                          {id === 'upcoming-bills' &&
+                            !upcomingBillsData?.shouldBlink &&
+                            (upcomingBillsData?.pendingConfirmationCount ?? 0) > 0 && (
+                              <span className="px-1.5 py-0.5 rounded-full bg-[#6EE7B7] text-[#123D32] text-[10px] font-extrabold shrink-0">
+                                {upcomingBillsData?.pendingConfirmationCount}
+                              </span>
+                            )}
                           {id === 'notifications' && unreadNotifCount > 0 && (
                             <span className="px-1.5 py-0.5 rounded-full bg-[#D9A441] text-[#17211D] text-[10px] font-extrabold">
                               {unreadNotifCount}
@@ -2109,6 +2178,36 @@ export const TenantPortalPage: React.FC = () => {
         {/* =================================================================== */}
         {section === 'dashboard' && (
           <div className="space-y-6 tabular-nums">
+            {hasBillsIn10DayWindow && upcomingBillsData?.shouldBlink && (
+              <div className="rounded-3xl bg-[#FFFBEB] border-2 border-[#D97706] p-5 flex flex-wrap items-center justify-between gap-4 animate-pulse shadow-sm">
+                <div className="flex items-start gap-3.5">
+                  <div className="w-11 h-11 rounded-2xl bg-[#C94B4B] text-white flex items-center justify-center shrink-0">
+                    <BellRing className="w-5 h-5 animate-bounce" />
+                  </div>
+                  <div className="space-y-0.5">
+                    <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#991B1B]">
+                      Upcoming Service Bills — Action Needed
+                    </div>
+                    <div className="text-base sm:text-lg font-extrabold text-[#17211D]">
+                      {upcomingBillsData.actionRequiredCount} service bill
+                      {upcomingBillsData.actionRequiredCount === 1 ? '' : 's'} (
+                      {formatNaira(upcomingBillsData.actionRequiredTotalAmount)}) due within 10 days
+                    </div>
+                    <p className="text-xs text-[#4A5550]">
+                      Select the bill(s) you have paid, attach your receipt, and tap Mark as Paid to stop this blinking alert.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => switchSection('upcoming-bills')}
+                  className="min-h-11 px-5 py-2.5 rounded-2xl bg-[#123D32] hover:bg-[#0E2F26] text-white text-xs sm:text-sm font-extrabold cursor-pointer shrink-0"
+                >
+                  Open Upcoming Bills →
+                </button>
+              </div>
+            )}
+
             <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-[#123D32] text-white rounded-2xl p-5 space-y-1">
                 <div className="text-xs text-emerald-200">Active Apartment</div>
@@ -2222,6 +2321,27 @@ export const TenantPortalPage: React.FC = () => {
                         View, download, and confirm your tenancy agreement.
                       </p>
                     </button>
+
+                    {hasBillsIn10DayWindow && (
+                      <button
+                        type="button"
+                        onClick={() => switchSection('upcoming-bills')}
+                        className={`p-4 rounded-2xl border text-left space-y-1 cursor-pointer transition-colors ${
+                          upcomingBillsData?.shouldBlink
+                            ? 'bg-[#FFFBEB] border-[#D97706] animate-pulse'
+                            : 'bg-[#F6F7F3] hover:bg-[#EAF6EE] border-[#E2E7E4] hover:border-[#16845B]'
+                        }`}
+                      >
+                        <div className="font-extrabold text-[#123D32] flex items-center gap-1.5">
+                          <BellRing className="w-4 h-4 text-[#D97706]" /> Upcoming Bills (Next 10 Days)
+                        </div>
+                        <p className="text-[#65716B]">
+                          {upcomingBillsData?.shouldBlink
+                            ? `${upcomingBillsData.actionRequiredCount} bill(s) awaiting receipt upload.`
+                            : 'Track service charges, upload receipts, and mark bills as paid.'}
+                        </p>
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -2819,6 +2939,25 @@ export const TenantPortalPage: React.FC = () => {
               </div>
             )}
           </div>
+        )}
+
+        {/* =================================================================== */}
+        {/* 3B. UPCOMING SERVICE CHARGES & BILLS (NEXT 10 DAYS — RUNNING LEASE) */}
+        {/* =================================================================== */}
+        {!isCurrentSectionLocked && hasBillsIn10DayWindow && section === 'upcoming-bills' && (
+          <TenantUpcomingBillsModule
+            activeTenancyId={activeTenancy?.id}
+            data={upcomingBillsData}
+            loading={upcomingBillsLoading}
+            onRefresh={async () => {
+              await Promise.all([
+                loadTenantUpcomingBills(activeTenancy?.id),
+                loadAllTenantData(),
+              ]);
+            }}
+            onBanner={(msg) => setBanner(msg)}
+            onOpenLandlordChat={handleOpenLandlordDirectChat}
+          />
         )}
 
         {/* =================================================================== */}

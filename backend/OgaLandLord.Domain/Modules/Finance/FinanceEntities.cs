@@ -161,3 +161,45 @@ public class PaymentReconciliation : BaseEntity
     public bool IsMatched { get; set; }
     public string DiscrepancyNote { get; set; } = string.Empty;
 }
+
+/// <summary>
+/// Tracks upcoming and overdue off-platform service charges & recurring apartment bills per running tenancy,
+/// supporting tenant multi-bill receipt upload, landlord confirmation/direct-paid initiation, and chat+email disputes.
+/// </summary>
+public class TenancyBill : OrgScopedEntity
+{
+    public Guid TenancyId { get; set; }
+    public Guid PropertyId { get; set; }
+    public Guid UnitId { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid? UnitBillId { get; set; }
+    public string Title { get; set; } = string.Empty;
+    public string Category { get; set; } = "ServiceCharge"; // ServiceCharge, Water, Security, Waste, Power, Cleaning, Internet, General
+    public string BillingCycle { get; set; } = "Monthly";   // Monthly, Quarterly, Biannual, Annual, OneOff
+    public string PeriodLabel { get; set; } = string.Empty;
+    public decimal Amount { get; set; } // NUMERIC(18,2)
+    public string Currency { get; set; } = "NGN";
+    public DateTime DueDateUtc { get; set; }
+    public string Status { get; set; } = "Unpaid"; // Unpaid, PendingConfirmation, Disputed, Paid
+
+    // Tenant payment proof submission
+    public Guid? SubmissionBatchId { get; set; }
+    public Guid? ReceiptStoredFileId { get; set; }
+    public string? ReceiptObjectKey { get; set; }
+    public string? ReceiptFileName { get; set; }
+    public string? ReceiptContentType { get; set; }
+    public string? TenantPaymentNote { get; set; }
+    public DateTime? MarkedPaidByTenantAtUtc { get; set; }
+    public Guid? MarkedPaidByUserId { get; set; }
+
+    // Landlord confirmation or direct "Paid" initiation
+    public DateTime? ConfirmedAtUtc { get; set; }
+    public Guid? ConfirmedByUserId { get; set; }
+    public string? ConfirmationNote { get; set; }
+    public bool PaidInitiatedByLandlord { get; set; }
+
+    // Landlord dispute review
+    public string? DisputeComment { get; set; }
+    public DateTime? DisputedAtUtc { get; set; }
+    public Guid? DisputedByUserId { get; set; }
+}

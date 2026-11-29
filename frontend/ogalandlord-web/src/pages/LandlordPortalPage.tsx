@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import * as signalR from '@microsoft/signalr';
 import {
   Home,
@@ -39,6 +39,7 @@ import {
   ArrowLeft,
   FolderOpen,
   PanelLeft,
+  Wallet,
 } from 'lucide-react';
 import { BrandLogo } from '@shared-ui/BrandLogo';
 import { ActionButton } from '@shared-ui/ActionButton';
@@ -69,11 +70,16 @@ import { API_BASE, apiFetch, HUB_URL } from '../lib/api';
 import { performPlatformCheckout } from '../lib/checkout';
 import { useAuth } from '../context/AuthContext';
 import { PropertyApartmentManager } from '../components/PropertyApartmentManager';
+import {
+  LandlordReceivablesModule,
+  LandlordReceivablesPayload,
+} from '../components/LandlordReceivablesModule';
 
 type LandlordTab =
   | 'overview'
   | 'properties'
   | 'tenancies'
+  | 'receivables'
   | 'maintenance'
   | 'messages'
   | 'announcements'
@@ -81,16 +87,37 @@ type LandlordTab =
   | 'activity'
   | 'settings';
 
+const VALID_LANDLORD_TABS: LandlordTab[] = [
+  'overview',
+  'properties',
+  'tenancies',
+  'receivables',
+  'maintenance',
+  'messages',
+  'announcements',
+  'ai',
+  'activity',
+  'settings',
+];
+
 type TenancySubView = 'ongoing' | 'expired' | 'all' | 'tenants';
 
 export const LandlordPortalPage: React.FC = () => {
   const { user, activeOrgId, setActiveOrgId, logout } = useAuth();
   const navigate = useNavigate();
-  const [tab, setTab] = useState<LandlordTab>('overview');
+  const [searchParams] = useSearchParams();
+  const initialQueryTab = searchParams.get('tab') as LandlordTab | null;
+  const [tab, setTab] = useState<LandlordTab>(
+    initialQueryTab && VALID_LANDLORD_TABS.includes(initialQueryTab)
+      ? initialQueryTab
+      : 'overview'
+  );
   const [banner, setBanner] = useState<string | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
 
   const [dashboard, setDashboard] = useState<any | null>(null);
+  const [receivablesData, setReceivablesData] = useState<LandlordReceivablesPayload | null>(null);
+  const [receivablesLoading, setReceivablesLoading] = useState<boolean>(false);
   const [properties, setProperties] = useState<any[]>([]);
   const [tenancies, setTenancies] = useState<any[]>([]);
   const [tenancySubView, setTenancySubView] = useState<TenancySubView>('ongoing');
@@ -413,6 +440,18 @@ export const LandlordPortalPage: React.FC = () => {
     }
   };
 
+  const loadLandlordReceivables = async () => {
+    setReceivablesLoading(true);
+    try {
+      const rec = await apiFetch<LandlordReceivablesPayload>('/landlord/receivables');
+      setReceivablesData(rec);
+    } catch {
+      // Keep portal resilient if receivables endpoint fails
+    } finally {
+      setReceivablesLoading(false);
+    }
+  };
+
   const loadAll = async () => {
     try {
       const orgToFetch = activeOrgId || user?.organisations?.[0]?.organisationId;
@@ -429,6 +468,7 @@ export const LandlordPortalPage: React.FC = () => {
         plansList,
         notifsList,
         notifPrefsData,
+        recRes,
       ] = await Promise.all([
         apiFetch('/landlord/dashboard'),
         apiFetch<any[]>('/properties'),
@@ -444,8 +484,10 @@ export const LandlordPortalPage: React.FC = () => {
         apiFetch<any[]>('/subscriptions/plans?audience=Landlord').catch(() => []),
         apiFetch<any[]>('/notifications').catch(() => []),
         apiFetch<any>('/notifications/preferences').catch(() => null),
+        apiFetch<LandlordReceivablesPayload>('/landlord/receivables').catch(() => null),
       ]);
       setDashboard(dash);
+      setReceivablesData(recRes);
       setProperties(props || []);
       setTenancies(tens || []);
       setTenantsData(tData || { tenants: [], pendingInvitations: [] });
@@ -556,6 +598,7 @@ export const LandlordPortalPage: React.FC = () => {
           if (Array.isArray(list)) setLlNotifications(list);
         })
         .catch(() => {});
+      loadLandlordReceivables();
     };
 
     conn.on('ReceiveConversationMessage', onIncomingMessage);
@@ -687,7 +730,16 @@ export const LandlordPortalPage: React.FC = () => {
     setLlNotifications((prev) => prev.filter((x) => x.id !== n.id));
     apiFetch(`/notifications/${n.id}/read`, { method: 'POST' }).catch(() => {});
 
-    if (isChatNotif) {
+    const route = String(n.actionRoute || '').toLowerCase();
+    if (
+      route.includes('receivables') ||
+      ev.includes('servicecharge') ||
+      ev.includes('receivable') ||
+      ev.includes('bill')
+    ) {
+      await loadLandlordReceivables();
+      setTab('receivables');
+    } else if (isChatNotif) {
       const convs = await refreshLandlordConversations();
       const targetConvId = extractConvIdFromNotif(n);
       const matched =
@@ -1305,6 +1357,7 @@ export const LandlordPortalPage: React.FC = () => {
     overview: 'Portfolio Overview',
     properties: 'Properties & Apartments',
     tenancies: selectedTenancyOverviewId ? 'Tenancy Overview & Documents' : 'Tenancies & Tenants',
+    receivables: 'Receivables — Tenant Service Bills (Next 10 Days & Overdue)',
     maintenance: 'Apartment Maintenance Requests',
     messages: 'Tenant Messages',
     announcements: 'Notices & Announcements',
@@ -1314,11 +1367,15 @@ export const LandlordPortalPage: React.FC = () => {
   };
 
   const unreadConversationsCount = conversations.filter((c) => c.hasUnread).length;
+  const receivablesAttentionCount =
+    Number(receivablesData?.overdueCount ?? 0) +
+    Number(receivablesData?.pendingConfirmationCount ?? 0);
 
   const landlordNavItems = [
     ['overview', Home, 'Overview', null],
     ['properties', Building2, 'Properties & Apartments', 'property_management'],
     ['tenancies', KeyRound, 'Tenancies & Tenants', 'rent_out_tenancy'],
+    ['receivables', Wallet, 'Receivables', 'rent_out_tenancy'],
     ['maintenance', Wrench, 'Maintenance', 'maintenance_management'],
     ['messages', MessageSquare, 'Messages', 'tenant_messaging'],
     ['announcements', Megaphone, 'Announcements', 'estate_announcements'],
@@ -1388,6 +1445,16 @@ export const LandlordPortalPage: React.FC = () => {
               </span>
               {locked ? (
                 <Lock className="w-3.5 h-3.5 text-[#FCD34D] shrink-0" />
+              ) : id === 'receivables' && receivablesAttentionCount > 0 ? (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-extrabold tabular-nums ${
+                    (receivablesData?.overdueCount ?? 0) > 0
+                      ? 'bg-[#C94B4B] text-white'
+                      : 'bg-[#FCD34D] text-[#17211D]'
+                  }`}
+                >
+                  {receivablesAttentionCount}
+                </span>
               ) : id === 'messages' && unreadConversationsCount > 0 ? (
                 <span className="px-1.5 py-0.5 rounded-full bg-[#6EE7B7] text-[#123D32] text-[10px] font-extrabold tabular-nums">
                   {unreadConversationsCount}
@@ -1646,6 +1713,7 @@ export const LandlordPortalPage: React.FC = () => {
           const tabFeatureMap: Partial<Record<LandlordTab, string>> = {
             properties: 'property_management',
             tenancies: 'rent_out_tenancy',
+            receivables: 'rent_out_tenancy',
             maintenance: 'maintenance_management',
             messages: 'tenant_messaging',
             announcements: 'estate_announcements',
@@ -1752,6 +1820,10 @@ export const LandlordPortalPage: React.FC = () => {
                 <div className="flex flex-wrap gap-2.5 pt-1">
                   <ActionButton variant="forest" size="sm" onClick={() => setTab('properties')}>
                     Manage Properties &amp; Clone Apartments
+                  </ActionButton>
+                  <ActionButton variant="outline" size="sm" onClick={() => setTab('receivables')}>
+                    <Wallet className="w-3.5 h-3.5 mr-1 inline" /> Open Receivables (
+                    {formatCompactNaira(receivablesData?.totalReceivableNext10DaysOrOverdue ?? 0)})
                   </ActionButton>
                   {canShowRentOutButton && (
                     <ActionButton variant="primary" size="sm" onClick={() => openRentOutModal()}>
@@ -2981,6 +3053,21 @@ export const LandlordPortalPage: React.FC = () => {
               </>
             )}
           </div>
+        )}
+
+        {/* ================================================================= */}
+        {/* TAB 5: TENANT RECEIVABLES (NEXT 10 DAYS, OVERDUE & CONFIRMATION)  */}
+        {/* ================================================================= */}
+        {tab === 'receivables' && hasLandlordFeature('rent_out_tenancy') && (
+          <LandlordReceivablesModule
+            data={receivablesData}
+            loading={receivablesLoading}
+            onRefresh={async () => {
+              await Promise.all([loadLandlordReceivables(), loadActivityTrail(1)]);
+            }}
+            onBanner={(msg) => setBanner(msg)}
+            onOpenChatWithTenant={handleStartChatWithTenant}
+          />
         )}
 
         {/* ================================================================= */}

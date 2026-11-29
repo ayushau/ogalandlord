@@ -126,6 +126,45 @@ public static class OgaLandLordDataSeeder
                 ALTER TABLE communication.""Conversations"" ADD COLUMN IF NOT EXISTS ""UnansweredEmailSent"" boolean NOT NULL DEFAULT false;
                 ALTER TABLE communication.""Conversations"" ADD COLUMN IF NOT EXISTS ""UnansweredEmailSentAtUtc"" timestamp with time zone NULL;
 
+                CREATE TABLE IF NOT EXISTS finance.""TenancyBills"" (
+                    ""Id"" uuid PRIMARY KEY,
+                    ""OrganisationId"" uuid NOT NULL,
+                    ""TenancyId"" uuid NOT NULL REFERENCES tenancy.""Tenancies""(""Id"") ON DELETE CASCADE,
+                    ""PropertyId"" uuid NOT NULL,
+                    ""UnitId"" uuid NOT NULL,
+                    ""TenantId"" uuid NOT NULL,
+                    ""UnitBillId"" uuid NULL,
+                    ""Title"" text NOT NULL DEFAULT '',
+                    ""Category"" text NOT NULL DEFAULT 'ServiceCharge',
+                    ""BillingCycle"" text NOT NULL DEFAULT 'Monthly',
+                    ""PeriodLabel"" text NOT NULL DEFAULT '',
+                    ""Amount"" numeric(18,2) NOT NULL DEFAULT 0,
+                    ""Currency"" text NOT NULL DEFAULT 'NGN',
+                    ""DueDateUtc"" timestamp with time zone NOT NULL,
+                    ""Status"" text NOT NULL DEFAULT 'Unpaid',
+                    ""SubmissionBatchId"" uuid NULL,
+                    ""ReceiptStoredFileId"" uuid NULL,
+                    ""ReceiptObjectKey"" text NULL,
+                    ""ReceiptFileName"" text NULL,
+                    ""ReceiptContentType"" text NULL,
+                    ""TenantPaymentNote"" text NULL,
+                    ""MarkedPaidByTenantAtUtc"" timestamp with time zone NULL,
+                    ""MarkedPaidByUserId"" uuid NULL,
+                    ""ConfirmedAtUtc"" timestamp with time zone NULL,
+                    ""ConfirmedByUserId"" uuid NULL,
+                    ""ConfirmationNote"" text NULL,
+                    ""PaidInitiatedByLandlord"" boolean NOT NULL DEFAULT false,
+                    ""DisputeComment"" text NULL,
+                    ""DisputedAtUtc"" timestamp with time zone NULL,
+                    ""DisputedByUserId"" uuid NULL,
+                    ""CreatedAtUtc"" timestamp with time zone NOT NULL,
+                    ""UpdatedAtUtc"" timestamp with time zone NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ""IX_TenancyBills_OrganisationId_Status_DueDateUtc""
+                    ON finance.""TenancyBills""(""OrganisationId"", ""Status"", ""DueDateUtc"");
+                CREATE INDEX IF NOT EXISTS ""IX_TenancyBills_TenancyId_DueDateUtc""
+                    ON finance.""TenancyBills""(""TenancyId"", ""DueDateUtc"");
+
                 CREATE TABLE IF NOT EXISTS tenancy.""TenancyDocuments"" (
                     ""Id"" uuid PRIMARY KEY,
                     ""OrganisationId"" uuid NOT NULL,

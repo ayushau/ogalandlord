@@ -5127,4 +5127,228 @@ public class OgaLandLordSuiteTests
         var filteredForOyo = GroundedAIOrchestrator.FilterRecommendedAdsStrictly(ads, oyoPrompt);
         Assert.Empty(filteredForOyo);
     }
+
+    [Fact]
+    public async Task UpcomingBillsAndLandlordReceivables_BlinksUntilMarkedPaid_NotifiesLandlordByEmailAndApp_SupportsConfirmDisputeWithChatAndEmail_AndGroupedPerTenantReceivables()
+    {
+        var (db, userCtx, tokens, audit, _) = CreateHarness();
+        await OgaLandLordDataSeeder.EnsureAnnualSubscriptionPlansAsync(db);
+
+        var capturingEmail = new CapturingEmailService();
+        var fakeRealtime = new FakeRealtime();
+        var notifsWithEmail = new NotificationDispatchService(db, fakeRealtime, capturingEmail);
+        var storage = new NoopFileStorageService(db);
+
+        var landlord = new User { Email = "ll-bills@ogalandlord.ng", PhoneNumber = "+2348071110001", PasswordHash = "h", EmailVerified = true };
+        var tenant1 = new User { Email = "tn1-bills@gmail.com", PhoneNumber = "+2348071110002", PasswordHash = "h", EmailVerified = true };
+        var tenant2 = new User { Email = "tn2-bills@gmail.com", PhoneNumber = "+2348071110003", PasswordHash = "h", EmailVerified = true };
+        var seeker = new User { Email = "seeker-nobills@gmail.com", PhoneNumber = "+2348071110004", PasswordHash = "h", EmailVerified = true };
+        db.Users.AddRange(landlord, tenant1, tenant2, seeker);
+        db.UserProfiles.AddRange(
+            new UserProfile { UserId = landlord.Id, FirstName = "Alhaji", LastName = "Dantata" },
+            new UserProfile { UserId = tenant1.Id, FirstName = "Ngozi", LastName = "Okonkwo" },
+            new UserProfile { UserId = tenant2.Id, FirstName = "Tunde", LastName = "Bakare" },
+            new UserProfile { UserId = seeker.Id, FirstName = "Kemi", LastName = "Seeker" });
+
+        var org = new Organisation { Name = "Dantata Estates", Slug = "dantata-estates", OwnerUserId = landlord.Id };
+        db.Organisations.Add(org);
+        db.UserOrganisationMemberships.Add(new UserOrganisationMembership
+        {
+            UserId = landlord.Id,
+            OrganisationId = org.Id,
+            Role = SystemRole.OrganisationOwner,
+            IsActive = true
+        });
+
+        var prop = new Property { OrganisationId = org.Id, Name = "Emerald Gardens", Neighbourhood = "Lekki Phase 1", CityOrLga = "Eti-Osa", State = "Lagos" };
+        db.Properties.Add(prop);
+        var u1 = new OgaLandLord.Domain.Modules.Properties.Unit { OrganisationId = org.Id, PropertyId = prop.Id, UnitNumber = "Flat A1", Bedrooms = 3, StandardRentAmount = 5_000_000m, IsEnabled = true, IsMarkedVacant = true };
+        var u2 = new OgaLandLord.Domain.Modules.Properties.Unit { OrganisationId = org.Id, PropertyId = prop.Id, UnitNumber = "Flat B2", Bedrooms = 2, StandardRentAmount = 3_500_000m, IsEnabled = true, IsMarkedVacant = true };
+        db.Units.AddRange(u1, u2);
+        await db.SaveChangesAsync();
+
+        var tenancySvc = new TenancyDomainService(db, tokens, audit, notifsWithEmail);
+        var ro1 = await tenancySvc.RentOutApartmentAsync(
+            org.Id, landlord.Id,
+            new RentOutApartmentRequest(prop.Id, u1.Id, "Ngozi Okonkwo", tenant1.Email, tenant1.PhoneNumber,
+                DateTime.UtcNow.Date, DateTime.UtcNow.Date.AddYears(1), 5_000_000m, RentFrequency.Annual, 300_000m, 0m, null, false, true));
+        await tenancySvc.AcceptInvitationExplicitConsentAsync(tenant1.Id, ro1.InvitationCode, CancellationToken.None, tenant1.Email);
+
+        var ro2 = await tenancySvc.RentOutApartmentAsync(
+            org.Id, landlord.Id,
+            new RentOutApartmentRequest(prop.Id, u2.Id, "Tunde Bakare", tenant2.Email, tenant2.PhoneNumber,
+                DateTime.UtcNow.Date, DateTime.UtcNow.Date.AddYears(1), 3_500_000m, RentFrequency.Annual, 250_000m, 0m, null, false, true));
+        await tenancySvc.AcceptInvitationExplicitConsentAsync(tenant2.Id, ro2.InvitationCode, CancellationToken.None, tenant2.Email);
+
+        var billsCtrl = new OgaLandLord.Api.Controllers.TenancyBillsAndReceivablesController(
+            db, userCtx, storage, notifsWithEmail, fakeRealtime, audit);
+
+        // 1. User WITHOUT a running tenancy gets HasRunningTenancy == false and ShouldBlink == false
+        userCtx.UserId = seeker.Id;
+        userCtx.Email = seeker.Email;
+        userCtx.ActiveOrganisationId = null;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+
+        var seekerRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await billsCtrl.GetTenantUpcomingBills(null, CancellationToken.None)).Result);
+        using var seekerDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(seekerRes.Value));
+        Assert.False(seekerDoc.RootElement.GetProperty("Data").GetProperty("HasRunningTenancy").GetBoolean());
+        Assert.False(seekerDoc.RootElement.GetProperty("Data").GetProperty("ShouldBlink").GetBoolean());
+
+        // 2. Landlord schedules 3 bills for Tenant 1 (1 overdue, 1 due in 5 days [<=10d], 1 due in 25 days [>10d]) and 1 overdue bill for Tenant 2
+        userCtx.UserId = landlord.Id;
+        userCtx.Email = landlord.Email;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+
+        var b1OverdueRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await billsCtrl.CreateTenancyServiceBill(
+                new OgaLandLord.Api.Controllers.CreateTenancyServiceBillRequest(
+                    ro1.Tenancy.Id, "Diesel Contribution", "PowerDiesel", 45_000m, "Monthly", DateTime.UtcNow.AddDays(-3), "Nov 2026"),
+                CancellationToken.None)).Result);
+        using var b1Doc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(b1OverdueRes.Value));
+        Guid bill1OverdueId = b1Doc.RootElement.GetProperty("Data").GetProperty("Id").GetGuid();
+
+        var b2SoonRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await billsCtrl.CreateTenancyServiceBill(
+                new OgaLandLord.Api.Controllers.CreateTenancyServiceBillRequest(
+                    ro1.Tenancy.Id, "Estate Security & Gate Levy", "Security", 25_000m, "Monthly", DateTime.UtcNow.AddDays(5), "Dec 2026"),
+                CancellationToken.None)).Result);
+        using var b2Doc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(b2SoonRes.Value));
+        Guid bill2SoonId = b2Doc.RootElement.GetProperty("Data").GetProperty("Id").GetGuid();
+
+        await billsCtrl.CreateTenancyServiceBill(
+            new OgaLandLord.Api.Controllers.CreateTenancyServiceBillRequest(
+                ro1.Tenancy.Id, "Water Treatment Q1", "Water", 30_000m, "Quarterly", DateTime.UtcNow.AddDays(25), "Q1 2027"),
+            CancellationToken.None);
+
+        var t2BillRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await billsCtrl.CreateTenancyServiceBill(
+                new OgaLandLord.Api.Controllers.CreateTenancyServiceBillRequest(
+                    ro2.Tenancy.Id, "LAWMA Waste Disposal", "WasteDisposal", 15_000m, "Monthly", DateTime.UtcNow.AddDays(-2), "Nov 2026"),
+                CancellationToken.None)).Result);
+        using var t2Doc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(t2BillRes.Value));
+        Guid tenant2OverdueBillId = t2Doc.RootElement.GetProperty("Data").GetProperty("Id").GetGuid();
+
+        capturingEmail.Dispatched.Clear();
+
+        // 3. Tenant 1 fetches Upcoming Bills -> ShouldBlink == true, lists ONLY the 2 bills in <= 10d / overdue window (NOT the +25d bill!)
+        userCtx.UserId = tenant1.Id;
+        userCtx.Email = tenant1.Email;
+        userCtx.ActiveOrganisationId = null;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+
+        var t1UpcomingRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await billsCtrl.GetTenantUpcomingBills(ro1.Tenancy.Id, CancellationToken.None)).Result);
+        using var t1UpDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(t1UpcomingRes.Value));
+        var t1Data = t1UpDoc.RootElement.GetProperty("Data");
+        Assert.True(t1Data.GetProperty("HasRunningTenancy").GetBoolean());
+        Assert.True(t1Data.GetProperty("ShouldBlink").GetBoolean());
+        Assert.Equal(2, t1Data.GetProperty("ActionRequiredCount").GetInt32());
+        Assert.Equal(70_000m, t1Data.GetProperty("ActionRequiredTotalAmount").GetDecimal());
+        Assert.Equal(2, t1Data.GetProperty("UpcomingBills").GetArrayLength());
+
+        // 4. Tenant 1 uploads receipt & marks both bills as Paid -> Blinking stops immediately & Landlord gets Email + In-App notification!
+        var pdfBytes = Encoding.ASCII.GetBytes("%PDF-1.4 service charge bank receipt");
+        var receiptFormFile = new Microsoft.AspNetCore.Http.FormFile(new MemoryStream(pdfBytes), 0, pdfBytes.Length, "file", "GTBank-Receipt.pdf")
+        {
+            Headers = new Microsoft.AspNetCore.Http.HeaderDictionary(),
+            ContentType = "application/pdf"
+        };
+        var upRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await billsCtrl.UploadTenantBillReceipt(receiptFormFile, ro1.Tenancy.Id, CancellationToken.None)).Result);
+        using var upDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(upRes.Value));
+        Guid receiptFileId = upDoc.RootElement.GetProperty("Data").GetProperty("StorageFileId").GetGuid();
+        string receiptObjKey = upDoc.RootElement.GetProperty("Data").GetProperty("ObjectKey").GetString()!;
+
+        await billsCtrl.MarkUpcomingBillsPaidByTenant(
+            new OgaLandLord.Api.Controllers.MarkTenancyBillsPaidByTenantRequest(
+                new List<Guid> { bill1OverdueId, bill2SoonId },
+                receiptFileId,
+                receiptObjKey,
+                "GTBank-Receipt.pdf",
+                "application/pdf",
+                "Paid ₦70,000 via GTBank mobile app"),
+            CancellationToken.None);
+
+        // Blinking MUST now be false!
+        var t1AfterMarkRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await billsCtrl.GetTenantUpcomingBills(ro1.Tenancy.Id, CancellationToken.None)).Result);
+        using var t1AfterDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(t1AfterMarkRes.Value));
+        Assert.False(t1AfterDoc.RootElement.GetProperty("Data").GetProperty("ShouldBlink").GetBoolean());
+        Assert.Equal(2, t1AfterDoc.RootElement.GetProperty("Data").GetProperty("PendingConfirmationCount").GetInt32());
+
+        // Landlord received BOTH Email and In-App notification
+        Assert.Contains(capturingEmail.Dispatched, e => e.To == landlord.Email);
+        Assert.True(await db.Notifications.AnyAsync(n =>
+            n.UserId == landlord.Id && n.EventType == "ServiceChargeRentBillSubmitted" && !n.IsRead));
+
+        // 5. Landlord checks Receivables -> Grouped per tenant, shows Overdue on Tenant 2, PendingConfirmation on Tenant 1, and AllTenantBills == 3 for Tenant 1!
+        userCtx.UserId = landlord.Id;
+        userCtx.Email = landlord.Email;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+
+        var recRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await billsCtrl.GetLandlordReceivables(CancellationToken.None)).Result);
+        using var recDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(recRes.Value));
+        var recData = recDoc.RootElement.GetProperty("Data");
+        Assert.Equal(1, recData.GetProperty("OverdueCount").GetInt32()); // Tenant 2's overdue bill
+        Assert.Equal(2, recData.GetProperty("PendingConfirmationCount").GetInt32()); // Tenant 1's 2 submitted bills
+        var groupsArr = recData.GetProperty("TenantGroups");
+        Assert.Equal(2, groupsArr.GetArrayLength());
+        Assert.Equal(3, groupsArr[0].GetProperty("AllTenantBills").GetArrayLength()); // Includes the +25d bill!
+
+        capturingEmail.Dispatched.Clear();
+
+        // 6. Landlord DISPUTES bill1OverdueId with comment -> Tenant 1 gets BOTH Direct Chat message AND Email + In-App notification, and bill blinks again!
+        const string disputeText = "Transfer receipt shows ₦25,000 only; Diesel Contribution of ₦45,000 is still outstanding.";
+        await billsCtrl.DisputeTenantBillPayment(
+            new OgaLandLord.Api.Controllers.DisputeTenancyBillsRequest(
+                new List<Guid> { bill1OverdueId },
+                disputeText),
+            CancellationToken.None);
+
+        Assert.Contains(capturingEmail.Dispatched, e => e.To == tenant1.Email);
+        Assert.True(await db.Notifications.AnyAsync(n =>
+            n.UserId == tenant1.Id && n.EventType == "RentBillPaymentDisputed" && !n.IsRead));
+        Assert.True(await db.Messages.AnyAsync(m =>
+            m.SenderUserId == landlord.Id && m.Body.Contains(disputeText)));
+
+        // Tenant 1 checks Upcoming Bills -> ShouldBlink is TRUE again because disputed bill needs action!
+        userCtx.UserId = tenant1.Id;
+        userCtx.Email = tenant1.Email;
+        userCtx.ActiveOrganisationId = null;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+        var t1DisputedView = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await billsCtrl.GetTenantUpcomingBills(ro1.Tenancy.Id, CancellationToken.None)).Result);
+        using var t1DispDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(t1DisputedView.Value));
+        Assert.True(t1DispDoc.RootElement.GetProperty("Data").GetProperty("ShouldBlink").GetBoolean());
+
+        // 7. Landlord CONFIRMS bill2SoonId AND directly initiates Tenant 2's unpaid overdue bill as Paid!
+        userCtx.UserId = landlord.Id;
+        userCtx.Email = landlord.Email;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+
+        await billsCtrl.ConfirmOrInitiateBillsPaidByLandlord(
+            new OgaLandLord.Api.Controllers.ConfirmOrInitiateTenancyBillsPaidRequest(
+                new List<Guid> { bill2SoonId },
+                "Confirmed GTBank credit for Estate Security"),
+            CancellationToken.None);
+
+        await billsCtrl.ConfirmOrInitiateBillsPaidByLandlord(
+            new OgaLandLord.Api.Controllers.ConfirmOrInitiateTenancyBillsPaidRequest(
+                new List<Guid> { tenant2OverdueBillId },
+                "Paid cash directly to facility manager"),
+            CancellationToken.None);
+
+        var confirmedBill2 = await db.TenancyBills.AsNoTracking().FirstAsync(b => b.Id == bill2SoonId);
+        Assert.Equal("Paid", confirmedBill2.Status);
+        Assert.False(confirmedBill2.PaidInitiatedByLandlord);
+
+        var directPaidTenant2 = await db.TenancyBills.AsNoTracking().FirstAsync(b => b.Id == tenant2OverdueBillId);
+        Assert.Equal("Paid", directPaidTenant2.Status);
+        Assert.True(directPaidTenant2.PaidInitiatedByLandlord);
+    }
 }

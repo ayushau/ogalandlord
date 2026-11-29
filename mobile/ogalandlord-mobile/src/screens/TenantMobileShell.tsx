@@ -41,11 +41,17 @@ import {
   TenantAiHouseHuntingView,
   TenantDirectoryAndFairRentView,
 } from '../features/shared/AiAndDiscoveryViews';
+import {
+  BlinkingUpcomingBillsBanner,
+  MobileTenantUpcomingBillsData,
+  TenantUpcomingBillsMobileView,
+} from '../features/shared/BillsAndReceivablesViews';
 
 type ExistingTenantTab = 'home' | 'my_rent' | 'my_home' | 'help';
 type HouseSeekerTab = 'home' | 'ai_search' | 'rentals' | 'fair_rent';
 type TenantMoreScreen =
   | null
+  | 'upcoming_bills'
   | 'activate_invite'
   | 'messages'
   | 'ai_search'
@@ -73,6 +79,7 @@ export const TenantMobileShell: React.FC<{
   const [summary, setSummary] = useState<any | null>(null);
   const [selectedTenancyId, setSelectedTenancyId] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<any[]>([]);
+  const [upcomingBills, setUpcomingBills] = useState<MobileTenantUpcomingBillsData | null>(null);
 
   // Cross-Screen Voice & Action Signals
   const [prefilledDefect, setPrefilledDefect] = useState<{
@@ -95,8 +102,18 @@ export const TenantMobileShell: React.FC<{
       ]);
       setSummary(sum);
       const tList = Array.isArray(sum?.tenancies) ? sum.tenancies : [];
-      if (tList.length > 0 && (!selectedTenancyId || !tList.some((x: any) => x.id === selectedTenancyId))) {
-        setSelectedTenancyId(tList[0].id);
+      let chosenTenancyId = selectedTenancyId;
+      if (tList.length > 0 && (!chosenTenancyId || !tList.some((x: any) => x.id === chosenTenancyId))) {
+        chosenTenancyId = tList[0].id;
+        setSelectedTenancyId(chosenTenancyId);
+      }
+      if (sum?.hasActiveTenancy && tList.length > 0) {
+        const qs = chosenTenancyId ? `?tenancyId=${encodeURIComponent(chosenTenancyId)}` : '';
+        mobileApiFetch<MobileTenantUpcomingBillsData>(`/tenant-portal/upcoming-bills${qs}`)
+          .then((bRes) => setUpcomingBills(bRes))
+          .catch(() => {});
+      } else {
+        setUpcomingBills(null);
       }
       setNotifications(Array.isArray(notifs) ? notifs.filter((n) => !n.isRead) : []);
       setNetNotice(null);
@@ -133,7 +150,19 @@ export const TenantMobileShell: React.FC<{
     await mobileApiFetch(`/notifications/${n.id}/read`, { method: 'POST' }).catch(() => {});
     await refreshNotificationsOnly();
     setNotifModalOpen(false);
-    if (String(n.eventType || '').toLowerCase().includes('message')) {
+    const ev = String(n.eventType || '').toLowerCase();
+    const route = String(n.actionRoute || '').toLowerCase();
+    if (
+      hasActiveTenancy &&
+      (route.includes('upcoming-bills') || ev.includes('servicecharge') || ev.includes('bill'))
+    ) {
+      if ((upcomingBills?.upcomingBills?.length ?? 0) > 0) {
+        setMoreScreen('upcoming_bills');
+      } else {
+        setMoreScreen(null);
+        setExistingTab('my_rent');
+      }
+    } else if (ev.includes('message') || ev.includes('chat')) {
       setMoreScreen('messages');
     } else if (hasActiveTenancy) {
       setMoreScreen(null);
@@ -151,6 +180,31 @@ export const TenantMobileShell: React.FC<{
   const hasActiveTenancy = Boolean(summary?.hasActiveTenancy && tenancies.length > 0);
   const activeTenancy =
     tenancies.find((t) => t.id === selectedTenancyId) || tenancies[0] || null;
+  const billsIn10DayWindow = (upcomingBills?.upcomingBills || []).filter(
+    (b) => b.isWithin10Days || b.isOverdue
+  );
+  const hasUpcomingBills = Boolean(hasActiveTenancy && billsIn10DayWindow.length > 0);
+
+  useEffect(() => {
+    if (!hasActiveTenancy || !activeTenancy?.id) {
+      setUpcomingBills(null);
+      if (moreScreen === 'upcoming_bills') setMoreScreen(null);
+      return;
+    }
+    mobileApiFetch<MobileTenantUpcomingBillsData>(
+      `/tenant-portal/upcoming-bills?tenancyId=${encodeURIComponent(activeTenancy.id)}`
+    )
+      .then((bRes) => {
+        setUpcomingBills(bRes);
+        const windowCount = (bRes?.upcomingBills || []).filter(
+          (b) => b.isWithin10Days || b.isOverdue
+        ).length;
+        if (moreScreen === 'upcoming_bills' && windowCount === 0) {
+          setMoreScreen(null);
+        }
+      })
+      .catch(() => {});
+  }, [hasActiveTenancy, activeTenancy?.id]);
 
   const obligations: any[] = Array.isArray(summary?.obligations) ? summary.obligations : [];
   const openBalance = obligations
@@ -304,7 +358,22 @@ export const TenantMobileShell: React.FC<{
               </Text>
             </TouchableOpacity>
 
-            {moreScreen === 'activate_invite' ? (
+            {moreScreen === 'upcoming_bills' && hasUpcomingBills ? (
+              <TenantUpcomingBillsMobileView
+                activeTenancyId={activeTenancy?.id}
+                initialData={upcomingBills}
+                onDataUpdated={(next) => {
+                  setUpcomingBills(next);
+                  const nextWindowCount = (next?.upcomingBills || []).filter(
+                    (b) => b.isWithin10Days || b.isOverdue
+                  ).length;
+                  if (nextWindowCount === 0) {
+                    setMoreScreen(null);
+                  }
+                }}
+                onOpenLandlordChat={() => setMoreScreen('messages')}
+              />
+            ) : moreScreen === 'activate_invite' ? (
               <TenantInvitationActivationView
                 pendingInvitations={summary?.pendingInvitations || []}
                 onActivated={async () => {
@@ -415,6 +484,14 @@ export const TenantMobileShell: React.FC<{
                   />
                 ) : null}
 
+                {/* Blinking Service Bills Banner (<= 10 Days — Only Shown When Upcoming Bills Exist & Blink!) */}
+                {hasUpcomingBills ? (
+                  <BlinkingUpcomingBillsBanner
+                    data={upcomingBills}
+                    onPressOpen={() => setMoreScreen('upcoming_bills')}
+                  />
+                ) : null}
+
                 {/* Direct-Settlement Commercial Rule Banner */}
                 <View style={styles.directBanner}>
                   <Text style={{ fontSize: 17 }}>🤝</Text>
@@ -429,8 +506,23 @@ export const TenantMobileShell: React.FC<{
                   onPress={() => setVoiceModalOpen(true)}
                 />
 
-                {/* 4 Big Illustrated Action Tiles for Existing Tenants */}
+                {/* Big Illustrated Action Tiles for Existing Tenants */}
                 <View style={styles.tilesGrid}>
+                  {hasUpcomingBills ? (
+                    <ActionTileCard
+                      fullWidth
+                      icon="🔔"
+                      title="Upcoming Service Bills (≤ 10 Days)"
+                      subtitle={
+                        upcomingBills?.shouldBlink
+                          ? `${upcomingBills.actionRequiredCount} bill(s) due — select, upload receipt & mark paid`
+                          : `${upcomingBills?.upcomingBills?.length ?? 0} bill(s) awaiting landlord confirmation`
+                      }
+                      badgeText={upcomingBills?.shouldBlink ? 'Action Needed' : 'Pending Review'}
+                      iconBg={upcomingBills?.shouldBlink ? COLORS.warningBg : COLORS.softMint}
+                      onPress={() => setMoreScreen('upcoming_bills')}
+                    />
+                  ) : null}
                   <ActionTileCard
                     icon="🛠️"
                     title={t('reportProblem')}
@@ -511,6 +603,41 @@ export const TenantMobileShell: React.FC<{
             </View>
           ) : existingTab === 'my_rent' ? (
             <View style={styles.bodyPad}>
+              {hasUpcomingBills ? (
+                <TouchableOpacity
+                  onPress={() => setMoreScreen('upcoming_bills')}
+                  activeOpacity={0.86}
+                  style={[
+                    styles.infoCard,
+                    {
+                      borderColor: upcomingBills?.shouldBlink ? '#D97706' : COLORS.emerald,
+                      borderWidth: 1.5,
+                      backgroundColor: upcomingBills?.shouldBlink ? '#FFFBEB' : COLORS.softMint,
+                    },
+                  ]}
+                >
+                  <View style={styles.headerBetween}>
+                    <Text
+                      style={{ fontWeight: '900', fontSize: fs(14), color: COLORS.forest, flex: 1 }}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                    >
+                      🔔 Upcoming Service Bills (Next 10 Days)
+                    </Text>
+                    <Text style={{ fontWeight: '900', color: COLORS.deepGreen, fontSize: fs(12.5) }}>
+                      Open ›
+                    </Text>
+                  </View>
+                  <Text style={{ fontSize: fs(12), color: COLORS.charcoal }}>
+                    {upcomingBills?.shouldBlink
+                      ? `${upcomingBills.actionRequiredCount} bill(s) (${formatNaira(
+                          upcomingBills.actionRequiredTotalAmount
+                        )}) awaiting receipt upload & Mark as Paid.`
+                      : `${upcomingBills?.upcomingBills?.length ?? 0} submitted bill(s) awaiting landlord confirmation.`}
+                  </Text>
+                </TouchableOpacity>
+              ) : null}
+
               <TenantMyRentView
                 activeTenancy={activeTenancy}
                 obligations={obligations}
@@ -719,6 +846,16 @@ export const TenantMobileShell: React.FC<{
 
             <ScrollView style={{ maxHeight: 450, marginTop: 10 }} contentContainerStyle={{ gap: 8 }}>
               {[
+                ...(hasUpcomingBills
+                  ? [
+                      [
+                        '🔔',
+                        'Upcoming Service Bills (≤ 10 Days)',
+                        'Select paid bills, upload receipt & mark as paid',
+                        () => setMoreScreen('upcoming_bills'),
+                      ],
+                    ]
+                  : []),
                 ...(hasActiveTenancy
                   ? [
                       [

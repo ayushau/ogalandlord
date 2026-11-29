@@ -43,10 +43,15 @@ import {
 import { MessagingAndCommunityView } from '../features/shared/MessagingAndCommunityView';
 import { LandlordSubscriptionAndStaffView } from '../features/shared/SubscriptionsAndCreditsViews';
 import { LandlordAiWorkspaceView } from '../features/shared/AiAndDiscoveryViews';
+import {
+  LandlordReceivablesMobileView,
+  MobileLandlordReceivablesData,
+} from '../features/shared/BillsAndReceivablesViews';
 
 type LandlordMainTab = 'home' | 'properties' | 'tenants' | 'payments';
 type LandlordMoreScreen =
   | null
+  | 'receivables'
   | 'ai'
   | 'messages'
   | 'maintenance'
@@ -81,6 +86,8 @@ export const LandlordMobileShell: React.FC<{
   const [tenantsData, setTenantsData] = useState<any>({ tenants: [], pendingInvitations: [] });
   const [maintenance, setMaintenance] = useState<any[]>([]);
   const [notifications, setNotifications] = useState<any[]>([]);
+  const [receivablesSummary, setReceivablesSummary] =
+    useState<MobileLandlordReceivablesData | null>(null);
 
   // Cross-Screen Signals
   const [addPropSignal, setAddPropSignal] = useState(0);
@@ -89,7 +96,9 @@ export const LandlordMobileShell: React.FC<{
     unitId: string;
     stamp: number;
   } | null>(null);
-  const [paymentsFilter, setPaymentsFilter] = useState<'all' | 'arrears' | 'receipts' | 'expenses'>('all');
+  const [paymentsFilter, setPaymentsFilter] = useState<
+    'receivables' | 'all' | 'arrears' | 'receipts' | 'expenses'
+  >('receivables');
   const [targetConvId, setTargetConvId] = useState<string | null>(null);
   const [aiPromptSignal, setAiPromptSignal] = useState<{ text: string; stamp: number } | null>(null);
 
@@ -97,7 +106,7 @@ export const LandlordMobileShell: React.FC<{
     if (!orgId) return;
     setSessionContext(undefined, orgId);
     try {
-      const [dash, props, tncs, tnts, mnt, notifs] = await Promise.all([
+      const [dash, props, tncs, tnts, mnt, notifs, recRes] = await Promise.all([
         mobileApiFetch<any>('/landlord/dashboard', {
           organisationId: orgId,
           cacheKey: `ll_dash_${orgId}`,
@@ -118,9 +127,13 @@ export const LandlordMobileShell: React.FC<{
         mobileApiFetch<any[]>('/notifications?includeRead=false', {
           organisationId: orgId,
         }).catch(() => []),
+        mobileApiFetch<MobileLandlordReceivablesData>('/landlord/receivables', {
+          organisationId: orgId,
+        }).catch(() => null),
       ]);
 
       setDashboard(dash);
+      setReceivablesSummary(recRes);
       setProperties(Array.isArray(props) ? props : []);
       setTenancies(Array.isArray(tncs) ? tncs : []);
       setTenantsData(tnts || { tenants: [], pendingInvitations: [] });
@@ -180,9 +193,18 @@ export const LandlordMobileShell: React.FC<{
       });
       await refreshNotificationsOnly();
       setNotifModalOpen(false);
-      if (String(n.eventType || '').toLowerCase().includes('message')) {
+      const ev = String(n.eventType || '').toLowerCase();
+      const route = String(n.actionRoute || '').toLowerCase();
+      if (
+        route.includes('receivables') ||
+        ev.includes('servicecharge') ||
+        ev.includes('receivable') ||
+        ev.includes('bill')
+      ) {
+        setMoreScreen('receivables');
+      } else if (ev.includes('message') || ev.includes('chat')) {
         setMoreScreen('messages');
-      } else if (String(n.eventType || '').toLowerCase().includes('maintenance')) {
+      } else if (ev.includes('maintenance')) {
         setMoreScreen('maintenance');
       }
     } catch {}
@@ -339,7 +361,12 @@ export const LandlordMobileShell: React.FC<{
               </Text>
             </TouchableOpacity>
 
-            {moreScreen === 'ai' ? (
+            {moreScreen === 'receivables' ? (
+              <LandlordReceivablesMobileView
+                organisationId={activeOrgId}
+                onOpenChatWithTenant={handleOpenDirectChatForTenancy}
+              />
+            ) : moreScreen === 'ai' ? (
               <LandlordAiWorkspaceView
                 organisationId={activeOrgId}
                 initialPrompt={aiPromptSignal}
@@ -542,6 +569,31 @@ export const LandlordMobileShell: React.FC<{
               </Text>
               <View style={styles.tilesGrid}>
                 <ActionTileCard
+                  fullWidth
+                  icon="💰"
+                  title="Receivables (Next 10 Days & Overdue)"
+                  subtitle={`${
+                    receivablesSummary?.overdueCount ?? 0
+                  } overdue · ${
+                    receivablesSummary?.pendingConfirmationCount ?? 0
+                  } receipt(s) to confirm · ${formatNaira(
+                    receivablesSummary?.totalReceivableNext10DaysOrOverdue ?? 0
+                  )}`}
+                  badgeText={
+                    (receivablesSummary?.pendingConfirmationCount ?? 0) > 0
+                      ? 'Review Receipts'
+                      : (receivablesSummary?.overdueCount ?? 0) > 0
+                      ? 'Overdue'
+                      : 'Per Tenant'
+                  }
+                  iconBg={
+                    (receivablesSummary?.overdueCount ?? 0) > 0
+                      ? COLORS.errorBg
+                      : COLORS.softMint
+                  }
+                  onPress={() => setMoreScreen('receivables')}
+                />
+                <ActionTileCard
                   icon="🔑"
                   title={t('rentOutApt')}
                   subtitle="Allocate vacant flat & upload agreement"
@@ -630,6 +682,7 @@ export const LandlordMobileShell: React.FC<{
               organisationId={activeOrgId}
               properties={properties}
               initialFilter={paymentsFilter}
+              onOpenChatWithTenant={handleOpenDirectChatForTenancy}
             />
           </View>
         )}
@@ -652,7 +705,7 @@ export const LandlordMobileShell: React.FC<{
               accessibilityState={{ selected: active }}
               onPress={() => {
                 setMoreScreen(null);
-                if (item.key === 'payments') setPaymentsFilter('all');
+                if (item.key === 'payments') setPaymentsFilter('receivables');
                 setMainTab(item.key as LandlordMainTab);
               }}
               style={[styles.navTabBtn, active && styles.navTabBtnActive]}
@@ -722,6 +775,7 @@ export const LandlordMobileShell: React.FC<{
 
             <ScrollView style={{ maxHeight: 460, marginTop: 10 }} contentContainerStyle={{ gap: 8 }}>
               {[
+                ['💰', 'Receivables (Next 10 Days)', 'Per-tenant service bills, overdue & receipt confirmation', () => setMoreScreen('receivables')],
                 ['🤖', 'Landlord AI Assistant', 'Portfolio insights, charts & peer benchmarks', () => setMoreScreen('ai')],
                 ['💬', 'Messages & Community Rooms', 'Direct tenant chat & estate rooms', () => setMoreScreen('messages')],
                 ['🔧', 'Maintenance Triage', 'Assign contractors & resolve repair tickets', () => setMoreScreen('maintenance')],

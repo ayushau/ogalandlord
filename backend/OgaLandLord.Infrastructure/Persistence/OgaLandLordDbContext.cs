@@ -80,6 +80,7 @@ public class OgaLandLordDbContext : DbContext, IAppDbContext
     public DbSet<Refund> Refunds => Set<Refund>();
     public DbSet<Expense> Expenses => Set<Expense>();
     public DbSet<PaymentReconciliation> PaymentReconciliations => Set<PaymentReconciliation>();
+    public DbSet<TenancyBill> TenancyBills => Set<TenancyBill>();
 
     // 7. maintenance
     public DbSet<MaintenanceRequest> MaintenanceRequests => Set<MaintenanceRequest>();
@@ -286,6 +287,13 @@ public class OgaLandLordDbContext : DbContext, IAppDbContext
             b.HasIndex(x => new { x.OrganisationId, x.Status, x.DueDateUtc });
             b.HasIndex(x => x.TenancyId);
             b.HasOne<Tenancy>().WithMany().HasForeignKey(x => x.TenancyId).OnDelete(DeleteBehavior.NoAction);
+        });
+        modelBuilder.Entity<TenancyBill>(b =>
+        {
+            b.ToTable("TenancyBills", "finance");
+            b.HasIndex(x => new { x.OrganisationId, x.Status, x.DueDateUtc });
+            b.HasIndex(x => new { x.TenancyId, x.DueDateUtc });
+            b.HasOne<Tenancy>().WithMany().HasForeignKey(x => x.TenancyId).OnDelete(DeleteBehavior.Cascade);
         });
         modelBuilder.Entity<Payment>(b =>
         {
