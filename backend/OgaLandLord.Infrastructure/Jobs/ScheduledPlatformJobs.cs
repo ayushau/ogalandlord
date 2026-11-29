@@ -115,8 +115,9 @@ public class ScheduledPlatformJobs
     }
 
     /// <summary>
-    /// Dispatches email notifications ONLY for chat conversations that have NOT received a response
-    /// from another participant for at least 30 minutes (chats never send immediate emails when sent).
+    /// Dispatches an email notification AT MOST ONCE per chat conversation when a message has gone
+    /// unanswered by another participant for at least 30 minutes. Once sent once for a conversation,
+    /// it is permanently marked and never resent again for that conversation.
     /// </summary>
     public async Task<int> DispatchUnansweredChatEmailsAsync(DateTime? nowOverrideUtc = null, CancellationToken ct = default)
     {
@@ -124,8 +125,8 @@ public class ScheduledPlatformJobs
         var cutoff30m = now.AddMinutes(-30);
         var recentLookbackFloor = now.AddHours(-24);
 
-        var candidateConversations = await _db.Conversations.AsNoTracking()
-            .Where(c => !c.IsClosed && c.LastMessageAtUtc >= recentLookbackFloor)
+        var candidateConversations = await _db.Conversations
+            .Where(c => !c.IsClosed && !c.UnansweredEmailSent && c.LastMessageAtUtc >= recentLookbackFloor)
             .ToListAsync(ct);
 
         if (candidateConversations.Count == 0)
@@ -134,6 +135,21 @@ public class ScheduledPlatformJobs
         int dispatchedCount = 0;
         foreach (var conv in candidateConversations)
         {
+            string convAuditKey = $"unanswered-chat-conv:{conv.Id}";
+            string legacyConvPrefix = $"unanswered-chat-30m:{conv.Id}:";
+
+            // Belt-and-braces conversation-level guard: if an unanswered email was EVER sent for this conversation, mark & skip
+            bool convAlreadyEmailed = await _db.AuditLogs.AsNoTracking()
+                .AnyAsync(a => a.Action == "Chat.UnansweredEmailSent" &&
+                               (a.EntityId == convAuditKey || a.EntityId.StartsWith(legacyConvPrefix)), ct);
+            if (convAlreadyEmailed)
+            {
+                conv.UnansweredEmailSent = true;
+                conv.UnansweredEmailSentAtUtc ??= now;
+                await _db.SaveChangesAsync(ct);
+                continue;
+            }
+
             var convMsgs = await _db.Messages.AsNoTracking()
                 .Include(m => m.Attachments)
                 .Where(m => m.ConversationId == conv.Id)
@@ -173,14 +189,12 @@ public class ScheduledPlatformJobs
                 ? lastMsg.Body
                 : $"Shared {lastMsg.Attachments.Count} attachment(s)";
 
+            bool sentForThisConversation = false;
             foreach (var rec in recipients)
             {
-                string dedupKey = $"unanswered-chat-30m:{conv.Id}:{firstUnansweredMsg.Id}:{rec.UserId}";
-                bool alreadySent =
-                    await _db.Notifications.AsNoTracking()
-                        .AnyAsync(n => n.UserId == rec.UserId && n.DeduplicationKey == dedupKey, ct) ||
-                    await _db.AuditLogs.AsNoTracking()
-                        .AnyAsync(a => a.Action == "Chat.UnansweredEmailSent" && a.EntityId == dedupKey, ct);
+                string dedupKey = $"unanswered-chat-conv:{conv.Id}:{rec.UserId}";
+                bool alreadySent = await _db.Notifications.AsNoTracking()
+                    .AnyAsync(n => n.UserId == rec.UserId && n.DeduplicationKey == dedupKey, ct);
                 if (alreadySent)
                     continue;
 
@@ -201,17 +215,24 @@ public class ScheduledPlatformJobs
                     sendEmail: true,
                     ct: ct);
 
+                sentForThisConversation = true;
+                dispatchedCount++;
+            }
+
+            if (sentForThisConversation)
+            {
+                conv.UnansweredEmailSent = true;
+                conv.UnansweredEmailSentAtUtc = now;
+
                 _db.AuditLogs.Add(new Domain.Modules.Audit.AuditLog
                 {
                     ActorUserId = lastMsg.SenderUserId,
                     OrganisationId = conv.OrganisationId,
                     Action = "Chat.UnansweredEmailSent",
                     EntityType = "Conversation",
-                    EntityId = dedupKey
+                    EntityId = convAuditKey
                 });
                 await _db.SaveChangesAsync(ct);
-
-                dispatchedCount++;
             }
         }
 

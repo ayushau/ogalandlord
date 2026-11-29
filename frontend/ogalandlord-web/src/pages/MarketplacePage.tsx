@@ -23,6 +23,7 @@ import { PublicNavbar } from '../components/PublicNavbar';
 import { PublicHeroBanner, PublicFooter } from '../components/PublicPageShell';
 import { ImageSlideLightbox } from '@shared-ui/ImageSlideLightbox';
 import { StatusBanner, formatErrorMessage } from '@shared-ui/StatusBanner';
+import { useStyledPrompt } from '@shared-ui/WarningConfirmDialog';
 import { ValuationBadge, ConfidenceBadge } from '@shared-ui/ValuationBadges';
 import { formatCompactNaira, formatNaira } from '@shared-ui/tokens';
 import { apiFetch } from '../lib/api';
@@ -154,6 +155,8 @@ export const ListingDetailPage: React.FC = () => {
       .finally(() => setLoading(false));
   }, [slug, user]);
 
+  const { requestStyledPrompt, styledPromptNode } = useStyledPrompt();
+
   if (authLoading) {
     return (
       <div className="min-h-screen flex flex-col ogl-public-canvas">
@@ -254,20 +257,34 @@ export const ListingDetailPage: React.FC = () => {
     }
   };
 
-  const handleReport = async () => {
-    const details = window.prompt(
-      'Tell us why you are flagging this listing (e.g., Already rented, inaccurate rent or fees):'
-    );
-    if (!details) return;
-    try {
-      await apiFetch(`/listings/${l.id}/report`, {
-        method: 'POST',
-        body: JSON.stringify({ reasonCategory: 'UserFlagged', details }),
-      });
-      setFeedback('Saved listing report. Thank you — this listing has been sent for review.');
-    } catch (err: any) {
-      setFeedback(formatErrorMessage(err, 'Unable to submit listing report.'));
-    }
+  const handleReport = () => {
+    requestStyledPrompt({
+      title: 'Flag / Report Property Listing',
+      description:
+        'Help keep OgaLandLord accurate — tell our moderation team why you are flagging this listing.',
+      badgeLabel: 'Listing Trust & Safety',
+      tone: 'warning',
+      confirmText: 'Submit Report',
+      fields: [
+        {
+          key: 'details',
+          label: 'Reason for flagging this listing',
+          placeholder: 'e.g. Apartment is already rented, or asking rent / agency fees are inaccurate',
+          type: 'textarea',
+        },
+      ],
+      onSubmit: async ({ details }) => {
+        try {
+          await apiFetch(`/listings/${l.id}/report`, {
+            method: 'POST',
+            body: JSON.stringify({ reasonCategory: 'UserFlagged', details }),
+          });
+          setFeedback('Saved listing report. Thank you — this listing has been sent for review.');
+        } catch (err: any) {
+          setFeedback(formatErrorMessage(err, 'Unable to submit listing report.'));
+        }
+      },
+    });
   };
 
   const featureTags = [
@@ -760,6 +777,7 @@ export const ListingDetailPage: React.FC = () => {
         </div>
       </div>
       <PublicFooter />
+      {styledPromptNode}
     </div>
   );
 };

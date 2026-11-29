@@ -200,18 +200,18 @@ export const TenantInvitationActivationView: React.FC<{
             </Text>
           </TouchableOpacity>
 
-          <View style={{ flexDirection: 'row', gap: 10 }}>
+          <View style={{ flexDirection: 'row', gap: 8 }}>
             <SecondaryButton
-              label="← Change Code"
+              label="← Back"
               onPress={() => setPreview(null)}
               style={{ flex: 1 }}
             />
             <PrimaryButton
-              label="Accept & Unlock Portal →"
+              label="Accept & Unlock →"
               loading={loading}
               disabled={!consentChecked}
               onPress={handleAcceptWithExplicitConsent}
-              style={{ flex: 1.5 }}
+              style={{ flex: 1.6 }}
             />
           </View>
         </View>
@@ -250,7 +250,13 @@ export const TenantMyRentView: React.FC<{
   return (
     <View style={{ gap: 14 }}>
       <View style={styles.headerBetween}>
-        <Text style={[styles.heading, { fontSize: fs(19) }]}>🧾 My Rent &amp; Receipts</Text>
+        <Text
+          style={[styles.heading, { fontSize: fs(17), flex: 1 }]}
+          numberOfLines={1}
+          adjustsFontSizeToFit
+        >
+          🧾 My Rent &amp; Receipts
+        </Text>
         <ReadAloudButton
           speechText={`Your annual rent is ${formatNaira(activeTenancy?.rentAmount)}. Your open balance is ${formatNaira(openBalance)}.`}
         />
@@ -291,22 +297,40 @@ export const TenantMyRentView: React.FC<{
                   tone={bal <= 0 ? 'success' : 'warning'}
                 />
               </View>
-              <View style={styles.threeColBox}>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.microLabel}>TOTAL</Text>
-                  <Text style={[styles.moneyText, { fontSize: fs(14) }]}>
+              <View style={[styles.threeColBox, { flexWrap: 'wrap' }]}>
+                <View style={{ flex: 1, minWidth: '45%' }}>
+                  <Text style={styles.microLabel} numberOfLines={1}>
+                    TOTAL
+                  </Text>
+                  <Text
+                    style={[styles.moneyText, { fontSize: fs(13.5) }]}
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                  >
                     {formatNaira(ob.totalAmount)}
                   </Text>
                 </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.microLabel}>RECORDED PAID</Text>
-                  <Text style={[styles.moneyText, { fontSize: fs(14), color: COLORS.emerald }]}>
+                <View style={{ flex: 1, minWidth: '45%' }}>
+                  <Text style={styles.microLabel} numberOfLines={1}>
+                    PAID
+                  </Text>
+                  <Text
+                    style={[styles.moneyText, { fontSize: fs(13.5), color: COLORS.emerald }]}
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                  >
                     {formatNaira(ob.amountPaid)}
                   </Text>
                 </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.microLabel}>BALANCE</Text>
-                  <Text style={[styles.moneyText, { fontSize: fs(14) }]}>
+                <View style={{ minWidth: '100%', marginTop: 2 }}>
+                  <Text style={styles.microLabel} numberOfLines={1}>
+                    OPEN BALANCE
+                  </Text>
+                  <Text
+                    style={[styles.moneyText, { fontSize: fs(14) }]}
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                  >
                     {formatNaira(bal)}
                   </Text>
                 </View>
@@ -473,22 +497,40 @@ export const TenantMyHomeAndDocsView: React.FC<{
           <StatusBadge label={activeTenancy.furnishing || 'Standard'} tone="neutral" icon="🛋️" />
         </View>
 
-        <View style={styles.threeColBox}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.microLabel}>CONTRACTED RENT</Text>
-            <Text style={[styles.moneyText, { fontSize: fs(14.5) }]}>
+        <View style={[styles.threeColBox, { flexWrap: 'wrap' }]}>
+          <View style={{ flex: 1, minWidth: '45%' }}>
+            <Text style={styles.microLabel} numberOfLines={1}>
+              CONTRACTED RENT
+            </Text>
+            <Text
+              style={[styles.moneyText, { fontSize: fs(13.5) }]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+            >
               {formatNaira(activeTenancy.rentAmount)}
             </Text>
           </View>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.microLabel}>SERVICE CHARGE</Text>
-            <Text style={[styles.moneyText, { fontSize: fs(14.5) }]}>
+          <View style={{ flex: 1, minWidth: '45%' }}>
+            <Text style={styles.microLabel} numberOfLines={1}>
+              SERVICE CHARGE
+            </Text>
+            <Text
+              style={[styles.moneyText, { fontSize: fs(13.5) }]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+            >
               {formatNaira(activeTenancy.serviceChargeAmount)}
             </Text>
           </View>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.microLabel}>CAUTION DEPOSIT</Text>
-            <Text style={[styles.moneyText, { fontSize: fs(14.5) }]}>
+          <View style={{ minWidth: '100%', marginTop: 2 }}>
+            <Text style={styles.microLabel} numberOfLines={1}>
+              CAUTION DEPOSIT
+            </Text>
+            <Text
+              style={[styles.moneyText, { fontSize: fs(13.5) }]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+            >
               {formatNaira(activeTenancy.securityDepositAmount)}
             </Text>
           </View>

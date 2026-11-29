@@ -317,13 +317,10 @@ export const ChatAttachmentsList: React.FC<{
               </View>
             )}
             <View style={{ flex: 1 }}>
-              <Text
-                style={[styles.msgAttName, isMine && { color: COLORS.white }]}
-                numberOfLines={1}
-              >
+              <Text style={styles.msgAttName} numberOfLines={1}>
                 {name}
               </Text>
-              <Text style={[styles.msgAttAction, isMine && { color: COLORS.lightMint }]}>
+              <Text style={styles.msgAttAction}>
                 Tap to view {isPdf ? 'PDF document' : 'image'}
               </Text>
             </View>
@@ -749,11 +746,11 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   msgAttachmentMine: {
-    backgroundColor: 'rgba(255,255,255,0.12)',
-    borderColor: 'rgba(255,255,255,0.24)',
+    backgroundColor: '#C8F4C0',
+    borderColor: '#A9DF9F',
   },
   msgAttachmentTheirs: {
-    backgroundColor: COLORS.warmIvory,
+    backgroundColor: '#F5F6F6',
     borderColor: COLORS.border,
   },
   msgAttachmentImg: {
@@ -764,31 +761,38 @@ const styles = StyleSheet.create({
   msgAttName: {
     fontSize: 12,
     fontWeight: '700',
-    color: COLORS.charcoal,
+    color: '#111B21',
   },
   msgAttAction: {
     fontSize: 10.5,
-    color: COLORS.emerald,
+    color: '#008069',
     marginTop: 1,
   },
   typingBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 14,
-    paddingVertical: 5,
-    backgroundColor: COLORS.softMint,
+    alignSelf: 'flex-start',
+    marginHorizontal: 12,
+    marginVertical: 4,
+    gap: 7,
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+    borderRadius: 16,
+    borderTopLeftRadius: 3,
+    backgroundColor: COLORS.white,
+    borderWidth: 1,
+    borderColor: 'rgba(11,20,26,0.08)',
   },
   typingDot: {
-    width: 7,
-    height: 7,
+    width: 6.5,
+    height: 6.5,
     borderRadius: 3.5,
-    backgroundColor: COLORS.emerald,
+    backgroundColor: '#00A884',
   },
   typingText: {
     fontSize: 11.5,
     fontStyle: 'italic',
-    fontWeight: '600',
-    color: COLORS.forest,
+    fontWeight: '700',
+    color: '#008069',
   },
 });

@@ -41,7 +41,13 @@ import {
 import { BrandLogo } from '@shared-ui/BrandLogo';
 import { ActionButton, GlobalButtonProgressEnhancer } from '@shared-ui/ActionButton';
 import { PaginationBar } from '@shared-ui/PaginationBar';
-import { ModalErrorAlert, StatusBanner, formatErrorMessage, parseApiErrorResponse } from '@shared-ui/StatusBanner';
+import {
+  GlobalStyledAlertHost,
+  ModalErrorAlert,
+  StatusBanner,
+  formatErrorMessage,
+  parseApiErrorResponse,
+} from '@shared-ui/StatusBanner';
 import { formatCompactNaira, formatNaira } from '@shared-ui/tokens';
 import { AdminDataTable, Select2Single } from './components/AdminDataTable';
 
@@ -892,10 +898,11 @@ export const App: React.FC = () => {
                   </div>
 
                   {loginError && (
-                    <div className="rounded-2xl bg-red-50 border border-red-200 px-4 py-3 text-xs text-[#C94B4B] font-semibold flex items-start gap-2">
-                      <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
-                      <span>{loginError}</span>
-                    </div>
+                    <ModalErrorAlert
+                      error={loginError}
+                      title="Sign-In Failed"
+                      onDismiss={() => setLoginError(null)}
+                    />
                   )}
 
                   <form onSubmit={handleLogin} className="space-y-4">
@@ -3962,6 +3969,7 @@ export const App: React.FC = () => {
           </div>
         </div>
       )}
+      <GlobalStyledAlertHost />
     </div>
   );
 };

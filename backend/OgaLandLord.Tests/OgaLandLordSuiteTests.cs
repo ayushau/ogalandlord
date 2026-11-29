@@ -4769,6 +4769,59 @@ public class OgaLandLordSuiteTests
         int sentAt35m = await jobs.DispatchUnansweredChatEmailsAsync(t0.AddMinutes(35));
         Assert.Equal(0, sentAt35m);
         Assert.Single(capturingEmail.Dispatched);
+
+        // 9. Even if Landlord replies in conv1 at +40m and Tenant 1 sends another message at +45m that goes unanswered for >30m (+80m),
+        //    conv1 ALREADY sent its one lifetime unanswered-chat email, so conv1 MUST NOT resend (only conv2 sends its first-ever email at +80m).
+        //    Then at +125m after another unanswered message in conv2 as well, ZERO emails are sent for either conversation!
+        db.Messages.Add(new OgaLandLord.Domain.Modules.Communications.Message
+        {
+            ConversationId = conv1Id,
+            SenderUserId = landlord.Id,
+            SenderName = "Chukwuma Okafor",
+            Body = "Receipt acknowledged, thank you.",
+            CreatedAtUtc = t0.AddMinutes(40)
+        });
+        db.Messages.Add(new OgaLandLord.Domain.Modules.Communications.Message
+        {
+            ConversationId = conv1Id,
+            SenderUserId = tenant1.Id,
+            SenderName = "Sade Adu",
+            Body = "Follow-up question about gate remote.",
+            CreatedAtUtc = t0.AddMinutes(45)
+        });
+        var trackedConv1 = await db.Conversations.FirstAsync(c => c.Id == conv1Id);
+        trackedConv1.LastMessageAtUtc = t0.AddMinutes(45);
+        await db.SaveChangesAsync();
+
+        int sentAt80m = await jobs.DispatchUnansweredChatEmailsAsync(t0.AddMinutes(80));
+        Assert.Equal(1, sentAt80m); // conv2's first-ever email only; conv1 did NOT resend!
+        Assert.Equal(2, capturingEmail.Dispatched.Count);
+        Assert.True((await db.Conversations.AsNoTracking().FirstAsync(c => c.Id == conv1Id)).UnansweredEmailSent);
+        Assert.True((await db.Conversations.AsNoTracking().FirstAsync(c => c.Id == conv2Id)).UnansweredEmailSent);
+
+        db.Messages.Add(new OgaLandLord.Domain.Modules.Communications.Message
+        {
+            ConversationId = conv2Id,
+            SenderUserId = landlord.Id,
+            SenderName = "Chukwuma Okafor",
+            Body = "Noted Femi.",
+            CreatedAtUtc = t0.AddMinutes(85)
+        });
+        db.Messages.Add(new OgaLandLord.Domain.Modules.Communications.Message
+        {
+            ConversationId = conv2Id,
+            SenderUserId = tenant2.Id,
+            SenderName = "Femi Kuti",
+            Body = "One more question about parking.",
+            CreatedAtUtc = t0.AddMinutes(90)
+        });
+        var trackedConv2 = await db.Conversations.FirstAsync(c => c.Id == conv2Id);
+        trackedConv2.LastMessageAtUtc = t0.AddMinutes(90);
+        await db.SaveChangesAsync();
+
+        int sentAt125m = await jobs.DispatchUnansweredChatEmailsAsync(t0.AddMinutes(125));
+        Assert.Equal(0, sentAt125m);
+        Assert.Equal(2, capturingEmail.Dispatched.Count);
     }
 
     private sealed class NanoRephraserAndToolAgentHttpHandler : HttpMessageHandler

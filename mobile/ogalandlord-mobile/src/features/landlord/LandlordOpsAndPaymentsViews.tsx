@@ -110,16 +110,22 @@ export const LandlordPaymentsView: React.FC<{
   return (
     <View style={{ gap: 14 }}>
       <View style={styles.headerBetween}>
-        <View style={{ flex: 1 }}>
-          <Text style={[styles.heading, { fontSize: fs(19) }]}>Rent &amp; Financial Records</Text>
-          <Text style={[styles.subText, { fontSize: fs(12.5) }]}>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text
+            style={[styles.heading, { fontSize: fs(17) }]}
+            numberOfLines={1}
+            adjustsFontSizeToFit
+          >
+            Rent &amp; Financial Records
+          </Text>
+          <Text style={[styles.subText, { fontSize: fs(12) }]} numberOfLines={2}>
             Off-platform rent schedules, official receipts &amp; expenses
           </Text>
         </View>
         {properties.length > 0 ? (
           <SecondaryButton
             icon="＋"
-            label="Log Expense"
+            label="Expense"
             onPress={() => {
               setExpPropId(properties[0]?.id || '');
               setExpModalOpen(true);
@@ -198,23 +204,34 @@ export const LandlordPaymentsView: React.FC<{
                   />
                 </View>
 
-                <View style={styles.stripGrid}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.microLabel}>TOTAL CONTRACTED</Text>
-                    <Text style={[styles.moneyText, { fontSize: fs(14.5) }]}>
+                <View style={[styles.stripGrid, { flexWrap: 'wrap' }]}>
+                  <View style={{ flex: 1, minWidth: '45%' }}>
+                    <Text style={styles.microLabel} numberOfLines={1}>
+                      CONTRACTED
+                    </Text>
+                    <Text
+                      style={[styles.moneyText, { fontSize: fs(14) }]}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                    >
                       {formatNaira(ob.totalAmount)}
                     </Text>
                   </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.microLabel}>RECORDED PAID</Text>
-                    <Text style={[styles.moneyText, { fontSize: fs(14.5), color: COLORS.emerald }]}>
+                  <View style={{ flex: 1, minWidth: '45%' }}>
+                    <Text style={styles.microLabel} numberOfLines={1}>
+                      RECORDED PAID
+                    </Text>
+                    <Text
+                      style={[styles.moneyText, { fontSize: fs(14), color: COLORS.emerald }]}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                    >
                       {formatNaira(ob.amountPaid)}
                     </Text>
                   </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.microLabel}>DUE DATE</Text>
-                    <Text style={{ fontSize: fs(12.5), fontWeight: '700', color: COLORS.charcoal }}>
-                      {formatShortDate(ob.dueDateUtc)}
+                  <View style={{ minWidth: '100%', marginTop: 2 }}>
+                    <Text style={{ fontSize: fs(11.5), fontWeight: '700', color: COLORS.slate }}>
+                      Due Date: {formatShortDate(ob.dueDateUtc)}
                     </Text>
                   </View>
                 </View>

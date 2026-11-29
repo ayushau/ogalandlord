@@ -378,9 +378,16 @@ export const LandlordMobileShell: React.FC<{
             <View style={styles.heroWrap}>
               <View style={styles.heroCard}>
                 <View style={styles.headerBetween}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.heroLabel}>CONTRACTED ANNUAL RENT ROLL</Text>
-                    <Text style={[styles.heroAmount, { fontSize: fs(27) }]}>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={styles.heroLabel} numberOfLines={1}>
+                      CONTRACTED ANNUAL RENT ROLL
+                    </Text>
+                    <Text
+                      style={[styles.heroAmount, { fontSize: fs(22) }]}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.72}
+                    >
                       {formatNaira(rentRoll)}
                     </Text>
                   </View>
@@ -394,20 +401,30 @@ export const LandlordMobileShell: React.FC<{
                   <View style={[styles.progressFill, { width: `${collectionPct}%` }]} />
                 </View>
 
-                <View style={{ flexDirection: 'row', gap: 10 }}>
+                <View style={{ flexDirection: 'row', gap: 8 }}>
                   <View style={styles.heroSubBox}>
-                    <Text style={{ color: COLORS.lightMint, fontSize: fs(11) }}>
+                    <Text style={{ color: COLORS.lightMint, fontSize: fs(10.5) }} numberOfLines={1}>
                       ✓ Recorded Paid
                     </Text>
-                    <Text style={{ color: COLORS.mintAccent, fontWeight: '900', fontSize: fs(15.5) }}>
+                    <Text
+                      style={{ color: COLORS.mintAccent, fontWeight: '900', fontSize: fs(14) }}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.76}
+                    >
                       {formatNaira(collected)}
                     </Text>
                   </View>
                   <View style={styles.heroSubBox}>
-                    <Text style={{ color: '#FDE68A', fontSize: fs(11) }}>
-                      ⚠ Outstanding Arrears
+                    <Text style={{ color: '#FDE68A', fontSize: fs(10.5) }} numberOfLines={1}>
+                      ⚠ Unpaid Arrears
                     </Text>
-                    <Text style={{ color: '#FCD34D', fontWeight: '900', fontSize: fs(15.5) }}>
+                    <Text
+                      style={{ color: '#FCD34D', fontWeight: '900', fontSize: fs(14) }}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.76}
+                    >
                       {formatNaira(arrears)}
                     </Text>
                   </View>
@@ -434,25 +451,37 @@ export const LandlordMobileShell: React.FC<{
               {/* Clean 2x2 Portfolio KPI Grid (All 10 Mandatory BR-LLD-001 Figures) */}
               <View style={styles.kpiGrid}>
                 <View style={styles.kpiCard}>
-                  <Text style={styles.kpiMicro}>PORTFOLIO SIZE</Text>
-                  <Text style={[styles.kpiValue, { fontSize: fs(17) }]}>
+                  <Text style={styles.kpiMicro} numberOfLines={1}>
+                    PORTFOLIO SIZE
+                  </Text>
+                  <Text
+                    style={[styles.kpiValue, { fontSize: fs(15.5) }]}
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.78}
+                  >
                     {dashboard?.totalProperties ?? properties.length} Props ·{' '}
                     {dashboard?.totalUnits ?? 0} Flats
                   </Text>
                   <StatusBadge
-                    label={`${dashboard?.occupiedUnits ?? 0} Occupied · ${vacantEnabledCount} Vacant`}
+                    label={`${dashboard?.occupiedUnits ?? 0} Occ · ${vacantEnabledCount} Vac`}
                     tone="success"
                     icon="🏘️"
                   />
                 </View>
 
                 <View style={styles.kpiCard}>
-                  <Text style={styles.kpiMicro}>OCCUPANCY RATE</Text>
-                  <Text style={[styles.kpiValue, { fontSize: fs(21), color: COLORS.deepGreen }]}>
+                  <Text style={styles.kpiMicro} numberOfLines={1}>
+                    OCCUPANCY RATE
+                  </Text>
+                  <Text
+                    style={[styles.kpiValue, { fontSize: fs(18), color: COLORS.deepGreen }]}
+                    numberOfLines={1}
+                  >
                     {Number(dashboard?.occupancyRatePercent ?? 0)}%
                   </Text>
                   <StatusBadge
-                    label={`${vacantEnabledCount} Enabled Vacant`}
+                    label={`${vacantEnabledCount} Vacant`}
                     tone={vacantEnabledCount > 0 ? 'warning' : 'success'}
                     icon="🔑"
                   />
@@ -463,14 +492,20 @@ export const LandlordMobileShell: React.FC<{
                   activeOpacity={0.86}
                   style={styles.kpiCard}
                 >
-                  <Text style={styles.kpiMicro}>EXPIRING IN 60 DAYS</Text>
-                  <Text style={[styles.kpiValue, { fontSize: fs(18) }]}>
+                  <Text style={styles.kpiMicro} numberOfLines={1}>
+                    EXPIRING IN 60 DAYS
+                  </Text>
+                  <Text
+                    style={[styles.kpiValue, { fontSize: fs(16) }]}
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                  >
                     {dashboard?.expiringTenanciesCount ?? 0} Leases
                   </Text>
                   <StatusBadge
                     label={
                       (dashboard?.expiringTenanciesCount ?? 0) > 0
-                        ? 'Due for Renewal'
+                        ? 'Due Soon'
                         : 'None Expiring'
                     }
                     tone={(dashboard?.expiringTenanciesCount ?? 0) > 0 ? 'warning' : 'neutral'}
@@ -482,13 +517,19 @@ export const LandlordMobileShell: React.FC<{
                   activeOpacity={0.86}
                   style={styles.kpiCard}
                 >
-                  <Text style={styles.kpiMicro}>OPEN MAINTENANCE</Text>
-                  <Text style={[styles.kpiValue, { fontSize: fs(18) }]}>
+                  <Text style={styles.kpiMicro} numberOfLines={1}>
+                    OPEN MAINTENANCE
+                  </Text>
+                  <Text
+                    style={[styles.kpiValue, { fontSize: fs(16) }]}
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                  >
                     {dashboard?.openMaintenanceCount ?? 0} Tickets
                   </Text>
                   <StatusBadge
                     label={
-                      (dashboard?.openMaintenanceCount ?? 0) > 0 ? 'Needs Attention' : 'All Clear'
+                      (dashboard?.openMaintenanceCount ?? 0) > 0 ? 'Needs Action' : 'All Clear'
                     }
                     tone={(dashboard?.openMaintenanceCount ?? 0) > 0 ? 'info' : 'success'}
                   />
@@ -620,10 +661,13 @@ export const LandlordMobileShell: React.FC<{
               <Text
                 style={[
                   styles.navTabLabel,
-                  { fontSize: fs(10.5) },
+                  { fontSize: fs(10) },
                   active && styles.navTabLabelActive,
                 ]}
                 numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.75}
+                maxFontSizeMultiplier={1.06}
               >
                 {item.label}
               </Text>
@@ -642,9 +686,13 @@ export const LandlordMobileShell: React.FC<{
           <Text
             style={[
               styles.navTabLabel,
-              { fontSize: fs(10.5) },
+              { fontSize: fs(10) },
               Boolean(moreScreen) && styles.navTabLabelActive,
             ]}
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.75}
+            maxFontSizeMultiplier={1.06}
           >
             {t('navMore')}
           </Text>

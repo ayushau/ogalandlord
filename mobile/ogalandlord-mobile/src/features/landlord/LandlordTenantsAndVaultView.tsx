@@ -483,15 +483,21 @@ export const LandlordTenantsAndVaultView: React.FC<{
       ) : null}
 
       <View style={styles.headerBetween}>
-        <View style={{ flex: 1 }}>
-          <Text style={[styles.heading, { fontSize: fs(19) }]}>Tenants &amp; Leases</Text>
-          <Text style={[styles.subText, { fontSize: fs(12.5) }]}>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text
+            style={[styles.heading, { fontSize: fs(17) }]}
+            numberOfLines={1}
+            adjustsFontSizeToFit
+          >
+            Tenants &amp; Leases
+          </Text>
+          <Text style={[styles.subText, { fontSize: fs(12) }]} numberOfLines={2}>
             Manage leases, invitations, renewals &amp; document vault
           </Text>
         </View>
         <PrimaryButton
           icon="🔑"
-          label="Rent Out Flat"
+          label="Rent Out"
           onPress={() => openRentOutWizard()}
         />
       </View>
@@ -601,26 +607,31 @@ export const LandlordTenantsAndVaultView: React.FC<{
                 />
               </View>
 
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
+              <View style={{ gap: 8, marginTop: 4 }}>
                 <PrimaryButton
                   icon="📂"
-                  label="Overview & Vault"
+                  label="Tenancy Overview & Document Vault"
                   onPress={() => openTenancyOverview(t.id)}
-                  style={{ flex: 1 }}
                 />
-                {t.isOngoing ? (
-                  <SecondaryButton
-                    icon="🔄"
-                    label="Renew"
-                    onPress={() => openRenewModal(t)}
-                  />
-                ) : null}
-                {t.portalConsentAccepted ? (
-                  <SecondaryButton
-                    icon="💬"
-                    label="Chat"
-                    onPress={() => onOpenDirectChatForTenancy(t.id)}
-                  />
+                {t.isOngoing || t.portalConsentAccepted ? (
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    {t.isOngoing ? (
+                      <SecondaryButton
+                        icon="🔄"
+                        label="Renew Lease"
+                        onPress={() => openRenewModal(t)}
+                        style={{ flex: 1 }}
+                      />
+                    ) : null}
+                    {t.portalConsentAccepted ? (
+                      <SecondaryButton
+                        icon="💬"
+                        label="Message Tenant"
+                        onPress={() => onOpenDirectChatForTenancy(t.id)}
+                        style={{ flex: 1 }}
+                      />
+                    ) : null}
+                  </View>
                 ) : null}
               </View>
             </View>

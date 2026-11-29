@@ -345,39 +345,59 @@ export const TenantMobileShell: React.FC<{
               <View style={styles.heroWrap}>
                 <View style={styles.heroCard}>
                   <View style={styles.headerBetween}>
-                    <StatusBadge
-                      label={`Active Lease · Ends ${formatShortDate(activeTenancy?.endDateUtc)}`}
-                      tone="success"
-                    />
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <StatusBadge
+                        label={`Active · Ends ${formatShortDate(activeTenancy?.endDateUtc)}`}
+                        tone="success"
+                      />
+                    </View>
                     <ReadAloudButton
                       lightOnDark
                       speechText={`Your apartment is ${activeTenancy?.unitNumber} at ${activeTenancy?.propertyName}. Contracted rent is ${formatNaira(activeTenancy?.rentAmount)}. Service charge is ${formatNaira(activeTenancy?.serviceChargeAmount)}. Open balance is ${formatNaira(openBalance)}.`}
                     />
                   </View>
 
-                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
-                    <View style={styles.heroMetricBox}>
-                      <Text style={styles.heroMicro}>CONTRACTED RENT</Text>
-                      <Text style={[styles.heroVal, { fontSize: fs(15.5) }]}>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
+                    <View style={[styles.heroMetricBox, { minWidth: '46%' }]}>
+                      <Text style={styles.heroMicro} numberOfLines={1}>
+                        CONTRACTED RENT
+                      </Text>
+                      <Text
+                        style={[styles.heroVal, { fontSize: fs(14.5) }]}
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.78}
+                      >
                         {formatNaira(activeTenancy?.rentAmount)}
                       </Text>
                     </View>
-                    <View style={styles.heroMetricBox}>
-                      <Text style={styles.heroMicro}>SERVICE CHARGE</Text>
-                      <Text style={[styles.heroVal, { fontSize: fs(15.5) }]}>
+                    <View style={[styles.heroMetricBox, { minWidth: '46%' }]}>
+                      <Text style={styles.heroMicro} numberOfLines={1}>
+                        SERVICE CHARGE
+                      </Text>
+                      <Text
+                        style={[styles.heroVal, { fontSize: fs(14.5) }]}
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.78}
+                      >
                         {formatNaira(activeTenancy?.serviceChargeAmount)}
                       </Text>
                     </View>
-                    <View style={styles.heroMetricBox}>
-                      <Text style={[styles.heroMicro, { color: '#FDE68A' }]}>OPEN BALANCE</Text>
+                    <View style={[styles.heroMetricBox, { minWidth: '100%' }]}>
+                      <Text style={[styles.heroMicro, { color: '#FDE68A' }]} numberOfLines={1}>
+                        OPEN BALANCE (SETTLED DIRECTLY WITH LANDLORD)
+                      </Text>
                       <Text
                         style={[
                           styles.heroVal,
                           {
-                            fontSize: fs(15.5),
+                            fontSize: fs(15),
                             color: openBalance <= 0 ? COLORS.mintAccent : '#FCD34D',
                           },
                         ]}
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
                       >
                         {formatNaira(openBalance)}
                       </Text>
@@ -638,10 +658,13 @@ export const TenantMobileShell: React.FC<{
               <Text
                 style={[
                   styles.navTabLabel,
-                  { fontSize: fs(10.5) },
+                  { fontSize: fs(10) },
                   active && styles.navTabLabelActive,
                 ]}
                 numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.75}
+                maxFontSizeMultiplier={1.06}
               >
                 {item.label}
               </Text>
@@ -660,9 +683,13 @@ export const TenantMobileShell: React.FC<{
           <Text
             style={[
               styles.navTabLabel,
-              { fontSize: fs(10.5) },
+              { fontSize: fs(10) },
               Boolean(moreScreen) && styles.navTabLabelActive,
             ]}
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.75}
+            maxFontSizeMultiplier={1.06}
           >
             {t('navMore')}
           </Text>

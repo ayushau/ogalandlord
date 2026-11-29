@@ -11,6 +11,8 @@ public class Conversation : BaseEntity
     public string Subject { get; set; } = string.Empty;
     public DateTime LastMessageAtUtc { get; set; } = DateTime.UtcNow;
     public bool IsClosed { get; set; }
+    public bool UnansweredEmailSent { get; set; }
+    public DateTime? UnansweredEmailSentAtUtc { get; set; }
 
     public ICollection<ConversationMember> Members { get; set; } = new List<ConversationMember>();
     public ICollection<Message> Messages { get; set; } = new List<Message>();

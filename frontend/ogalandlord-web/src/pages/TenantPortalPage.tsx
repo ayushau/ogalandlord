@@ -51,16 +51,19 @@ import { ImageSlideLightbox } from '@shared-ui/ImageSlideLightbox';
 import { ChatGptMarkdownStream } from '@shared-ui/ChatGptMarkdownStream';
 import {
   CHAT_ALLOWED_ACCEPT,
-  ChatMessageAttachmentsList,
   ChatStagedAttachmentsTray,
   ChatTypingIndicatorBanner,
+  WhatsAppConversationRow,
+  WhatsAppMessageStream,
+  getWhatsAppInitials,
+  getWhatsAppSenderColor,
   revokeStagedChatFiles,
   StagedChatAttachment,
   uploadStagedChatAttachments,
   validateAndStageChatFiles,
 } from '@shared-ui/ChatAttachmentWidgets';
 import { ModalErrorAlert, StatusBanner, formatErrorMessage, parseApiErrorResponse } from '@shared-ui/StatusBanner';
-import { useWarningConfirm } from '@shared-ui/WarningConfirmDialog';
+import { useStyledPrompt, useWarningConfirm } from '@shared-ui/WarningConfirmDialog';
 import { ValuationBadge, ConfidenceBadge } from '@shared-ui/ValuationBadges';
 import { formatNaira } from '@shared-ui/tokens';
 import {
@@ -322,6 +325,8 @@ export const TenantPortalPage: React.FC = () => {
   const [sendingRoomMsg, setSendingRoomMsg] = useState(false);
   const [tenantMobileThreadOpen, setTenantMobileThreadOpen] = useState(false);
   const [roomNeighborsOpen, setRoomNeighborsOpen] = useState(false);
+  const [tenantChatSearch, setTenantChatSearch] = useState('');
+  const [tenantChatFilter, setTenantChatFilter] = useState<'all' | 'unread'>('all');
   const [tenantTypingByConv, setTenantTypingByConv] = useState<
     Record<string, Record<string, { name: string; expiresAt: number }>>
   >({});
@@ -372,6 +377,7 @@ export const TenantPortalPage: React.FC = () => {
   const [typingBotId, setTypingBotId] = useState<string | null>(null);
   const [sseBotId, setSseBotId] = useState<string | null>(null);
   const { requestWarningConfirm, warningDialogNode } = useWarningConfirm();
+  const { requestStyledPrompt, styledPromptNode } = useStyledPrompt();
   const aiEndRef = useRef<HTMLDivElement | null>(null);
 
   // House Hunting & Fair-Rent Check State (Consolidated into Tenant Portal)
@@ -3158,19 +3164,37 @@ export const TenantPortalPage: React.FC = () => {
                         <ActionButton
                           variant="danger"
                           size="xs"
-                          onClick={async () => {
-                            const reason = window.prompt(
-                              'Please tell your landlord what still needs attention:'
-                            );
-                            if (!reason) return;
-                            await apiFetch(`/maintenance/${m.id}/tenant-feedback`, {
-                              method: 'POST',
-                              body: JSON.stringify({
-                                confirmed: false,
-                                disputeOrReopenReason: reason,
-                              }),
+                          onClick={() => {
+                            requestStyledPrompt({
+                              title: 'Reopen Maintenance Request',
+                              description:
+                                'Let your landlord or property manager know what still needs attention on this repair.',
+                              badgeLabel: 'Tenant Repair Feedback',
+                              tone: 'danger',
+                              confirmText: 'Send Feedback & Reopen',
+                              fields: [
+                                {
+                                  key: 'reason',
+                                  label: 'What still needs attention?',
+                                  placeholder:
+                                    'e.g. The pipe under the kitchen sink is still dripping slightly',
+                                  type: 'textarea',
+                                },
+                              ],
+                              onSubmit: async ({ reason }) => {
+                                await apiFetch(`/maintenance/${m.id}/tenant-feedback`, {
+                                  method: 'POST',
+                                  body: JSON.stringify({
+                                    confirmed: false,
+                                    disputeOrReopenReason: reason,
+                                  }),
+                                });
+                                setBanner(
+                                  'Updated repair status — your landlord has been notified of what still needs attention.'
+                                );
+                                await loadAllTenantData();
+                              },
                             });
-                            await loadAllTenantData();
                           }}
                         >
                           Still Needs Attention
@@ -3223,32 +3247,54 @@ export const TenantPortalPage: React.FC = () => {
         )}
 
         {/* =================================================================== */}
-        {/* 7. CLEAN, MOBILE-RESPONSIVE COMMUNITY CHAT ROOM                     */}
+        {/* 7. WHATSAPP-STYLE COMMUNITY CHAT ROOM (PORTFOLIO & MY BUILDING)     */}
         {/* =================================================================== */}
         {!isCurrentSectionLocked && section === 'chat-room' && (
-          <div className="bg-white rounded-2xl border border-[#E2E7E4] overflow-hidden flex flex-col h-[calc(100dvh-160px)] min-h-[480px]">
-            <div className="px-4 py-3 bg-white border-b border-[#EEF1EF] flex flex-wrap items-center justify-between gap-2.5">
-              <div className="min-w-0">
-                <h2 className="font-bold text-sm text-[#17211D] truncate">
-                  {chatRoomConv?.subject ||
-                    (activeTenancy
-                      ? chatRoomScope === 'Portfolio'
-                        ? `${activeTenancy.landlordName} — All Properties`
-                        : `${activeTenancy.propertyName} — Building`
-                      : 'Community Chat')}
-                </h2>
+          <div className="bg-white rounded-2xl border border-[#D1D7DB] shadow-xs overflow-hidden flex flex-col h-[calc(100dvh-155px)] min-h-[520px]">
+            {/* WhatsApp Group Chat Header */}
+            <div className="px-4 py-2.5 bg-[#F0F2F5] border-b border-[#D1D7DB] flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-full bg-[#123D32] text-[#D9FDD3] flex items-center justify-center shrink-0">
+                  <Users className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="font-bold text-[14.5px] text-[#111B21] truncate">
+                    {chatRoomConv?.subject ||
+                      (activeTenancy
+                        ? chatRoomScope === 'Portfolio'
+                          ? `${activeTenancy.landlordName} — All Properties`
+                          : `${activeTenancy.propertyName} — Building`
+                        : 'Community Chatroom')}
+                  </h2>
+                  {(() => {
+                    const rTyping = chatRoomConv?.id
+                      ? Object.values(tenantTypingByConv[chatRoomConv.id] || {}).map((x) => x.name)
+                      : [];
+                    return rTyping.length > 0 ? (
+                      <div className="text-[11.5px] font-semibold text-[#00A884] truncate">
+                        {rTyping.length === 1
+                          ? `${rTyping[0]} is typing…`
+                          : `${rTyping.slice(0, 2).join(', ')} are typing…`}
+                      </div>
+                    ) : (
+                      <div className="text-[11.5px] text-[#667781] truncate">
+                        Management &amp; verified neighbours · {fellowTenants.length + 1} active members
+                      </div>
+                    );
+                  })()}
+                </div>
               </div>
 
               {activeTenancy && (
                 <div className="flex items-center gap-2">
-                  <div className="inline-flex rounded-lg bg-[#F3F5F4] p-0.5 text-xs">
+                  <div className="inline-flex rounded-full bg-[#E9EDEF] p-0.5 text-xs">
                     <button
                       type="button"
                       onClick={() => setChatRoomScope('Portfolio')}
-                      className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-colors ${
+                      className={`px-3 py-1 rounded-full font-semibold cursor-pointer transition-colors ${
                         chatRoomScope === 'Portfolio'
-                          ? 'bg-white text-[#123D32] shadow-2xs'
-                          : 'text-[#65716B] hover:text-[#17211D]'
+                          ? 'bg-[#00A884] text-white shadow-2xs'
+                          : 'text-[#54656F] hover:text-[#111B21]'
                       }`}
                     >
                       All Properties
@@ -3256,10 +3302,10 @@ export const TenantPortalPage: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setChatRoomScope('Property')}
-                      className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-colors ${
+                      className={`px-3 py-1 rounded-full font-semibold cursor-pointer transition-colors ${
                         chatRoomScope === 'Property'
-                          ? 'bg-white text-[#123D32] shadow-2xs'
-                          : 'text-[#65716B] hover:text-[#17211D]'
+                          ? 'bg-[#00A884] text-white shadow-2xs'
+                          : 'text-[#54656F] hover:text-[#111B21]'
                       }`}
                     >
                       My Building
@@ -3268,9 +3314,9 @@ export const TenantPortalPage: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setRoomNeighborsOpen((v) => !v)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#E2E7E4] hover:bg-[#F3F5F4] text-xs font-semibold text-[#17211D] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white border border-[#D1D7DB] hover:bg-[#F5F6F6] text-xs font-semibold text-[#111B21] cursor-pointer"
                   >
-                    <Users className="w-3.5 h-3.5 text-[#16845B]" />
+                    <Users className="w-3.5 h-3.5 text-[#008069]" />
                     <span>Residents ({fellowTenants.length})</span>
                   </button>
                 </div>
@@ -3278,29 +3324,29 @@ export const TenantPortalPage: React.FC = () => {
             </div>
 
             {!activeTenancy ? (
-              <div className="flex-1 flex flex-col items-center justify-center gap-3 p-8 text-xs text-[#65716B]">
+              <div className="flex-1 flex flex-col items-center justify-center gap-3 p-8 text-xs text-[#667781] bg-[#F0F2F5]">
                 <p>Link an active tenancy to join your landlord&apos;s community chat room.</p>
                 <button
                   type="button"
                   onClick={() => switchSection('activate-invitation')}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#16845B] hover:bg-[#116B49] text-white font-bold cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#00A884] hover:bg-[#008069] text-white font-bold cursor-pointer"
                 >
                   <KeyRound className="w-3.5 h-3.5" /> Activate Invitation Code →
                 </button>
               </div>
             ) : (
-              <div className="relative flex-1 min-h-0 flex flex-col">
-                {/* Clean Collapsible Residents Drawer */}
+              <div className="relative flex-1 min-h-0 flex flex-col bg-[#EFEAE2]">
+                {/* Collapsible Residents Drawer */}
                 {roomNeighborsOpen && (
-                  <div className="p-3 bg-[#FAFBF9] border-b border-[#EEF1EF] space-y-2 text-xs max-h-56 overflow-y-auto">
+                  <div className="p-3 bg-[#F8FAF9] border-b border-[#D1D7DB] space-y-2 text-xs max-h-56 overflow-y-auto">
                     <div className="flex items-center justify-between">
-                      <span className="font-semibold text-[#65716B]">
-                        Start a private 1-on-1 chat
+                      <span className="font-bold uppercase tracking-wider text-[10.5px] text-[#008069]">
+                        Start a private 1-on-1 WhatsApp-style chat
                       </span>
                       <button
                         type="button"
                         onClick={() => setRoomNeighborsOpen(false)}
-                        className="text-[#65716B] hover:text-[#17211D] cursor-pointer"
+                        className="text-[#667781] hover:text-[#111B21] cursor-pointer"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
@@ -3309,12 +3355,12 @@ export const TenantPortalPage: React.FC = () => {
                       <button
                         type="button"
                         onClick={handleOpenLandlordDirectChat}
-                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white hover:bg-[#EAF6EE] border border-[#E2E7E4] text-left cursor-pointer"
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white hover:bg-[#E7FCE3]/60 border border-[#E2E7E4] text-left cursor-pointer"
                       >
-                        <span className="font-semibold text-[#17211D] truncate">
+                        <span className="font-semibold text-[#111B21] truncate">
                           {activeTenancy.landlordName} (Landlord)
                         </span>
-                        <span className="text-[10.5px] font-semibold text-[#16845B] shrink-0">
+                        <span className="text-[10.5px] font-bold text-[#008069] shrink-0">
                           Message
                         </span>
                       </button>
@@ -3324,17 +3370,17 @@ export const TenantPortalPage: React.FC = () => {
                           type="button"
                           disabled={startingPeerId === peer.userId}
                           onClick={() => handleStartPeerTenantChat(peer.userId)}
-                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white hover:bg-[#EAF6EE] border border-[#E2E7E4] text-left cursor-pointer"
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white hover:bg-[#E7FCE3]/60 border border-[#E2E7E4] text-left cursor-pointer"
                         >
                           <div className="min-w-0">
-                            <div className="font-semibold text-[#17211D] truncate">
+                            <div className="font-semibold text-[#111B21] truncate">
                               {peer.fullName}
                             </div>
-                            <div className="text-[10.5px] text-[#65716B] truncate">
+                            <div className="text-[10.5px] text-[#667781] truncate">
                               {peer.propertyName} · {peer.unitNumber}
                             </div>
                           </div>
-                          <span className="text-[10.5px] font-semibold text-[#16845B] shrink-0">
+                          <span className="text-[10.5px] font-bold text-[#008069] shrink-0">
                             Message
                           </span>
                         </button>
@@ -3343,62 +3389,18 @@ export const TenantPortalPage: React.FC = () => {
                   </div>
                 )}
 
-                <div className="flex-1 min-h-0 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-2 bg-[#F8FAF9]">
-                  {chatRoomMessages.length === 0 ? (
-                    <div className="text-center py-10 text-xs text-[#8A948E]">
-                      No messages yet — say hello to your neighbours
-                    </div>
-                  ) : (
-                    chatRoomMessages.map((m) => {
-                      const isMine = m.senderUserId === user?.id;
-                      return (
-                        <div
-                          key={m.id}
-                          className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
-                        >
-                          <div
-                            className={`max-w-[84%] sm:max-w-md rounded-2xl px-3.5 py-2 text-[13px] ${
-                              isMine
-                                ? 'bg-[#123D32] text-white rounded-br-xs'
-                                : 'bg-white border border-[#E6EBE8] text-[#17211D] rounded-bl-xs'
-                            }`}
-                          >
-                            {!isMine && (
-                              <div className="text-[10.5px] font-semibold text-[#16845B] mb-0.5">
-                                {m.senderName}
-                              </div>
-                            )}
-                            {m.body && (
-                              <div className="leading-relaxed whitespace-pre-wrap break-words">
-                                {m.body}
-                              </div>
-                            )}
-                            {chatRoomConv?.id && (
-                              <ChatMessageAttachmentsList
-                                attachments={m.attachments}
-                                isMine={isMine}
-                                onOpenAttachment={(att) =>
-                                  handleOpenTenantChatAttachment(chatRoomConv.id, att)
-                                }
-                              />
-                            )}
-                            <div
-                              className={`text-[9.5px] mt-1 text-right ${
-                                isMine ? 'text-emerald-200/80' : 'text-[#8A948E]'
-                              }`}
-                            >
-                              {new Date(m.createdAtUtc).toLocaleTimeString([], {
-                                hour: '2-digit',
-                                minute: '2-digit',
-                              })}
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                  <div ref={roomMessagesEndRef} />
-                </div>
+                <WhatsAppMessageStream
+                  messages={chatRoomMessages}
+                  currentUserId={user?.id}
+                  isGroup
+                  emptyLabel="No messages in this room yet — say hello to your neighbours!"
+                  onOpenAttachment={
+                    chatRoomConv?.id
+                      ? (att) => handleOpenTenantChatAttachment(chatRoomConv.id, att)
+                      : undefined
+                  }
+                  endRef={roomMessagesEndRef}
+                />
 
                 {chatRoomConv?.id && (
                   <ChatTypingIndicatorBanner
@@ -3421,7 +3423,7 @@ export const TenantPortalPage: React.FC = () => {
 
                 <form
                   onSubmit={handleSendChatRoomMessage}
-                  className="px-3 py-2.5 bg-white border-t border-[#EEF1EF] flex items-center gap-2"
+                  className="px-3 py-2.5 bg-[#F0F2F5] border-t border-[#D1D7DB] flex items-center gap-2.5"
                 >
                   <input
                     ref={roomFileInputRef}
@@ -3442,10 +3444,10 @@ export const TenantPortalPage: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => roomFileInputRef.current?.click()}
-                    title="Attach PDF or image"
-                    className="p-2 rounded-full text-[#65716B] hover:bg-[#F2F4F3] hover:text-[#123D32] cursor-pointer shrink-0 transition-colors"
+                    title="Attach PDF or image (up to 15 MB)"
+                    className="w-10 h-10 rounded-full text-[#54656F] hover:bg-black/5 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
                   >
-                    <Paperclip className="w-4 h-4" />
+                    <Paperclip className="w-5 h-5" />
                   </button>
                   <input
                     type="text"
@@ -3475,14 +3477,14 @@ export const TenantPortalPage: React.FC = () => {
                         e.currentTarget.form?.requestSubmit();
                       }
                     }}
-                    placeholder="Message community…"
-                    className="flex-1 min-w-0 rounded-full bg-[#F3F5F4] focus:bg-white border border-transparent focus:border-[#16845B] outline-none px-4 py-2 text-sm"
+                    placeholder="Type a message to the community…"
+                    className="flex-1 min-w-0 rounded-xl bg-white border border-transparent focus:border-[#00A884] outline-none px-4 py-2.5 text-sm text-[#111B21] placeholder:text-[#667781] shadow-[0_1px_0.5px_rgba(11,20,26,0.08)]"
                   />
                   <button
                     type="submit"
                     disabled={sendingRoomMsg || (!chatRoomInput.trim() && roomStagedFiles.length === 0)}
                     aria-label="Send message"
-                    className="w-9 h-9 rounded-full bg-[#16845B] hover:bg-[#123D32] disabled:bg-[#D8DFDC] text-white flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                    className="w-10 h-10 rounded-full bg-[#00A884] hover:bg-[#008069] disabled:bg-[#C5CDD0] text-white flex items-center justify-center cursor-pointer shrink-0 transition-colors shadow-2xs"
                   >
                     <Send className="w-4 h-4" />
                   </button>
@@ -3493,24 +3495,44 @@ export const TenantPortalPage: React.FC = () => {
         )}
 
         {/* =================================================================== */}
-        {/* 8. CLEAN, MOBILE-RESPONSIVE DIRECT MESSAGES (LANDLORD & NEIGHBOURS) */}
+        {/* 8. WHATSAPP-STYLE DIRECT MESSAGES (LANDLORD & NEIGHBOURS)           */}
         {/* =================================================================== */}
         {!isCurrentSectionLocked &&
           section === 'messages' &&
           (() => {
             const activeConv = conversations.find((x) => x.id === selectedConvId) || null;
             const showMobileThread = Boolean(tenantMobileThreadOpen && activeConv);
+            const directTypingNames = selectedConvId
+              ? Object.values(tenantTypingByConv[selectedConvId] || {}).map((x) => x.name)
+              : [];
+            const filteredDirectConvs = conversations.filter((c) => {
+              if (tenantChatFilter === 'unread' && !c.hasUnread) return false;
+              if (tenantChatSearch.trim()) {
+                const q = tenantChatSearch.trim().toLowerCase();
+                const title = String(c.participantSummary || c.subject || '').toLowerCase();
+                const prev = String(c.lastMessagePreview || '').toLowerCase();
+                if (!title.includes(q) && !prev.includes(q)) return false;
+              }
+              return true;
+            });
 
             return (
-              <div className="bg-white rounded-2xl border border-[#E2E7E4] overflow-hidden flex h-[calc(100dvh-160px)] min-h-[480px]">
-                {/* Left Pane: Simple Conversation List */}
+              <div className="bg-white rounded-2xl border border-[#D1D7DB] shadow-xs overflow-hidden flex h-[calc(100dvh-155px)] min-h-[520px]">
+                {/* Left Pane: WhatsApp Direct Conversations Sidebar */}
                 <div
                   className={`${
                     showMobileThread ? 'hidden lg:flex' : 'flex'
-                  } w-full lg:w-80 shrink-0 lg:border-r border-[#EEF1EF] flex-col min-h-0 bg-white`}
+                  } w-full lg:w-[340px] shrink-0 lg:border-r border-[#D1D7DB] flex-col min-h-0 bg-white`}
                 >
-                  <div className="px-4 py-3 border-b border-[#EEF1EF] flex items-center justify-between gap-2">
-                    <span className="font-bold text-sm text-[#17211D]">Messages</span>
+                  <div className="px-4 py-2.5 bg-[#F0F2F5] border-b border-[#E9EDEF] flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-9 h-9 rounded-full bg-[#123D32] text-[#D9FDD3] flex items-center justify-center font-bold text-xs">
+                        {getWhatsAppInitials(
+                          `${user?.firstName || ''} ${user?.lastName || ''}`.trim() || 'Tenant'
+                        )}
+                      </div>
+                      <span className="font-bold text-[16px] text-[#111B21]">Chats</span>
+                    </div>
                     {activeTenancy && (
                       <button
                         type="button"
@@ -3518,23 +3540,67 @@ export const TenantPortalPage: React.FC = () => {
                           setNewThreadError(null);
                           setNewThreadOpen((v) => !v);
                         }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#123D32] hover:bg-[#16845B] text-white text-xs font-semibold cursor-pointer transition-colors"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#00A884] hover:bg-[#008069] text-white text-xs font-bold cursor-pointer transition-colors shadow-2xs"
                       >
                         {newThreadOpen ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
-                        <span>{newThreadOpen ? 'Close' : 'New'}</span>
+                        <span>{newThreadOpen ? 'Close' : 'New Chat'}</span>
                       </button>
                     )}
                   </div>
 
+                  {/* Search & Filter Bar */}
+                  <div className="px-3 py-2 bg-white border-b border-[#F0F2F5] space-y-2">
+                    <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#F0F2F5]">
+                      <Search className="w-3.5 h-3.5 text-[#54656F] shrink-0" />
+                      <input
+                        type="text"
+                        value={tenantChatSearch}
+                        onChange={(e) => setTenantChatSearch(e.target.value)}
+                        placeholder="Search chats"
+                        className="w-full bg-transparent outline-none text-xs text-[#111B21] placeholder:text-[#667781]"
+                      />
+                      {tenantChatSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setTenantChatSearch('')}
+                          className="text-[#667781] hover:text-[#111B21] cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {(
+                        [
+                          ['all', 'All'],
+                          ['unread', 'Unread'],
+                        ] as const
+                      ).map(([k, label]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => setTenantChatFilter(k)}
+                          className={`px-2.5 py-1 rounded-full text-[11.5px] font-semibold cursor-pointer transition-colors ${
+                            tenantChatFilter === k
+                              ? 'bg-[#E7FCE3] text-[#008069]'
+                              : 'bg-[#F0F2F5] text-[#54656F] hover:bg-[#E9EDEF]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   {newThreadOpen && activeTenancy && (
-                    <div className="p-3 bg-[#FAFBF9] border-b border-[#EEF1EF] space-y-2.5 text-xs max-h-64 overflow-y-auto">
+                    <div className="p-3 bg-[#F8FAF9] border-b border-[#E9EDEF] space-y-2 text-xs max-h-64 overflow-y-auto">
                       <button
                         type="button"
                         onClick={handleOpenLandlordDirectChat}
-                        className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white hover:bg-[#EAF6EE] border border-[#E2E7E4] text-left font-semibold text-[#17211D] cursor-pointer"
+                        className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white hover:bg-[#E7FCE3]/60 border border-[#E2E7E4] text-left font-semibold text-[#111B21] cursor-pointer"
                       >
                         <span className="truncate">{activeTenancy.landlordName}</span>
-                        <span className="text-[10.5px] text-[#16845B] shrink-0">Landlord</span>
+                        <span className="text-[10.5px] font-bold text-[#008069] shrink-0">Landlord</span>
                       </button>
 
                       {fellowTenants.map((peer: any) => (
@@ -3543,12 +3609,12 @@ export const TenantPortalPage: React.FC = () => {
                           type="button"
                           disabled={startingPeerId === peer.userId}
                           onClick={() => handleStartPeerTenantChat(peer.userId)}
-                          className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white hover:bg-[#EAF6EE] border border-[#E2E7E4] text-left cursor-pointer"
+                          className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white hover:bg-[#E7FCE3]/60 border border-[#E2E7E4] text-left cursor-pointer"
                         >
-                          <span className="font-semibold text-[#17211D] truncate">
+                          <span className="font-semibold text-[#111B21] truncate">
                             {peer.fullName}
                           </span>
-                          <span className="text-[10.5px] text-[#65716B] shrink-0">
+                          <span className="text-[10.5px] text-[#667781] shrink-0">
                             {peer.unitNumber}
                           </span>
                         </button>
@@ -3556,164 +3622,120 @@ export const TenantPortalPage: React.FC = () => {
                     </div>
                   )}
 
-                  <div className="flex-1 overflow-y-auto divide-y divide-[#F3F5F4]">
-                    {conversations.length === 0 ? (
-                      <div className="p-8 text-center space-y-3 text-xs text-[#65716B]">
-                        <p>No conversations yet.</p>
-                        {activeTenancy && (
+                  <div className="flex-1 overflow-y-auto">
+                    {filteredDirectConvs.length === 0 ? (
+                      <div className="p-8 text-center space-y-3 text-xs text-[#667781]">
+                        <p>
+                          {conversations.length === 0
+                            ? 'No conversations yet.'
+                            : 'No chats match your search.'}
+                        </p>
+                        {conversations.length === 0 && activeTenancy && (
                           <button
                             type="button"
                             onClick={handleOpenLandlordDirectChat}
-                            className="px-3.5 py-2 rounded-xl bg-[#16845B] text-white font-semibold cursor-pointer"
+                            className="px-4 py-2 rounded-full bg-[#00A884] text-white font-bold cursor-pointer"
                           >
                             Message {activeTenancy.landlordName}
                           </button>
                         )}
                       </div>
                     ) : (
-                      conversations.map((c) => {
-                        const titleText = String(c.participantSummary || c.subject || 'Chat');
-                        const initial = titleText.trim().charAt(0).toUpperCase() || 'C';
-                        const isSelected = selectedConvId === c.id;
+                      filteredDirectConvs.map((c) => {
+                        const cTyping = Object.values(tenantTypingByConv[c.id] || {}).map(
+                          (x) => x.name
+                        );
+                        const isPeer = c.conversationType === 'PeerTenantChat';
                         return (
-                          <button
+                          <WhatsAppConversationRow
                             key={c.id}
-                            type="button"
+                            id={c.id}
+                            title={String(c.participantSummary || c.subject || 'Chat')}
+                            subtitlePreview={String(c.lastMessagePreview || c.subject || '')}
+                            lastMessageAtUtc={c.lastMessageAtUtc}
+                            hasUnread={Boolean(c.hasUnread)}
+                            isActive={selectedConvId === c.id}
+                            typingNames={cTyping}
+                            badgeTag={isPeer ? 'Neighbour' : 'Landlord'}
                             onClick={() => {
                               setSelectedConvId(c.id);
                               setTenantMobileThreadOpen(true);
                             }}
-                            className={`w-full flex items-center gap-3 px-4 py-3 text-left cursor-pointer transition-colors ${
-                              isSelected ? 'bg-[#F0F7F3]' : 'hover:bg-[#F8FAF9]'
-                            }`}
-                          >
-                            <div className="w-9 h-9 rounded-full bg-[#E8F3EC] text-[#123D32] flex items-center justify-center shrink-0 text-xs font-bold">
-                              {initial}
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center justify-between gap-2">
-                                <span
-                                  className={`text-xs sm:text-[13px] truncate ${
-                                    c.hasUnread
-                                      ? 'font-extrabold text-[#17211D]'
-                                      : 'font-semibold text-[#17211D]'
-                                  }`}
-                                >
-                                  {titleText}
-                                </span>
-                                {c.lastMessageAtUtc && (
-                                  <span className="text-[10.5px] text-[#8A948E] shrink-0">
-                                    {new Date(c.lastMessageAtUtc).toLocaleTimeString([], {
-                                      hour: '2-digit',
-                                      minute: '2-digit',
-                                    })}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex items-center justify-between gap-2 mt-0.5">
-                                <span
-                                  className={`text-xs truncate ${
-                                    c.hasUnread ? 'font-medium text-[#17211D]' : 'text-[#65716B]'
-                                  }`}
-                                >
-                                  {c.lastMessagePreview || c.subject}
-                                </span>
-                                {c.hasUnread && (
-                                  <span className="w-2 h-2 rounded-full bg-[#16845B] shrink-0" />
-                                )}
-                              </div>
-                            </div>
-                          </button>
+                          />
                         );
                       })
                     )}
                   </div>
                 </div>
 
-                {/* Right Pane: Simple Chat Stream */}
+                {/* Right Pane: WhatsApp Direct Thread Stream */}
                 <div
                   className={`${
                     showMobileThread ? 'flex' : 'hidden lg:flex'
-                  } flex-1 min-w-0 flex-col min-h-0 bg-[#F8FAF9]`}
+                  } flex-1 min-w-0 flex-col min-h-0 bg-[#EFEAE2]`}
                 >
                   {!selectedConvId || !activeConv ? (
-                    <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-xs text-[#65716B] gap-2">
-                      <MessageSquare className="w-7 h-7 text-[#8A948E]" />
-                      <span>Select a conversation or click New to start chatting</span>
+                    <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-[#F0F2F5] border-b-4 border-[#00A884]">
+                      <div className="w-16 h-16 rounded-full bg-[#E7FCE3] text-[#008069] flex items-center justify-center mb-4">
+                        <MessageSquare className="w-8 h-8" />
+                      </div>
+                      <h3 className="text-lg font-bold text-[#111B21]">
+                        OgaLandLord Direct Messenger
+                      </h3>
+                      <p className="text-xs text-[#667781] max-w-sm mt-1.5 leading-relaxed">
+                        Select a conversation on the left or click <strong>New Chat</strong> to
+                        message your landlord, property manager, or verified neighbours.
+                      </p>
+                      <span className="mt-5 text-[11px] text-[#8696A0]">
+                        🔒 Private 1-on-1 chat · PDF &amp; images up to 15 MB
+                      </span>
                     </div>
                   ) : (
                     <>
-                      <div className="px-3.5 sm:px-5 py-3 bg-white border-b border-[#EEF1EF] flex items-center gap-3">
+                      <div className="px-3.5 sm:px-4 py-2.5 bg-[#F0F2F5] border-b border-[#D1D7DB] flex items-center gap-3">
                         <button
                           type="button"
                           onClick={() => setTenantMobileThreadOpen(false)}
                           aria-label="Back to conversations"
-                          className="lg:hidden p-1.5 -ml-1 rounded-lg hover:bg-[#F3F5F4] text-[#17211D] cursor-pointer shrink-0"
+                          className="lg:hidden p-1.5 -ml-1 rounded-full hover:bg-black/5 text-[#54656F] cursor-pointer shrink-0"
                         >
-                          <ArrowLeft className="w-4 h-4" />
+                          <ArrowLeft className="w-5 h-5" />
                         </button>
+                        <div
+                          className="w-10 h-10 rounded-full text-white font-bold text-xs flex items-center justify-center shrink-0"
+                          style={{ backgroundColor: getWhatsAppSenderColor(activeConv.id) }}
+                        >
+                          {getWhatsAppInitials(activeConv.participantSummary || activeConv.subject)}
+                        </div>
                         <div className="min-w-0 flex-1">
-                          <div className="font-bold text-sm text-[#17211D] truncate">
+                          <div className="font-bold text-[14.5px] text-[#111B21] truncate">
                             {activeConv.participantSummary || activeConv.subject}
                           </div>
+                          {directTypingNames.length > 0 ? (
+                            <div className="text-[11.5px] font-semibold text-[#00A884] truncate">
+                              typing…
+                            </div>
+                          ) : (
+                            <div className="text-[11.5px] text-[#667781] truncate">
+                              {activeConv.conversationType === 'PeerTenantChat'
+                                ? 'Verified neighbour · Direct chat'
+                                : 'Landlord / Property Management · Direct chat'}
+                            </div>
+                          )}
                         </div>
                       </div>
 
-                      <div className="flex-1 min-h-0 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-2">
-                        {convMessages.length === 0 ? (
-                          <div className="text-center py-10 text-xs text-[#8A948E]">
-                            No messages yet
-                          </div>
-                        ) : (
-                          convMessages.map((m) => {
-                            const isMine = m.senderUserId === user?.id;
-                            return (
-                              <div
-                                key={m.id}
-                                className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
-                              >
-                                <div
-                                  className={`max-w-[84%] sm:max-w-md rounded-2xl px-3.5 py-2 text-[13px] ${
-                                    isMine
-                                      ? 'bg-[#123D32] text-white rounded-br-xs'
-                                      : 'bg-white border border-[#E6EBE8] text-[#17211D] rounded-bl-xs'
-                                  }`}
-                                >
-                                  {m.body && (
-                                    <div className="leading-relaxed whitespace-pre-wrap break-words">
-                                      {m.body}
-                                    </div>
-                                  )}
-                                  <ChatMessageAttachmentsList
-                                    attachments={m.attachments}
-                                    isMine={isMine}
-                                    onOpenAttachment={(att) =>
-                                      handleOpenTenantChatAttachment(selectedConvId, att)
-                                    }
-                                  />
-                                  <div
-                                    className={`text-[9.5px] mt-1 text-right ${
-                                      isMine ? 'text-emerald-200/80' : 'text-[#8A948E]'
-                                    }`}
-                                  >
-                                    {new Date(m.createdAtUtc).toLocaleTimeString([], {
-                                      hour: '2-digit',
-                                      minute: '2-digit',
-                                    })}
-                                  </div>
-                                </div>
-                              </div>
-                            );
-                          })
-                        )}
-                        <div ref={directMessagesEndRef} />
-                      </div>
-
-                      <ChatTypingIndicatorBanner
-                        typingNames={Object.values(tenantTypingByConv[selectedConvId] || {}).map(
-                          (x) => x.name
-                        )}
+                      <WhatsAppMessageStream
+                        messages={convMessages}
+                        currentUserId={user?.id}
+                        isGroup={false}
+                        onOpenAttachment={(att) =>
+                          handleOpenTenantChatAttachment(selectedConvId, att)
+                        }
+                        endRef={directMessagesEndRef}
                       />
+
+                      <ChatTypingIndicatorBanner typingNames={directTypingNames} />
 
                       <ChatStagedAttachmentsTray
                         items={directStagedFiles}
@@ -3728,7 +3750,7 @@ export const TenantPortalPage: React.FC = () => {
 
                       <form
                         onSubmit={handleSendDirectMessage}
-                        className="px-3 py-2.5 bg-white border-t border-[#EEF1EF] flex items-center gap-2"
+                        className="px-3 py-2.5 bg-[#F0F2F5] border-t border-[#D1D7DB] flex items-center gap-2.5"
                       >
                         <input
                           ref={directFileInputRef}
@@ -3751,10 +3773,10 @@ export const TenantPortalPage: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => directFileInputRef.current?.click()}
-                          title="Attach PDF or image"
-                          className="p-2 rounded-full text-[#65716B] hover:bg-[#F2F4F3] hover:text-[#123D32] cursor-pointer shrink-0 transition-colors"
+                          title="Attach PDF or image (up to 15 MB)"
+                          className="w-10 h-10 rounded-full text-[#54656F] hover:bg-black/5 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
                         >
-                          <Paperclip className="w-4 h-4" />
+                          <Paperclip className="w-5 h-5" />
                         </button>
                         <input
                           type="text"
@@ -3790,8 +3812,8 @@ export const TenantPortalPage: React.FC = () => {
                               e.currentTarget.form?.requestSubmit();
                             }
                           }}
-                          placeholder="Message…"
-                          className="flex-1 min-w-0 rounded-full bg-[#F3F5F4] focus:bg-white border border-transparent focus:border-[#16845B] outline-none px-4 py-2 text-sm"
+                          placeholder="Type a message"
+                          className="flex-1 min-w-0 rounded-xl bg-white border border-transparent focus:border-[#00A884] outline-none px-4 py-2.5 text-sm text-[#111B21] placeholder:text-[#667781] shadow-[0_1px_0.5px_rgba(11,20,26,0.08)]"
                         />
                         <button
                           type="submit"
@@ -3799,7 +3821,7 @@ export const TenantPortalPage: React.FC = () => {
                             sendingDirectMsg || (!msgText.trim() && directStagedFiles.length === 0)
                           }
                           aria-label="Send message"
-                          className="w-9 h-9 rounded-full bg-[#16845B] hover:bg-[#123D32] disabled:bg-[#D8DFDC] text-white flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                          className="w-10 h-10 rounded-full bg-[#00A884] hover:bg-[#008069] disabled:bg-[#C5CDD0] text-white flex items-center justify-center cursor-pointer shrink-0 transition-colors shadow-2xs"
                         >
                           <Send className="w-4 h-4" />
                         </button>
@@ -4841,6 +4863,7 @@ export const TenantPortalPage: React.FC = () => {
         onClose={() => setLightbox((prev) => ({ ...prev, open: false }))}
       />
       {warningDialogNode}
+      {styledPromptNode}
     </div>
   );
 };

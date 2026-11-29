@@ -2,6 +2,7 @@ import React, { Suspense, lazy } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import { GlobalButtonProgressEnhancer } from '@shared-ui/ActionButton';
+import { GlobalStyledAlertHost } from '@shared-ui/StatusBanner';
 import { LandingPage } from './pages/LandingPage';
 import { LoginPage, RegisterPage, AcceptInvitationPage } from './pages/AuthPage';
 
@@ -37,6 +38,7 @@ export const App: React.FC = () => {
   return (
     <AuthProvider>
       <GlobalButtonProgressEnhancer />
+      <GlobalStyledAlertHost />
       <BrowserRouter>
         <Suspense fallback={<RouteLoadingFallback />}>
           <Routes>

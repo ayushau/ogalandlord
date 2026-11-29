@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 export type BannerTone = 'error' | 'success';
 
@@ -332,6 +332,102 @@ export const ModalErrorAlert: React.FC<ModalErrorAlertProps> = ({
           Dismiss
         </button>
       )}
+    </div>
+  );
+};
+
+/**
+ * Global Styled Alert Interceptor — ensures even unexpected `window.alert(...)` calls
+ * across the entire web frontend are rendered as a branded OgaLandLord Styled Alert Modal.
+ */
+export const GlobalStyledAlertHost: React.FC = () => {
+  const [queue, setQueue] = useState<string[]>([]);
+
+  useEffect(() => {
+    const originalAlert = window.alert.bind(window);
+    window.alert = (msg?: any) => {
+      const text = String(msg ?? '').trim() || 'Notification from OgaLandLord';
+      setQueue((prev) => [...prev, text]);
+    };
+    return () => {
+      window.alert = originalAlert;
+    };
+  }, []);
+
+  const activeMessage = queue[0] || null;
+  const dismissCurrent = () => setQueue((prev) => prev.slice(1));
+
+  useEffect(() => {
+    if (!activeMessage) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' || e.key === 'Enter') {
+        e.preventDefault();
+        dismissCurrent();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [activeMessage]);
+
+  if (!activeMessage) return null;
+
+  const isError = detectBannerTone(activeMessage) === 'error';
+
+  return (
+    <div
+      role="alertdialog"
+      aria-modal="true"
+      onClick={dismissCurrent}
+      className="fixed inset-0 z-[100] bg-[#0F2922]/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-3xl max-w-md w-full overflow-hidden shadow-2xl border border-[#E2E7E4]"
+      >
+        <div
+          className={`h-1.5 w-full ${
+            isError
+              ? 'bg-gradient-to-r from-[#C94B4B] via-rose-500 to-amber-500'
+              : 'bg-gradient-to-r from-[#123D32] via-[#16845B] to-[#00A884]'
+          }`}
+        />
+        <div className="p-6 space-y-4">
+          <div className="flex items-start gap-3">
+            <div
+              className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 border ${
+                isError
+                  ? 'bg-red-50 border-red-200 text-[#C94B4B]'
+                  : 'bg-[#E9F6EE] border-[#B8E6CC] text-[#16845B]'
+              }`}
+            >
+              {isError ? '⚠' : '✓'}
+            </div>
+            <div className="space-y-1 min-w-0 flex-1">
+              <span
+                className={`inline-block text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full ${
+                  isError ? 'bg-red-100/80 text-[#991B1B]' : 'bg-[#E9F6EE] text-[#123D32]'
+                }`}
+              >
+                {isError ? 'Attention Required' : 'OgaLandLord Notice'}
+              </span>
+              <p className="text-sm font-semibold text-[#17211D] leading-relaxed break-words">
+                {activeMessage}
+              </p>
+            </div>
+          </div>
+          <div className="flex justify-end pt-2 border-t border-[#F0F3F1]">
+            <button
+              type="button"
+              onClick={dismissCurrent}
+              className={`px-5 py-2 rounded-xl text-xs font-extrabold text-white cursor-pointer transition-colors ${
+                isError ? 'bg-[#C94B4B] hover:bg-[#AD3B3B]' : 'bg-[#16845B] hover:bg-[#123D32]'
+              }`}
+            >
+              OK
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
   );
 };

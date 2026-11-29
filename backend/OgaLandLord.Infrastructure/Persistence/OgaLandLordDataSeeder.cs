@@ -123,6 +123,9 @@ public static class OgaLandLordDataSeeder
 
                 ALTER TABLE tenancy.""Tenants"" ADD COLUMN IF NOT EXISTS ""IsEnabled"" boolean NOT NULL DEFAULT true;
 
+                ALTER TABLE communication.""Conversations"" ADD COLUMN IF NOT EXISTS ""UnansweredEmailSent"" boolean NOT NULL DEFAULT false;
+                ALTER TABLE communication.""Conversations"" ADD COLUMN IF NOT EXISTS ""UnansweredEmailSentAtUtc"" timestamp with time zone NULL;
+
                 CREATE TABLE IF NOT EXISTS tenancy.""TenancyDocuments"" (
                     ""Id"" uuid PRIMARY KEY,
                     ""OrganisationId"" uuid NOT NULL,

@@ -75,8 +75,16 @@ export const PrimaryButton: React.FC<{
         <ActivityIndicator size="small" color={COLORS.white} />
       ) : (
         <View style={styles.btnInnerRow}>
-          {icon ? <Text style={{ fontSize: fs(17) }}>{icon}</Text> : null}
-          <Text style={[styles.primaryBtnText, { fontSize: fs(15) }]}>{label}</Text>
+          {icon ? <Text style={{ fontSize: fs(15) }}>{icon}</Text> : null}
+          <Text
+            style={[styles.primaryBtnText, { fontSize: fs(13.5), flexShrink: 1 }]}
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.8}
+            maxFontSizeMultiplier={1.1}
+          >
+            {label}
+          </Text>
         </View>
       )}
     </TouchableOpacity>
@@ -102,8 +110,16 @@ export const SecondaryButton: React.FC<{
       style={[styles.secondaryBtn, disabled && { opacity: 0.5 }, style]}
     >
       <View style={styles.btnInnerRow}>
-        {icon ? <Text style={{ fontSize: fs(16) }}>{icon}</Text> : null}
-        <Text style={[styles.secondaryBtnText, { fontSize: fs(14) }]}>{label}</Text>
+        {icon ? <Text style={{ fontSize: fs(14.5) }}>{icon}</Text> : null}
+        <Text
+          style={[styles.secondaryBtnText, { fontSize: fs(13), flexShrink: 1 }]}
+          numberOfLines={1}
+          adjustsFontSizeToFit
+          minimumFontScale={0.8}
+          maxFontSizeMultiplier={1.1}
+        >
+          {label}
+        </Text>
       </View>
     </TouchableOpacity>
   );
@@ -132,8 +148,16 @@ export const DangerButton: React.FC<{
         <ActivityIndicator size="small" color={COLORS.error} />
       ) : (
         <View style={styles.btnInnerRow}>
-          {icon ? <Text style={{ fontSize: fs(15) }}>{icon}</Text> : null}
-          <Text style={[styles.dangerBtnText, { fontSize: fs(13.5) }]}>{label}</Text>
+          {icon ? <Text style={{ fontSize: fs(14) }}>{icon}</Text> : null}
+          <Text
+            style={[styles.dangerBtnText, { fontSize: fs(12.5), flexShrink: 1 }]}
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.8}
+            maxFontSizeMultiplier={1.1}
+          >
+            {label}
+          </Text>
         </View>
       )}
     </TouchableOpacity>
@@ -165,7 +189,12 @@ export const StatusBadge: React.FC<{
         { backgroundColor: palette.bg, borderColor: palette.border },
       ]}
     >
-      <Text style={[styles.statusBadgeText, { color: palette.text, fontSize: fs(11) }]}>
+      <Text
+        style={[styles.statusBadgeText, { color: palette.text, fontSize: fs(10) }]}
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        maxFontSizeMultiplier={1.08}
+      >
         {icon ?? palette.defaultIcon} {label}
       </Text>
     </View>
@@ -200,15 +229,17 @@ export const ActionTileCard: React.FC<{
         </View>
         {badgeText ? (
           <View style={styles.tileMiniPill}>
-            <Text style={[styles.tileMiniPillText, { fontSize: fs(10) }]}>{badgeText}</Text>
+            <Text style={[styles.tileMiniPillText, { fontSize: fs(9.5) }]} numberOfLines={1}>
+              {badgeText}
+            </Text>
           </View>
         ) : null}
       </View>
-      <Text style={[styles.actionTileTitle, { fontSize: fs(13.5) }]} numberOfLines={2}>
+      <Text style={[styles.actionTileTitle, { fontSize: fs(13) }]} numberOfLines={2}>
         {title}
       </Text>
       {subtitle ? (
-        <Text style={[styles.actionTileSub, { fontSize: fs(11.5) }]} numberOfLines={2}>
+        <Text style={[styles.actionTileSub, { fontSize: fs(11) }]} numberOfLines={2}>
           {subtitle}
         </Text>
       ) : null}
@@ -255,8 +286,10 @@ export const ReadAloudButton: React.FC<{
       <Text
         style={[
           styles.readAloudText,
-          { fontSize: fs(11.5), color: lightOnDark ? COLORS.white : COLORS.deepGreen },
+          { fontSize: fs(10.5), color: lightOnDark ? COLORS.white : COLORS.deepGreen },
         ]}
+        numberOfLines={1}
+        maxFontSizeMultiplier={1.08}
       >
         {speaking ? `⏹ ${t('stopListening')}` : `🔊 ${t('listenAloud')}`}
       </Text>
@@ -280,11 +313,20 @@ export const VoiceMicBanner: React.FC<{
       style={styles.voiceBanner}
     >
       <View style={styles.voiceMicCircle}>
-        <Text style={{ fontSize: 21 }}>🎙️</Text>
+        <Text style={{ fontSize: 20 }}>🎙️</Text>
       </View>
-      <View style={{ flex: 1 }}>
-        <Text style={[styles.voiceBannerTitle, { fontSize: fs(14) }]}>{title}</Text>
-        <Text style={[styles.voiceBannerSub, { fontSize: fs(12) }]}>{subtitle}</Text>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text
+          style={[styles.voiceBannerTitle, { fontSize: fs(13) }]}
+          numberOfLines={1}
+          adjustsFontSizeToFit
+          minimumFontScale={0.82}
+        >
+          {title}
+        </Text>
+        <Text style={[styles.voiceBannerSub, { fontSize: fs(11.5) }]} numberOfLines={2}>
+          {subtitle}
+        </Text>
       </View>
       <Text style={{ fontSize: fs(16), fontWeight: '800', color: COLORS.deepGreen }}>›</Text>
     </TouchableOpacity>
@@ -1023,11 +1065,11 @@ const styles = StyleSheet.create({
     borderTopRightRadius: 1.5,
   },
   primaryBtn: {
-    minHeight: 52,
+    minHeight: 48,
     backgroundColor: COLORS.emerald,
-    borderRadius: 16,
-    paddingHorizontal: 18,
-    paddingVertical: 13,
+    borderRadius: 14,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1036,13 +1078,13 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   secondaryBtn: {
-    minHeight: 50,
+    minHeight: 46,
     backgroundColor: COLORS.white,
     borderWidth: 1.5,
     borderColor: COLORS.inputBorder,
-    borderRadius: 16,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1051,13 +1093,13 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   dangerBtn: {
-    minHeight: 50,
+    minHeight: 46,
     backgroundColor: COLORS.errorBg,
     borderWidth: 1.5,
     borderColor: COLORS.error,
-    borderRadius: 16,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1069,14 +1111,17 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
+    gap: 6,
+    maxWidth: '100%',
   },
   statusBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
     borderRadius: 999,
     borderWidth: 1,
     alignSelf: 'flex-start',
+    maxWidth: '100%',
+    flexShrink: 1,
   },
   statusBadgeText: {
     fontWeight: '800',
@@ -1122,12 +1167,13 @@ const styles = StyleSheet.create({
     lineHeight: 16,
   },
   readAloudBtn: {
-    minHeight: 38,
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderRadius: 12,
+    minHeight: 36,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: 11,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
   readAloudLight: {
     backgroundColor: 'rgba(255,255,255,0.16)',

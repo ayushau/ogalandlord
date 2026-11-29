@@ -822,19 +822,23 @@ export const LandlordPropertiesView: React.FC<{
       {!selectedProperty ? (
         <>
           <View style={styles.headerBetween}>
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.sectionHeading, { fontSize: fs(19) }]}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text
+                style={[styles.sectionHeading, { fontSize: fs(17) }]}
+                numberOfLines={1}
+                adjustsFontSizeToFit
+              >
                 Properties &amp; Apartments
               </Text>
-              <Text style={[styles.sectionSub, { fontSize: fs(12.5) }]}>
+              <Text style={[styles.sectionSub, { fontSize: fs(12) }]} numberOfLines={2}>
                 Tap a property to manage flats, 5-photo gallery, bills &amp; vacancy
               </Text>
             </View>
             <PrimaryButton
               icon="＋"
-              label="Add Property"
+              label="Add"
               onPress={openCreatePropertyModal}
-              style={{ paddingHorizontal: 14 }}
+              style={{ paddingHorizontal: 13 }}
             />
           </View>
 

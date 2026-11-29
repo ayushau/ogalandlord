@@ -137,20 +137,24 @@ export const LandlordSubscriptionAndStaffView: React.FC<{
 
   return (
     <View style={{ gap: 14 }}>
-      <Text style={[styles.heading, { fontSize: fs(19) }]}>💳 Subscription &amp; Team</Text>
+      <Text style={[styles.heading, { fontSize: fs(17) }]}>💳 Subscription &amp; Team</Text>
 
       <View style={{ flexDirection: 'row', gap: 8 }}>
         <TouchableOpacity
           onPress={() => setSubTab('plan')}
           style={[styles.tabPill, subTab === 'plan' && styles.tabPillActive]}
         >
-          <Text style={styles.tabPillText}>📦 Annual Plan &amp; Quotas</Text>
+          <Text style={styles.tabPillText} numberOfLines={1} adjustsFontSizeToFit>
+            📦 Plans &amp; Quotas
+          </Text>
         </TouchableOpacity>
         <TouchableOpacity
           onPress={() => setSubTab('staff')}
           style={[styles.tabPill, subTab === 'staff' && styles.tabPillActive]}
         >
-          <Text style={styles.tabPillText}>👥 Team &amp; Roles ({staffList.length})</Text>
+          <Text style={styles.tabPillText} numberOfLines={1} adjustsFontSizeToFit>
+            👥 Team ({staffList.length})
+          </Text>
         </TouchableOpacity>
       </View>
 
@@ -295,7 +299,7 @@ export const LandlordSubscriptionAndStaffView: React.FC<{
               onSelect={setInviteRole}
             />
             <View style={styles.headerBetween}>
-              <Text style={{ fontSize: fs(13), fontWeight: '700' }}>
+              <Text style={{ flex: 1, fontSize: fs(13), fontWeight: '700', color: COLORS.charcoal }}>
                 Can access all properties in organisation?
               </Text>
               <Switch

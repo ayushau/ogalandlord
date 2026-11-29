@@ -299,13 +299,17 @@ export const PreferencesProvider: React.FC<{ children: React.ReactNode }> = ({ c
   };
 
   const value = useMemo<PreferencesContextValue>(() => {
-    const multiplier = textScale === 'large' ? 1.15 : 1;
+    const scaleFn = (baseSize: number) => {
+      if (textScale !== 'large') return baseSize;
+      const mult = baseSize >= 18 ? 1.02 : baseSize >= 15 ? 1.05 : 1.08;
+      return Math.round(baseSize * mult * 10) / 10;
+    };
     return {
       language,
       setLanguage,
       textScale,
       setTextScale,
-      fs: (baseSize: number) => Math.round(baseSize * multiplier * 10) / 10,
+      fs: scaleFn,
       t: (key: string) => TRANSLATIONS[language]?.[key] || TRANSLATIONS.en[key] || key,
     };
   }, [language, textScale]);
