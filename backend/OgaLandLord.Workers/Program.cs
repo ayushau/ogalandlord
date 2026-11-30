@@ -32,5 +32,6 @@ internal sealed class WorkerSystemUserContext : ICurrentUserContext
 internal sealed class NoOpWorkerRealtimeMessenger : IRealtimeMessenger
 {
     public Task BroadcastConversationMessageAsync(Guid conversationId, object messagePayload, CancellationToken ct = default) => Task.CompletedTask;
+    public Task BroadcastTypingStatusAsync(Guid conversationId, Guid senderUserId, string senderName, bool isTyping, CancellationToken ct = default) => Task.CompletedTask;
     public Task SendUserNotificationAsync(Guid userId, object notificationPayload, CancellationToken ct = default) => Task.CompletedTask;
 }
