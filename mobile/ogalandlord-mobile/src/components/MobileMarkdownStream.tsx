@@ -186,8 +186,9 @@ export const MobileMarkdownStream: React.FC<MobileMarkdownStreamProps> = ({
     completedNotifiedRef.current = false;
     const currentWord = words[visibleWords] || '';
     const hasPunctuationPause = /[.!?:\n]\s*$/.test(currentWord);
-    const wordsPerTick = words.length > 260 ? 2 : 1;
-    const delayMs = hasPunctuationPause ? 48 : 26;
+    // Crisp, fast reveal (~0.4s total) instead of a slow 1-word-at-a-time crawl
+    const wordsPerTick = Math.max(4, Math.ceil(words.length / 24));
+    const delayMs = 16;
 
     const timer = setTimeout(() => {
       setVisibleWords((prev) => Math.min(words.length, prev + wordsPerTick));

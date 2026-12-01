@@ -151,6 +151,7 @@ public static class RateLimitingSetup
         http.Response.StatusCode = StatusCodes.Status429TooManyRequests;
         http.Response.Headers.RetryAfter = retryAfterSeconds.ToString();
         http.Response.ContentType = "application/json";
+        http.RequestServices.GetService<RuntimeTelemetryCollector>()?.Record(StatusCodes.Status429TooManyRequests, 0);
 
         var logger = http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("RateLimiting");
         logger.LogWarning("Request throttled ({Reason}) {Method} {Path} for {Client}; retry after {RetryAfter}s",

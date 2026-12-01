@@ -37,6 +37,7 @@ import {
   Settings,
   Briefcase,
   Smartphone,
+  Activity,
 } from 'lucide-react';
 import { BrandLogo } from '@shared-ui/BrandLogo';
 import { ActionButton, GlobalButtonProgressEnhancer } from '@shared-ui/ActionButton';
@@ -50,6 +51,7 @@ import {
 } from '@shared-ui/StatusBanner';
 import { formatCompactNaira, formatNaira } from '@shared-ui/tokens';
 import { AdminDataTable, Select2Single } from './components/AdminDataTable';
+import { SystemHealthAndMetricsView } from './components/SystemHealthAndMetricsView';
 
 function withAdminSuspense<P extends object>(
   LazyComp: React.LazyExoticComponent<React.ComponentType<P>>
@@ -153,6 +155,7 @@ async function adminFetch<T = any>(path: string, options: RequestInit = {}): Pro
 
 type AdminSection =
   | 'analytics'
+  | 'system-health'
   | 'environment-payments'
   | 'mobile-app-links'
   | 'fees-subscriptions'
@@ -302,6 +305,12 @@ const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
         icon: Sliders,
         label: 'Valuation Thresholds',
         pageTitle: 'Valuation Thresholds',
+      },
+      {
+        id: 'system-health',
+        icon: Activity,
+        label: 'System Health & Metrics',
+        pageTitle: 'Live System Health, Readiness & Metrics',
       },
       {
         id: 'environment-payments',
@@ -3540,6 +3549,10 @@ export const App: React.FC = () => {
             adminFetch={adminFetch}
             onBanner={(msg) => setBanner(msg)}
           />
+        )}
+
+        {section === 'system-health' && (
+          <SystemHealthAndMetricsView adminFetch={adminFetch} />
         )}
 
         {section === 'environment-payments' && (

@@ -1310,7 +1310,7 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
         try
         {
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            linkedCts.CancelAfter(TimeSpan.FromSeconds(10));
+            linkedCts.CancelAfter(TimeSpan.FromSeconds(6));
 
             var parallelRes = await _liveScraper.ScrapeConnectorsInParallelAsync(
                 activeConns,
@@ -1462,6 +1462,9 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
             {
                 try
                 {
+                    using var scrapeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    scrapeCts.CancelAfter(TimeSpan.FromSeconds(7));
+
                     var parallelRes = await _liveScraper.ScrapeConnectorsInParallelAsync(
                         activeConns,
                         nanoPrompt.RephrasedPrompt,
@@ -1470,7 +1473,7 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
                         aiEngine: "default",
                         ollamaModel: null,
                         persistToBackgroundPool: false,
-                        ct: ct,
+                        ct: scrapeCts.Token,
                         logAiUsage: false,
                         preParsedPrompt: nanoPrompt);
 
