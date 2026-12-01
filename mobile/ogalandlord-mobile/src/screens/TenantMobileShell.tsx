@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Modal,
   Platform,
   RefreshControl,
   SafeAreaView,
@@ -10,7 +9,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { COLORS, formatNaira, formatShortDate } from '../theme/colors';
+import { COLORS, FLAT_GLOSS, formatNaira, formatShortDate, useResponsiveLayout } from '../theme/colors';
 import {
   MobileUserSummary,
   loadCachedRead,
@@ -21,7 +20,10 @@ import { usePreferences } from '../i18n/translations';
 import { parseTenantVoiceIntent } from '../voice/voiceService';
 import {
   ActionTileCard,
+  AppIcon,
+  ComplianceCalloutBanner,
   LanguageAndAccessibilityModal,
+  MobileSubScreenHeader,
   OfflineOrErrorBanner,
   OgaHouseLogo,
   ReadAloudButton,
@@ -29,6 +31,7 @@ import {
   VoiceAssistantModal,
   VoiceMicBanner,
 } from '../design-system/DesignSystem';
+import { EstateHeroCard } from '../design-system/EstateHeroBackground';
 import {
   TenantHelpAndRepairsView,
   TenantInvitationActivationView,
@@ -36,7 +39,9 @@ import {
   TenantMyRentView,
 } from '../features/tenant/TenantCoreViews';
 import { MessagingAndCommunityView } from '../features/shared/MessagingAndCommunityView';
+import * as Linking from 'expo-linking';
 import { TenantAiCreditsView } from '../features/shared/SubscriptionsAndCreditsViews';
+import { parseAndValidateMobilePaymentDeepLink } from '../lib/mobilePayments';
 import {
   TenantAiHouseHuntingView,
   TenantDirectoryAndFairRentView,
@@ -64,6 +69,10 @@ export const TenantMobileShell: React.FC<{
   onLogout: () => void;
 }> = ({ user, onLogout }) => {
   const { fs, t } = usePreferences();
+  const { isUltraNarrow, contentMaxWidth } = useResponsiveLayout();
+  const containerCenterStyle = contentMaxWidth
+    ? ({ width: '100%', maxWidth: contentMaxWidth, alignSelf: 'center' } as const)
+    : undefined;
 
   const [existingTab, setExistingTab] = useState<ExistingTenantTab>('home');
   const [seekerTab, setSeekerTab] = useState<HouseSeekerTab>('home');
@@ -82,6 +91,28 @@ export const TenantMobileShell: React.FC<{
   const [upcomingBills, setUpcomingBills] = useState<MobileTenantUpcomingBillsData | null>(null);
 
   // Cross-Screen Voice & Action Signals
+  const [deepLinkPaymentRef, setDeepLinkPaymentRef] = useState<string | null>(null);
+
+  useEffect(() => {
+    const handleIncomingPaymentUrl = async (url: string | null) => {
+      if (!url) return;
+      const validated = await parseAndValidateMobilePaymentDeepLink(url, user.id);
+      if (validated.valid && validated.reference) {
+        setDeepLinkPaymentRef(validated.reference);
+        setMoreScreen('credits');
+      }
+    };
+
+    Linking.getInitialURL()
+      .then(handleIncomingPaymentUrl)
+      .catch(() => {});
+    const sub = Linking.addEventListener('url', (ev) => {
+      handleIncomingPaymentUrl(ev.url);
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [user.id]);
   const [prefilledDefect, setPrefilledDefect] = useState<{
     category: string;
     description: string;
@@ -264,74 +295,78 @@ export const TenantMobileShell: React.FC<{
 
   return (
     <SafeAreaView style={styles.safeRoot}>
-      {/* Forest Green Header with Adaptive Tenancy Switcher & Unread-Only Bell */}
+      {/* Executive Gloss Forest-Green Header */}
       <View style={styles.topHeader}>
-        {hasActiveTenancy && activeTenancy ? (
-          <TouchableOpacity
-            accessible
-            accessibilityRole="button"
-            accessibilityLabel={`Active home: ${activeTenancy.propertyName} ${activeTenancy.unitNumber}`}
-            onPress={() => {
-              if (tenancies.length > 1) setTenancySwitcherOpen(true);
-            }}
-            activeOpacity={0.85}
-            style={styles.headerMainBtn}
-          >
-            <OgaHouseLogo size={38} />
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                <Text style={[styles.headerTitle, { fontSize: fs(14), flexShrink: 1 }]} numberOfLines={1}>
-                  {activeTenancy.unitNumber} · {activeTenancy.propertyName}
+        <View style={[styles.topHeaderInner, containerCenterStyle]}>
+          {hasActiveTenancy && activeTenancy ? (
+            <TouchableOpacity
+              accessible
+              accessibilityRole="button"
+              accessibilityLabel={`Active home: ${activeTenancy.propertyName} ${activeTenancy.unitNumber}`}
+              onPress={() => {
+                if (tenancies.length > 1) setTenancySwitcherOpen(true);
+              }}
+              activeOpacity={0.85}
+              style={styles.headerMainBtn}
+            >
+              <OgaHouseLogo size={30} />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                  <Text style={[styles.headerTitle, { fontSize: fs(13), flexShrink: 1 }]} numberOfLines={2}>
+                    {activeTenancy.unitNumber} · {activeTenancy.propertyName}
+                  </Text>
+                  {tenancies.length > 1 ? (
+                    <AppIcon name="chevron-down" size={14} color={COLORS.lightMint} />
+                  ) : null}
+                </View>
+                <Text style={[styles.headerSub, { fontSize: fs(11) }]} numberOfLines={1}>
+                  {activeTenancy.landlordName}
                 </Text>
-                {tenancies.length > 1 ? (
-                  <Text style={{ color: COLORS.lightMint, fontWeight: '800', fontSize: fs(12) }}>▾</Text>
-                ) : null}
               </View>
-              <Text style={[styles.headerSub, { fontSize: fs(11.5) }]} numberOfLines={1}>
-                {activeTenancy.landlordName}
-              </Text>
+            </TouchableOpacity>
+          ) : (
+            <View style={styles.headerMainBtn}>
+              <OgaHouseLogo size={30} />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={[styles.headerTitle, { fontSize: fs(13.5) }]} numberOfLines={1}>
+                  {user.firstName} {user.lastName || ''}
+                </Text>
+                <Text style={[styles.headerSub, { fontSize: fs(11) }]} numberOfLines={1}>
+                  Tenant &amp; House-Hunting Portal
+                </Text>
+              </View>
             </View>
-          </TouchableOpacity>
-        ) : (
-          <View style={styles.headerMainBtn}>
-            <OgaHouseLogo size={38} />
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text style={[styles.headerTitle, { fontSize: fs(15) }]} numberOfLines={1}>
-                Hi, {user.firstName} 👋
-              </Text>
-              <Text style={[styles.headerSub, { fontSize: fs(11.5) }]} numberOfLines={1}>
-                House Seeker &amp; Tenant Portal
-              </Text>
-            </View>
+          )}
+
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <TouchableOpacity
+              accessible
+              accessibilityRole="button"
+              accessibilityLabel="Voice Assistant"
+              onPress={() => setVoiceModalOpen(true)}
+              style={styles.headerIconBtn}
+            >
+              <AppIcon name="mic" size={16} color={COLORS.lightMint} />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              accessible
+              accessibilityRole="button"
+              accessibilityLabel={`Unread notifications: ${notifications.length}`}
+              onPress={() => setNotifModalOpen(true)}
+              style={styles.headerIconBtn}
+            >
+              <AppIcon name="bell" size={16} color={COLORS.lightMint} />
+              {notifications.length > 0 ? (
+                <View style={styles.unreadBadge}>
+                  <Text style={styles.unreadBadgeText}>
+                    {notifications.length > 99 ? '99+' : notifications.length}
+                  </Text>
+                </View>
+              ) : null}
+            </TouchableOpacity>
           </View>
-        )}
-
-        <TouchableOpacity
-          accessible
-          accessibilityRole="button"
-          accessibilityLabel="Speak a request"
-          onPress={() => setVoiceModalOpen(true)}
-          style={styles.headerIconBtn}
-        >
-          <Text style={{ fontSize: 18 }}>🎙️</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          accessible
-          accessibilityRole="button"
-          accessibilityLabel={`Unread notifications: ${notifications.length}`}
-          onPress={() => setNotifModalOpen(true)}
-          style={styles.headerIconBtn}
-        >
-          <Text style={{ fontSize: 18 }}>🔔</Text>
-          {notifications.length > 0 ? (
-            <View style={styles.unreadBadge}>
-              <Text style={styles.unreadBadgeText}>
-                {notifications.length > 99 ? '99+' : notifications.length}
-              </Text>
-            </View>
-          ) : null}
-        </TouchableOpacity>
+        </View>
       </View>
 
       <ScrollView
@@ -346,15 +381,196 @@ export const TenantMobileShell: React.FC<{
           />
         }
       >
-        {/* SUB-SCREENS LAUNCHED FROM "MORE" */}
-        {moreScreen ? (
-          <View style={styles.bodyPad}>
+        {/* FULL-SCREEN SUBVIEWS (REPLACES MODAL POPUPS ON MOBILE) */}
+        {notifModalOpen ? (
+          <View style={[styles.bodyPad, containerCenterStyle]}>
+            <UnreadNotificationsModal
+              visible
+              notifications={notifications}
+              onClose={() => setNotifModalOpen(false)}
+              onSelectNotification={handleSelectNotification}
+              onMarkAllRead={handleMarkAllRead}
+            />
+          </View>
+        ) : voiceModalOpen ? (
+          <View style={[styles.bodyPad, containerCenterStyle]}>
+            <VoiceAssistantModal
+              visible
+              roleLabel="Tenant"
+              suggestedPrompts={
+                hasActiveTenancy
+                  ? [
+                      'When is my rent due?',
+                      'I want to report a leaking roof.',
+                      'Show my official rent receipts.',
+                      'Message my landlord.',
+                      'Find a two-bedroom apartment in Ikeja under ₦3 million annually.',
+                    ]
+                  : [
+                      'Find a two-bedroom apartment in Ikeja under ₦3 million annually.',
+                      'Show me three-bedroom houses around Lekki Phase 1.',
+                      'I need a self-contained apartment close to a major road in Abuja.',
+                    ]
+              }
+              onClose={() => setVoiceModalOpen(false)}
+              onSubmitUtterance={handleVoiceUtterance}
+            />
+          </View>
+        ) : langModalOpen ? (
+          <View style={[styles.bodyPad, containerCenterStyle]}>
+            <LanguageAndAccessibilityModal
+              visible
+              onClose={() => setLangModalOpen(false)}
+            />
+          </View>
+        ) : tenancySwitcherOpen ? (
+          <View style={[styles.bodyPad, containerCenterStyle]}>
+            <MobileSubScreenHeader
+              title="Switch Active Apartment"
+              subtitle="Choose which linked tenancy to view"
+              onBack={() => setTenancySwitcherOpen(false)}
+            />
+            <View style={{ gap: 8 }}>
+              {tenancies.map((tn) => {
+                const active = tn.id === activeTenancy?.id;
+                return (
+                  <TouchableOpacity
+                    key={tn.id}
+                    onPress={() => {
+                      setSelectedTenancyId(tn.id);
+                      setTenancySwitcherOpen(false);
+                    }}
+                    style={[
+                      styles.drawerItem,
+                      active && { borderColor: COLORS.emerald, borderWidth: 1.5 },
+                    ]}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ fontSize: fs(14), fontWeight: '800', color: COLORS.charcoal }}>
+                        {tn.propertyName} — {tn.unitNumber}
+                      </Text>
+                      <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
+                        {tn.landlordName} · {formatNaira(tn.rentAmount)}
+                      </Text>
+                    </View>
+                    {active ? <StatusBadge label="Selected" tone="success" /> : null}
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </View>
+        ) : moreDrawerOpen ? (
+          <View style={[styles.bodyPad, containerCenterStyle]}>
+            <MobileSubScreenHeader
+              title="More Tools & Settings"
+              subtitle="Bills, invitations, AI search, fair-rent checker & preferences"
+              onBack={() => setMoreDrawerOpen(false)}
+            />
+            <View style={{ gap: 8 }}>
+              {[
+                ...(hasUpcomingBills
+                  ? [
+                      [
+                        'bell',
+                        'Upcoming Service Bills',
+                        'Select paid bills, upload receipt & mark as paid',
+                        () => setMoreScreen('upcoming_bills'),
+                      ],
+                    ]
+                  : []),
+                ...(hasActiveTenancy
+                  ? [
+                      [
+                        'message-square',
+                        'Messages, Community & Neighbours',
+                        'Chat with management, building room & fellow tenants',
+                        () => setMoreScreen('messages'),
+                      ],
+                    ]
+                  : []),
+                [
+                  'key',
+                  'Activate Landlord Invitation Code',
+                  'Link a new apartment to your free tenant portal',
+                  () => setMoreScreen('activate_invite'),
+                ],
+                [
+                  'cpu',
+                  'AI House Hunting',
+                  'State-locked natural-language property search',
+                  () => setMoreScreen('ai_search'),
+                ],
+                [
+                  'compass',
+                  'Verified Rentals Directory',
+                  'Filter verified homes across Nigeria',
+                  () => setMoreScreen('rentals'),
+                ],
+                [
+                  'bar-chart-2',
+                  'Standalone Fair-Rent Checker',
+                  'Check if a quoted rent is Fair or High',
+                  () => setMoreScreen('fair_rent'),
+                ],
+                [
+                  'credit-card',
+                  'AI Credits Wallet',
+                  'Non-expiring pay-as-you-go house-hunting credits',
+                  () => setMoreScreen('credits'),
+                ],
+                [
+                  'globe',
+                  'Language & Reading Size',
+                  'English, Pidgin, Yorùbá, Igbo, Hausa & Large Text',
+                  () => setLangModalOpen(true),
+                ],
+              ].map(([ic, title, sub, handler]: any) => (
+                <TouchableOpacity
+                  key={title}
+                  onPress={() => {
+                    setMoreDrawerOpen(false);
+                    handler();
+                  }}
+                  style={styles.drawerItem}
+                >
+                  <View style={styles.drawerIconBox}>
+                    <AppIcon name={ic} size={17} color={COLORS.deepGreen} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={{ fontSize: fs(13.5), fontWeight: '700', color: COLORS.charcoal }}>
+                      {title}
+                    </Text>
+                    <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>{sub}</Text>
+                  </View>
+                  <AppIcon name="chevron-right" size={16} color={COLORS.slate} />
+                </TouchableOpacity>
+              ))}
+
+              <TouchableOpacity
+                onPress={() => {
+                  setMoreDrawerOpen(false);
+                  onLogout();
+                }}
+                style={[styles.drawerItem, { backgroundColor: COLORS.errorBg, borderColor: '#EBC2C2' }]}
+              >
+                <View style={[styles.drawerIconBox, { backgroundColor: '#FCE6E6', borderColor: '#EBC2C2' }]}>
+                  <AppIcon name="log-out" size={16} color={COLORS.error} />
+                </View>
+                <Text style={{ flex: 1, fontSize: fs(13.5), fontWeight: '700', color: COLORS.error }}>
+                  Sign Out Safely
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : moreScreen ? (
+          <View style={[styles.bodyPad, containerCenterStyle]}>
             <TouchableOpacity
               onPress={() => setMoreScreen(null)}
               style={styles.backPill}
             >
-              <Text style={{ fontWeight: '800', color: COLORS.forest, fontSize: fs(13) }}>
-                ← Back to Home
+              <AppIcon name="arrow-left" size={14} color={COLORS.deepGreen} />
+              <Text style={{ fontWeight: '700', color: COLORS.deepGreen, fontSize: fs(12.5) }}>
+                Back to Home
               </Text>
             </TouchableOpacity>
 
@@ -401,7 +617,11 @@ export const TenantMobileShell: React.FC<{
             ) : moreScreen === 'fair_rent' ? (
               <TenantDirectoryAndFairRentView initialMode="fair_rent" />
             ) : (
-              <TenantAiCreditsView />
+              <TenantAiCreditsView
+                userId={user.id}
+                initialRecoveryReference={deepLinkPaymentRef}
+                onConsumedRecoveryReference={() => setDeepLinkPaymentRef(null)}
+              />
             )}
           </View>
         ) : hasActiveTenancy ? (
@@ -412,9 +632,9 @@ export const TenantMobileShell: React.FC<{
             <View>
               {/* Active Lease & Rent Summary Hero */}
               <View style={styles.heroWrap}>
-                <View style={styles.heroCard}>
-                  <View style={styles.headerBetween}>
-                    <View style={{ flex: 1, minWidth: 0 }}>
+                <EstateHeroCard style={[styles.heroCard, containerCenterStyle]}>
+                  <View style={[styles.headerBetween, { flexWrap: 'wrap' }]}>
+                    <View style={{ flex: 1, minWidth: 160 }}>
                       <StatusBadge
                         label={`Active · Ends ${formatShortDate(activeTenancy?.endDateUtc)}`}
                         tone="success"
@@ -427,34 +647,20 @@ export const TenantMobileShell: React.FC<{
                   </View>
 
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
-                    <View style={[styles.heroMetricBox, { minWidth: '46%' }]}>
-                      <Text style={styles.heroMicro} numberOfLines={1}>
-                        CONTRACTED RENT
-                      </Text>
-                      <Text
-                        style={[styles.heroVal, { fontSize: fs(14.5) }]}
-                        numberOfLines={1}
-                        adjustsFontSizeToFit
-                        minimumFontScale={0.78}
-                      >
+                    <View style={[styles.heroMetricBox, { minWidth: isUltraNarrow ? '100%' : '46%' }]}>
+                      <Text style={styles.heroMicro}>CONTRACTED RENT</Text>
+                      <Text style={[styles.heroVal, { fontSize: fs(14.5) }]}>
                         {formatNaira(activeTenancy?.rentAmount)}
                       </Text>
                     </View>
-                    <View style={[styles.heroMetricBox, { minWidth: '46%' }]}>
-                      <Text style={styles.heroMicro} numberOfLines={1}>
-                        SERVICE CHARGE
-                      </Text>
-                      <Text
-                        style={[styles.heroVal, { fontSize: fs(14.5) }]}
-                        numberOfLines={1}
-                        adjustsFontSizeToFit
-                        minimumFontScale={0.78}
-                      >
+                    <View style={[styles.heroMetricBox, { minWidth: isUltraNarrow ? '100%' : '46%' }]}>
+                      <Text style={styles.heroMicro}>SERVICE CHARGE</Text>
+                      <Text style={[styles.heroVal, { fontSize: fs(14.5) }]}>
                         {formatNaira(activeTenancy?.serviceChargeAmount)}
                       </Text>
                     </View>
                     <View style={[styles.heroMetricBox, { minWidth: '100%' }]}>
-                      <Text style={[styles.heroMicro, { color: '#FDE68A' }]} numberOfLines={1}>
+                      <Text style={[styles.heroMicro, { color: '#FDE68A' }]}>
                         OPEN BALANCE (SETTLED DIRECTLY WITH LANDLORD)
                       </Text>
                       <Text
@@ -465,17 +671,15 @@ export const TenantMobileShell: React.FC<{
                             color: openBalance <= 0 ? COLORS.mintAccent : '#FCD34D',
                           },
                         ]}
-                        numberOfLines={1}
-                        adjustsFontSizeToFit
                       >
                         {formatNaira(openBalance)}
                       </Text>
                     </View>
                   </View>
-                </View>
+                </EstateHeroCard>
               </View>
 
-              <View style={styles.bodyPad}>
+              <View style={[styles.bodyPad, containerCenterStyle]}>
                 {netNotice ? (
                   <OfflineOrErrorBanner
                     message={netNotice.text}
@@ -493,12 +697,7 @@ export const TenantMobileShell: React.FC<{
                 ) : null}
 
                 {/* Direct-Settlement Commercial Rule Banner */}
-                <View style={styles.directBanner}>
-                  <Text style={{ fontSize: 17 }}>🤝</Text>
-                  <Text style={{ flex: 1, fontSize: fs(11.5), fontWeight: '700', color: '#784F00' }}>
-                    {t('directSettlementRule')}
-                  </Text>
-                </View>
+                <ComplianceCalloutBanner message={t('directSettlementRule')} icon="shield" />
 
                 <VoiceMicBanner
                   title={t('voiceCta')}
@@ -749,20 +948,20 @@ export const TenantMobileShell: React.FC<{
         )}
       </ScrollView>
 
-      {/* ADAPTIVE BOTTOM NAVIGATION BAR (BR-TNT-001: Lease-only tabs hidden when no active tenancy!) */}
+      {/* ADAPTIVE BOTTOM NAVIGATION BAR */}
       <View style={styles.bottomBar}>
         {(hasActiveTenancy
           ? [
-              { key: 'home', icon: '🏠', label: t('navHome') },
-              { key: 'my_rent', icon: '🧾', label: t('navMyRent') },
-              { key: 'my_home', icon: '🔑', label: t('navMyHome') },
-              { key: 'help', icon: '🛠️', label: t('navHelp') },
+              { key: 'home', icon: 'home', label: t('navHome') },
+              { key: 'my_rent', icon: 'file-text', label: t('navMyRent') },
+              { key: 'my_home', icon: 'key', label: t('navMyHome') },
+              { key: 'help', icon: 'tool', label: t('navHelp') },
             ]
           : [
-              { key: 'home', icon: '🏠', label: t('navHome') },
-              { key: 'ai_search', icon: '🤖', label: t('navAiSearch') },
-              { key: 'rentals', icon: '🏘️', label: t('navRentals') },
-              { key: 'fair_rent', icon: '⚖️', label: t('navFairRent') },
+              { key: 'home', icon: 'home', label: t('navHome') },
+              { key: 'ai_search', icon: 'cpu', label: t('navAiSearch') },
+              { key: 'rentals', icon: 'compass', label: t('navRentals') },
+              { key: 'fair_rent', icon: 'bar-chart-2', label: t('navFairRent') },
             ]
         ).map((item) => {
           const active =
@@ -781,17 +980,18 @@ export const TenantMobileShell: React.FC<{
               }}
               style={[styles.navTabBtn, active && styles.navTabBtnActive]}
             >
-              <Text style={{ fontSize: 18 }}>{item.icon}</Text>
+              <AppIcon
+                name={item.icon}
+                size={17}
+                color={active ? COLORS.deepGreen : COLORS.slate}
+              />
               <Text
                 style={[
                   styles.navTabLabel,
-                  { fontSize: fs(10) },
+                  { fontSize: fs(10.5) },
                   active && styles.navTabLabelActive,
                 ]}
                 numberOfLines={1}
-                adjustsFontSizeToFit
-                minimumFontScale={0.75}
-                maxFontSizeMultiplier={1.06}
               >
                 {item.label}
               </Text>
@@ -803,230 +1003,35 @@ export const TenantMobileShell: React.FC<{
           accessible
           accessibilityRole="button"
           accessibilityLabel="More options"
-          onPress={() => setMoreDrawerOpen(true)}
-          style={[styles.navTabBtn, Boolean(moreScreen) && styles.navTabBtnActive]}
+          onPress={() => {
+            setNotifModalOpen(false);
+            setVoiceModalOpen(false);
+            setLangModalOpen(false);
+            setTenancySwitcherOpen(false);
+            setMoreDrawerOpen((prev) => !prev);
+          }}
+          style={[
+            styles.navTabBtn,
+            (Boolean(moreScreen) || moreDrawerOpen) && styles.navTabBtnActive,
+          ]}
         >
-          <Text style={{ fontSize: 18 }}>☰</Text>
+          <AppIcon
+            name="menu"
+            size={17}
+            color={Boolean(moreScreen) || moreDrawerOpen ? COLORS.deepGreen : COLORS.slate}
+          />
           <Text
             style={[
               styles.navTabLabel,
-              { fontSize: fs(10) },
-              Boolean(moreScreen) && styles.navTabLabelActive,
+              { fontSize: fs(10.5) },
+              (Boolean(moreScreen) || moreDrawerOpen) && styles.navTabLabelActive,
             ]}
             numberOfLines={1}
-            adjustsFontSizeToFit
-            minimumFontScale={0.75}
-            maxFontSizeMultiplier={1.06}
           >
             {t('navMore')}
           </Text>
         </TouchableOpacity>
       </View>
-
-      {/* TENANT "MORE" HUB SHEET */}
-      <Modal
-        visible={moreDrawerOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setMoreDrawerOpen(false)}
-      >
-        <View style={styles.sheetBackdrop}>
-          <View style={styles.sheetCard}>
-            <View style={styles.headerBetween}>
-              <Text style={{ fontSize: fs(17), fontWeight: '800', color: COLORS.forest }}>
-                More Tools &amp; Settings
-              </Text>
-              <TouchableOpacity
-                onPress={() => setMoreDrawerOpen(false)}
-                style={styles.closeBtn}
-              >
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView style={{ maxHeight: 450, marginTop: 10 }} contentContainerStyle={{ gap: 8 }}>
-              {[
-                ...(hasUpcomingBills
-                  ? [
-                      [
-                        '🔔',
-                        'Upcoming Service Bills (≤ 10 Days)',
-                        'Select paid bills, upload receipt & mark as paid',
-                        () => setMoreScreen('upcoming_bills'),
-                      ],
-                    ]
-                  : []),
-                ...(hasActiveTenancy
-                  ? [
-                      [
-                        '💬',
-                        'Messages, Community & Neighbours',
-                        'Chat with management, building room & fellow tenants',
-                        () => setMoreScreen('messages'),
-                      ],
-                    ]
-                  : []),
-                [
-                  '🔑',
-                  'Activate Landlord Invitation Code',
-                  'Link a new apartment to your free tenant portal',
-                  () => setMoreScreen('activate_invite'),
-                ],
-                [
-                  '🤖',
-                  'AI House Hunting',
-                  'State-locked natural-language property search',
-                  () => setMoreScreen('ai_search'),
-                ],
-                [
-                  '🏘️',
-                  'Verified Rentals Directory',
-                  'Filter verified homes across Nigeria',
-                  () => setMoreScreen('rentals'),
-                ],
-                [
-                  '⚖️',
-                  'Standalone Fair-Rent Checker',
-                  'Check if a quoted rent is Fair or High',
-                  () => setMoreScreen('fair_rent'),
-                ],
-                [
-                  '🪙',
-                  'AI Credits Wallet',
-                  'Non-expiring pay-as-you-go house-hunting credits',
-                  () => setMoreScreen('credits'),
-                ],
-                [
-                  '🌐',
-                  'Language & Reading Size',
-                  'English, Pidgin, Yorùbá, Igbo, Hausa & Large Text',
-                  () => setLangModalOpen(true),
-                ],
-              ].map(([ic, title, sub, handler]: any) => (
-                <TouchableOpacity
-                  key={title}
-                  onPress={() => {
-                    setMoreDrawerOpen(false);
-                    handler();
-                  }}
-                  style={styles.drawerItem}
-                >
-                  <Text style={{ fontSize: 21 }}>{ic}</Text>
-                  <View style={{ flex: 1 }}>
-                    <Text style={{ fontSize: fs(14), fontWeight: '800', color: COLORS.charcoal }}>
-                      {title}
-                    </Text>
-                    <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>{sub}</Text>
-                  </View>
-                  <Text style={{ fontWeight: '800', color: COLORS.deepGreen, fontSize: 16 }}>›</Text>
-                </TouchableOpacity>
-              ))}
-
-              <TouchableOpacity
-                onPress={() => {
-                  setMoreDrawerOpen(false);
-                  onLogout();
-                }}
-                style={[styles.drawerItem, { backgroundColor: COLORS.errorBg }]}
-              >
-                <Text style={{ fontSize: 20 }}>🚪</Text>
-                <Text style={{ flex: 1, fontSize: fs(14), fontWeight: '800', color: COLORS.error }}>
-                  Sign Out Safely
-                </Text>
-              </TouchableOpacity>
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
-      {/* MULTI-TENANCY SWITCHER MODAL */}
-      <Modal
-        visible={tenancySwitcherOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setTenancySwitcherOpen(false)}
-      >
-        <View style={styles.sheetBackdrop}>
-          <View style={styles.sheetCard}>
-            <View style={styles.headerBetween}>
-              <Text style={{ fontSize: fs(17), fontWeight: '800', color: COLORS.forest }}>
-                Switch Active Apartment
-              </Text>
-              <TouchableOpacity
-                onPress={() => setTenancySwitcherOpen(false)}
-                style={styles.closeBtn}
-              >
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-            <View style={{ gap: 8, marginTop: 12 }}>
-              {tenancies.map((tn) => {
-                const active = tn.id === activeTenancy?.id;
-                return (
-                  <TouchableOpacity
-                    key={tn.id}
-                    onPress={() => {
-                      setSelectedTenancyId(tn.id);
-                      setTenancySwitcherOpen(false);
-                    }}
-                    style={[
-                      styles.drawerItem,
-                      active && { borderColor: COLORS.emerald, borderWidth: 2 },
-                    ]}
-                  >
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ fontSize: fs(14.5), fontWeight: '800', color: COLORS.charcoal }}>
-                        {tn.propertyName} — {tn.unitNumber}
-                      </Text>
-                      <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
-                        {tn.landlordName} · {formatNaira(tn.rentAmount)}
-                      </Text>
-                    </View>
-                    {active ? (
-                      <Text style={{ color: COLORS.emerald, fontWeight: '900' }}>✓ Selected</Text>
-                    ) : null}
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      <UnreadNotificationsModal
-        visible={notifModalOpen}
-        notifications={notifications}
-        onClose={() => setNotifModalOpen(false)}
-        onSelectNotification={handleSelectNotification}
-        onMarkAllRead={handleMarkAllRead}
-      />
-
-      <VoiceAssistantModal
-        visible={voiceModalOpen}
-        roleLabel="Tenant"
-        suggestedPrompts={
-          hasActiveTenancy
-            ? [
-                'When is my rent due?',
-                'I want to report a leaking roof.',
-                'Show my official rent receipts.',
-                'Message my landlord.',
-                'Find a two-bedroom apartment in Ikeja under ₦3 million annually.',
-              ]
-            : [
-                'Find a two-bedroom apartment in Ikeja under ₦3 million annually.',
-                'Show me three-bedroom houses around Lekki Phase 1.',
-                'I need a self-contained apartment close to a major road in Abuja.',
-              ]
-        }
-        onClose={() => setVoiceModalOpen(false)}
-        onSubmitUtterance={handleVoiceUtterance}
-      />
-
-      <LanguageAndAccessibilityModal
-        visible={langModalOpen}
-        onClose={() => setLangModalOpen(false)}
-      />
     </SafeAreaView>
   );
 };
@@ -1038,71 +1043,78 @@ const styles = StyleSheet.create({
   },
   topHeader: {
     backgroundColor: COLORS.forest,
-    paddingHorizontal: 14,
-    paddingTop: Platform.OS === 'android' ? 14 : 10,
-    paddingBottom: 12,
+    paddingHorizontal: 12,
+    paddingTop: Platform.OS === 'android' ? 12 : 9,
+    paddingBottom: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#0B2921',
+    ...(Platform.OS === 'web'
+      ? ({
+          backgroundImage:
+            'linear-gradient(180deg, rgba(255,255,255,0.08) 0%, rgba(255,255,255,0.01) 50%, rgba(0,0,0,0.06) 100%)',
+          boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.14)',
+        } as any)
+      : {}),
+  },
+  topHeaderInner: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
     gap: 8,
   },
   headerMainBtn: {
     flex: 1,
-    minHeight: 50,
-    backgroundColor: COLORS.deepGreen,
-    borderRadius: 16,
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderWidth: 1,
-    borderColor: 'rgba(217,242,228,0.22)',
+    minWidth: 0,
+    minHeight: 44,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 9,
+    ...FLAT_GLOSS.darkHeaderPill,
   },
   headerTitle: {
     color: COLORS.white,
-    fontWeight: '800',
+    fontWeight: '700',
+    lineHeight: 17,
   },
   headerSub: {
     color: COLORS.lightMint,
     marginTop: 1,
+    opacity: 0.9,
   },
   headerIconBtn: {
-    width: 48,
-    height: 48,
-    borderRadius: 15,
-    backgroundColor: COLORS.deepGreen,
+    width: 38,
+    height: 38,
     alignItems: 'center',
     justifyContent: 'center',
     position: 'relative',
+    ...FLAT_GLOSS.darkHeaderPill,
   },
   unreadBadge: {
     position: 'absolute',
-    top: 3,
-    right: 3,
-    minWidth: 18,
-    height: 18,
-    borderRadius: 9,
+    top: -4,
+    right: -4,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 4,
     backgroundColor: COLORS.mutedGold,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 4,
+    paddingHorizontal: 3,
   },
   unreadBadgeText: {
-    fontSize: 10,
-    fontWeight: '900',
+    fontSize: 9.5,
+    fontWeight: '800',
     color: COLORS.charcoal,
   },
   heroWrap: {
     backgroundColor: COLORS.forest,
-    paddingHorizontal: 14,
-    paddingBottom: 18,
+    paddingHorizontal: 12,
+    paddingBottom: 14,
   },
   heroCard: {
-    backgroundColor: COLORS.deepGreen,
-    borderRadius: 20,
-    padding: 15,
-    borderWidth: 1,
-    borderColor: 'rgba(217,242,228,0.2)',
+    padding: 14,
     gap: 10,
   },
   headerBetween: {
@@ -1113,19 +1125,21 @@ const styles = StyleSheet.create({
   },
   heroMetricBox: {
     flex: 1,
-    backgroundColor: 'rgba(18, 61, 50, 0.7)',
-    borderRadius: 12,
-    padding: 9,
+    backgroundColor: 'rgba(9, 34, 27, 0.52)',
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.1)',
+    padding: 10,
     gap: 2,
   },
   heroMicro: {
-    fontSize: 9.5,
-    fontWeight: '800',
+    fontSize: 10,
+    fontWeight: '700',
     color: COLORS.lightMint,
   },
   heroVal: {
     color: COLORS.white,
-    fontWeight: '900',
+    fontWeight: '800',
   },
   bodyPad: {
     padding: 14,
@@ -1133,9 +1147,9 @@ const styles = StyleSheet.create({
   },
   directBanner: {
     backgroundColor: COLORS.warningBg,
-    borderRadius: 16,
+    borderRadius: 6,
     borderWidth: 1,
-    borderColor: COLORS.mutedGold,
+    borderColor: '#E6D7B8',
     padding: 11,
     flexDirection: 'row',
     alignItems: 'center',
@@ -1148,22 +1162,18 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   infoCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 18,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
     padding: 14,
     gap: 6,
+    ...FLAT_GLOSS.card,
   },
   backPill: {
-    minHeight: 44,
+    minHeight: 38,
     alignSelf: 'flex-start',
-    paddingHorizontal: 14,
-    borderRadius: 12,
-    backgroundColor: COLORS.white,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
-    justifyContent: 'center',
+    paddingHorizontal: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    ...FLAT_GLOSS.secondaryButton,
   },
   bottomBar: {
     flexDirection: 'row',
@@ -1171,22 +1181,25 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: COLORS.border,
     paddingHorizontal: 6,
-    paddingVertical: 6,
+    paddingVertical: 5,
     gap: 4,
   },
   navTabBtn: {
     flex: 1,
-    minHeight: 52,
-    borderRadius: 15,
+    minHeight: 48,
+    borderRadius: 6,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingVertical: 4,
   },
   navTabBtnActive: {
-    backgroundColor: COLORS.lightMint,
+    backgroundColor: COLORS.softMint,
+    borderWidth: 1,
+    borderColor: '#B7E1C9',
   },
   navTabLabel: {
     color: COLORS.slate,
-    fontWeight: '700',
+    fontWeight: '600',
     marginTop: 2,
   },
   navTabLabelActive: {
@@ -1195,33 +1208,42 @@ const styles = StyleSheet.create({
   },
   sheetBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(18, 61, 50, 0.54)',
+    backgroundColor: 'rgba(18, 40, 33, 0.56)',
     justifyContent: 'flex-end',
   },
   sheetCard: {
     backgroundColor: COLORS.white,
-    borderTopLeftRadius: 26,
-    borderTopRightRadius: 26,
+    borderTopLeftRadius: 12,
+    borderTopRightRadius: 12,
     padding: 18,
-    paddingBottom: Platform.OS === 'ios' ? 32 : 20,
+    paddingBottom: Platform.OS === 'ios' ? 30 : 20,
   },
   closeBtn: {
-    width: 42,
-    height: 42,
-    borderRadius: 14,
+    width: 36,
+    height: 36,
+    borderRadius: 6,
     backgroundColor: COLORS.warmIvory,
+    borderWidth: 1,
+    borderColor: COLORS.border,
     alignItems: 'center',
     justifyContent: 'center',
   },
   drawerItem: {
-    minHeight: 58,
-    backgroundColor: COLORS.warmIvory,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    padding: 13,
+    minHeight: 54,
+    padding: 12,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
+    gap: 11,
+    ...FLAT_GLOSS.subCard,
+  },
+  drawerIconBox: {
+    width: 34,
+    height: 34,
+    borderRadius: 6,
+    backgroundColor: COLORS.softMint,
+    borderWidth: 1,
+    borderColor: '#BBE3CC',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

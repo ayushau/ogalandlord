@@ -1827,7 +1827,97 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
     // =========================================================================
     // 6. HTML EXTRACTION + DETAIL PAGE ADDRESS & DESCRIPTION HARVESTING
     // =========================================================================
-    private static void EnsureSafeExternalConnectorUrl(string url)
+    public static bool IsDisallowedInternalIp(IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+
+        if (IPAddress.IsLoopback(ip) ||
+            ip.Equals(IPAddress.Any) ||
+            ip.Equals(IPAddress.Broadcast) ||
+            ip.Equals(IPAddress.IPv6Any) ||
+            ip.Equals(IPAddress.IPv6None) ||
+            ip.IsIPv6LinkLocal ||
+            ip.IsIPv6SiteLocal ||
+            ip.IsIPv6Multicast)
+        {
+            return true;
+        }
+
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            byte[] b = ip.GetAddressBytes();
+            return b[0] == 0 ||
+                   b[0] == 10 ||
+                   b[0] == 127 ||
+                   (b[0] == 169 && b[1] == 254) ||
+                   (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+                   (b[0] == 192 && b[1] == 168) ||
+                   (b[0] == 100 && b[1] >= 64 && b[1] <= 127) ||
+                   (b[0] == 198 && (b[1] == 18 || b[1] == 19)) ||
+                   b[0] >= 224; // Multicast & Reserved
+        }
+
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+        {
+            byte[] b = ip.GetAddressBytes();
+            // fc00::/7 Unique Local Addresses (0xFC / 0xFD) & ::/128 / ::1
+            if ((b[0] & 0xFE) == 0xFC)
+                return true;
+        }
+
+        return false;
+    }
+
+    public static SocketsHttpHandler CreateSafeOutboundSocketsHandler()
+    {
+        return new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+            ConnectCallback = async (context, cancellationToken) =>
+            {
+                string host = context.DnsEndPoint.Host;
+                IPAddress[] addresses = IPAddress.TryParse(host, out var literalIp)
+                    ? [literalIp]
+                    : await Dns.GetHostAddressesAsync(host, cancellationToken);
+
+                if (addresses.Length == 0)
+                    throw new HttpRequestException($"DNS resolution returned no addresses for '{host}'.");
+
+                foreach (var addr in addresses)
+                {
+                    if (IsDisallowedInternalIp(addr))
+                    {
+                        throw new InvalidOperationException($"SSRF guard blocked connection to internal/private address '{addr}' resolved for '{host}'.");
+                    }
+                }
+
+                var targetIp = addresses.FirstOrDefault(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) ?? addresses[0];
+                var socket = new System.Net.Sockets.Socket(targetIp.AddressFamily, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp)
+                {
+                    NoDelay = true
+                };
+
+                try
+                {
+                    await socket.ConnectAsync(new IPEndPoint(targetIp, context.DnsEndPoint.Port), cancellationToken);
+                    return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            }
+        };
+    }
+
+    public static void EnsureSafeExternalConnectorUrl(string url)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
             (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
@@ -1835,55 +1925,68 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
             throw new InvalidOperationException("Connector URL must use a valid http:// or https:// scheme.");
         }
 
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+            throw new InvalidOperationException("Embedded credentials in external URLs are prohibited.");
+
         string host = uri.DnsSafeHost.Trim().ToLowerInvariant();
         if (string.IsNullOrWhiteSpace(host) ||
             host is "localhost" or "metadata.google.internal" or "metadata" or "169.254.169.254" or "100.100.100.200" ||
             host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase) ||
-            host.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+            host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException($"Blocked unsafe internal or cloud-metadata host '{host}' in connector request.");
         }
 
-        if (IPAddress.TryParse(host, out var ip))
+        if (IPAddress.TryParse(host, out var ip) && IsDisallowedInternalIp(ip))
         {
-            if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal)
-                throw new InvalidOperationException("Loopback and link-local IP addresses are prohibited for external connectors.");
-
-            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-            {
-                byte[] b = ip.GetAddressBytes();
-                bool isPrivateOrLinkLocal =
-                    b[0] == 10 ||
-                    b[0] == 127 ||
-                    (b[0] == 169 && b[1] == 254) ||
-                    (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
-                    (b[0] == 192 && b[1] == 168) ||
-                    (b[0] == 100 && b[1] >= 64 && b[1] <= 127);
-                if (isPrivateOrLinkLocal)
-                    throw new InvalidOperationException("Private RFC1918 and link-local IPv4 targets are prohibited for external connectors.");
-            }
+            throw new InvalidOperationException("Private, loopback, link-local, and cloud-metadata IP addresses are strictly prohibited for external connectors.");
         }
     }
 
     private async Task<string> FetchHtmlSafelyAsync(string url, TimeSpan timeout, CancellationToken ct)
     {
-        EnsureSafeExternalConnectorUrl(url);
-
+        string currentUrl = url;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeout);
 
-        using var req = new HttpRequestMessage(HttpMethod.Get, url);
-        req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-        req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-        req.Headers.TryAddWithoutValidation("Accept-Language", "en-NG,en-US;q=0.9,en;q=0.8");
-
-        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
-        if (resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == HttpStatusCode.TooManyRequests || (int)resp.StatusCode == 503)
+        for (int redirectHop = 0; redirectHop <= 3; redirectHop++)
         {
-            throw new HttpRequestException($"Connector site returned HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase} / anti-bot or rate-limit protection). Stopped cleanly without bypassing.");
+            EnsureSafeExternalConnectorUrl(currentUrl);
+            var currentUri = new Uri(currentUrl);
+            if (!IPAddress.TryParse(currentUri.DnsSafeHost, out _))
+            {
+                var resolvedIps = await Dns.GetHostAddressesAsync(currentUri.DnsSafeHost, cts.Token);
+                if (resolvedIps.Length == 0 || resolvedIps.Any(IsDisallowedInternalIp))
+                    throw new InvalidOperationException($"SSRF guard blocked DNS resolution to internal/private network for '{currentUri.DnsSafeHost}'.");
+            }
+
+            using var req = new HttpRequestMessage(HttpMethod.Get, currentUrl);
+            req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+            req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+            req.Headers.TryAddWithoutValidation("Accept-Language", "en-NG,en-US;q=0.9,en;q=0.8");
+
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            if ((int)resp.StatusCode is 301 or 302 or 303 or 307 or 308)
+            {
+                var loc = resp.Headers.Location;
+                if (loc is null)
+                    throw new HttpRequestException("Redirect response omitted Location header.");
+                var nextUri = loc.IsAbsoluteUri ? loc : new Uri(currentUri, loc);
+                EnsureSafeExternalConnectorUrl(nextUri.ToString());
+                currentUrl = nextUri.ToString();
+                continue;
+            }
+
+            if (resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == HttpStatusCode.TooManyRequests || (int)resp.StatusCode == 503)
+            {
+                throw new HttpRequestException($"Connector site returned HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase} / anti-bot or rate-limit protection). Stopped cleanly without bypassing.");
+            }
+            resp.EnsureSuccessStatusCode();
+            return await resp.Content.ReadAsStringAsync(cts.Token);
         }
-        resp.EnsureSuccessStatusCode();
-        return await resp.Content.ReadAsStringAsync(cts.Token);
+
+        throw new HttpRequestException("Maximum safe redirect hops (3) exceeded while fetching external connector page.");
     }
 
     private static List<RawCandidateAd> ExtractCandidatesFromLiveHtml(string html, string pageUrl, string sourceCode)
@@ -2266,6 +2369,13 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
         {
             try
             {
+                if (!Uri.TryCreate(cand.EvidenceUrl, UriKind.Absolute, out var detailUri) ||
+                    !Uri.TryCreate(cand.SearchPageUrl, UriKind.Absolute, out var parentUri) ||
+                    !detailUri.Host.EndsWith(GetRegistrableDomainSuffix(parentUri.Host), StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
                 string detailHtml = await FetchHtmlSafelyAsync(cand.EvidenceUrl, TimeSpan.FromSeconds(6.5), token);
                 var extraImgs = new List<string>();
 
@@ -3969,6 +4079,24 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
         if (p.ValueKind == JsonValueKind.True) return true;
         if (p.ValueKind == JsonValueKind.False) return false;
         return null;
+    }
+
+    private static string GetRegistrableDomainSuffix(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+            return string.Empty;
+
+        string clean = host.Trim().TrimEnd('.').ToLowerInvariant();
+        string[] parts = clean.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length <= 2)
+            return clean;
+
+        // Handle two-part Nigerian & UK TLDs (.com.ng, .org.ng, .net.ng, .gov.ng, .co.uk)
+        string lastTwo = $"{parts[^2]}.{parts[^1]}";
+        if (lastTwo is "com.ng" or "org.ng" or "net.ng" or "gov.ng" or "edu.ng" or "co.uk" && parts.Length >= 3)
+            return $"{parts[^3]}.{lastTwo}";
+
+        return lastTwo;
     }
 
     private static List<string>? GetJsonStringList(JsonElement? obj, string prop)

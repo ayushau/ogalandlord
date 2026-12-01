@@ -8,6 +8,7 @@ using OgaLandLord.Contracts.Common;
 using OgaLandLord.Domain.Common;
 using OgaLandLord.Domain.Modules.Communications;
 using OgaLandLord.Domain.Modules.Finance;
+using OgaLandLord.Domain.Modules.Maintenance;
 using OgaLandLord.Domain.Modules.Notifications;
 
 namespace OgaLandLord.Api.Controllers;
@@ -110,15 +111,20 @@ public class TenancyBillsAndReceivablesController : ControllerBase
             int offsetIndex = 0;
             foreach (var ub in unitBills)
             {
-                bool hasOpenOrCurrent = tenancyBills.Any(b =>
-                    b.UnitBillId == ub.Id &&
-                    (b.Status != "Paid" || b.DueDateUtc >= nowUtc.AddDays(-15)));
+                if (ub.Amount <= 0m)
+                    continue;
 
-                if (!hasOpenOrCurrent && ub.Amount > 0m)
+                var priorForUnitBill = tenancyBills
+                    .Where(b => b.UnitBillId == ub.Id)
+                    .OrderByDescending(b => b.DueDateUtc)
+                    .ToList();
+
+                if (priorForUnitBill.Count == 0)
                 {
-                    // Stagger initial due dates inside the 10-day upcoming window so tenants & landlords see clear upcoming schedules
+                    // Initial provisioning when no TenancyBill has been created for this UnitBill yet
                     int dueOffsetDays = offsetIndex == 0 ? 4 : offsetIndex == 1 ? 8 : 6;
                     offsetIndex++;
+                    var initialDueUtc = nowUtc.Date.AddDays(dueOffsetDays).AddHours(12);
 
                     _db.TenancyBills.Add(new TenancyBill
                     {
@@ -131,13 +137,42 @@ public class TenancyBillsAndReceivablesController : ControllerBase
                         Title = string.IsNullOrWhiteSpace(ub.BillName) ? $"{ub.Category} Service Charge" : ub.BillName,
                         Category = string.IsNullOrWhiteSpace(ub.Category) ? "ServiceCharge" : ub.Category,
                         BillingCycle = ub.Cycle.ToString(),
-                        PeriodLabel = currentMonthPeriod,
+                        PeriodLabel = FormatPeriodLabelForDueDate(initialDueUtc, ub.Cycle.ToString()),
                         Amount = ub.Amount,
                         Currency = "NGN",
-                        DueDateUtc = nowUtc.Date.AddDays(dueOffsetDays).AddHours(12),
+                        DueDateUtc = initialDueUtc,
                         Status = "Unpaid"
                     });
                     addedAny = true;
+                }
+                else if (priorForUnitBill.All(b => b.Status == "Paid"))
+                {
+                    // Strictly advance from the latest paid bill's ORIGINAL DueDateUtc + billing interval (never paid/visit date!)
+                    var latestPaid = priorForUnitBill[0];
+                    var nextDueUtc = AdvanceCycleDueDate(latestPaid.DueDateUtc, ub.Cycle.ToString());
+                    if (nextDueUtc > latestPaid.DueDateUtc && nextDueUtc <= tenancy.EndDateUtc)
+                    {
+                        _db.TenancyBills.Add(new TenancyBill
+                        {
+                            OrganisationId = tenancy.OrganisationId,
+                            TenancyId = tenancy.Id,
+                            PropertyId = tenancy.PropertyId,
+                            UnitId = tenancy.UnitId,
+                            TenantId = tenancy.TenantId,
+                            UnitBillId = ub.Id,
+                            Title = string.IsNullOrWhiteSpace(latestPaid.Title)
+                                ? (string.IsNullOrWhiteSpace(ub.BillName) ? $"{ub.Category} Service Charge" : ub.BillName)
+                                : latestPaid.Title,
+                            Category = string.IsNullOrWhiteSpace(ub.Category) ? latestPaid.Category : ub.Category,
+                            BillingCycle = ub.Cycle.ToString(),
+                            PeriodLabel = FormatPeriodLabelForDueDate(nextDueUtc, ub.Cycle.ToString()),
+                            Amount = ub.Amount,
+                            Currency = latestPaid.Currency,
+                            DueDateUtc = nextDueUtc,
+                            Status = "Unpaid"
+                        });
+                        addedAny = true;
+                    }
                 }
             }
 
@@ -173,18 +208,40 @@ public class TenancyBillsAndReceivablesController : ControllerBase
 
         if (addedAny)
         {
-            await _db.SaveChangesAsync(ct);
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+            }
+            catch (DbUpdateException)
+            {
+                // Concurrent request provisioned the same recurring bill simultaneously; unique index guarantees zero duplicates.
+            }
         }
     }
 
-    private static DateTime AdvanceCycleDueDate(DateTime currentDueUtc, string? cycle) =>
+    /// <summary>
+    /// Computes the next recurring bill due date strictly from the ORIGINAL bill's due date + billing interval
+    /// (never from the paid date or confirmation date).
+    /// </summary>
+    public static DateTime AdvanceCycleDueDate(DateTime originalBillDueUtc, string? cycle) =>
         (cycle ?? string.Empty).Trim().ToLowerInvariant() switch
         {
-            "monthly" => currentDueUtc.AddMonths(1),
-            "quarterly" => currentDueUtc.AddMonths(3),
-            "biannual" => currentDueUtc.AddMonths(6),
-            "annual" => currentDueUtc.AddYears(1),
-            _ => currentDueUtc
+            "weekly" => originalBillDueUtc.AddDays(7),
+            "biweekly" or "fortnightly" => originalBillDueUtc.AddDays(14),
+            "monthly" => originalBillDueUtc.AddMonths(1),
+            "bimonthly" => originalBillDueUtc.AddMonths(2),
+            "quarterly" => originalBillDueUtc.AddMonths(3),
+            "biannual" or "semiannual" => originalBillDueUtc.AddMonths(6),
+            "annual" or "yearly" => originalBillDueUtc.AddYears(1),
+            _ => originalBillDueUtc
+        };
+
+    private static string FormatPeriodLabelForDueDate(DateTime dueUtc, string? cycle) =>
+        (cycle ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "quarterly" => $"Q{((dueUtc.Month - 1) / 3) + 1} {dueUtc.Year}",
+            "annual" or "yearly" => $"{dueUtc.Year}/{dueUtc.Year + 1}",
+            _ => dueUtc.ToString("MMM yyyy")
         };
 
     private async Task<object> MapBillDtoAsync(
@@ -391,6 +448,7 @@ public class TenancyBillsAndReceivablesController : ControllerBase
         }));
     }
 
+    [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting(OgaLandLord.Api.Infrastructure.RateLimitingSetup.Uploads)]
     [HttpPost("tenant-portal/upcoming-bills/upload-receipt")]
     [RequestSizeLimit(16_777_216)]
     public async Task<ActionResult<ApiEnvelope<object>>> UploadTenantBillReceipt(
@@ -470,6 +528,9 @@ public class TenancyBillsAndReceivablesController : ControllerBase
 
         if (bills.Count != distinctIds.Count)
             throw new KeyNotFoundException("One or more selected bills could not be found.");
+
+        if (bills.Select(b => b.OrganisationId).Distinct().Count() > 1)
+            throw new InvalidOperationException("Bills belonging to different landlords cannot be combined under one receipt submission. Please submit bills separately per landlord.");
 
         foreach (var bill in bills)
         {
@@ -560,13 +621,20 @@ public class TenancyBillsAndReceivablesController : ControllerBase
     [HttpGet("landlord/receivables")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetLandlordReceivables(CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.FinanceViewers, null, null, ct);
+        var orgId = access.OrganisationId;
         var now = DateTime.UtcNow;
         var activeStatuses = new[] { TenancyStatus.Active, TenancyStatus.ExpiringSoon };
 
         var org = await _db.Organisations.AsNoTracking().FirstAsync(o => o.Id == orgId, ct);
-        var runningTenancies = await _db.Tenancies.AsNoTracking()
-            .Where(t => t.OrganisationId == orgId && activeStatuses.Contains(t.Status) && t.EndDateUtc >= now)
+        var tenanciesQuery = _db.Tenancies.AsNoTracking()
+            .Where(t => t.OrganisationId == orgId && activeStatuses.Contains(t.Status) && t.EndDateUtc >= now);
+        if (!access.CanAccessAllProperties && access.AllowedPropertyIds is not null)
+        {
+            tenanciesQuery = tenanciesQuery.Where(t => access.AllowedPropertyIds.Contains(t.PropertyId));
+        }
+
+        var runningTenancies = await tenanciesQuery
             .OrderBy(t => t.CreatedAtUtc)
             .ToListAsync(ct);
 
@@ -617,17 +685,18 @@ public class TenancyBillsAndReceivablesController : ControllerBase
                 .ThenBy(b => b.DueDateUtc)
                 .ToList();
 
-            var actionableDtos = new List<object>(actionableEntities.Count);
-            foreach (var b in actionableEntities)
+            var mappedBillsById = new Dictionary<Guid, object>(tBills.Count);
+            foreach (var b in tBills)
             {
-                actionableDtos.Add(await MapBillDtoAsync(b, prop.Name, unit.UnitNumber, tenant.FullName, org.Name, now, ct));
+                mappedBillsById[b.Id] = await MapBillDtoAsync(b, prop.Name, unit.UnitNumber, tenant.FullName, org.Name, now, ct);
             }
 
-            var allTenantBillDtos = new List<object>(tBills.Count);
-            foreach (var b in tBills.OrderBy(x => x.Status == "Paid" ? 1 : 0).ThenBy(x => x.DueDateUtc))
-            {
-                allTenantBillDtos.Add(await MapBillDtoAsync(b, prop.Name, unit.UnitNumber, tenant.FullName, org.Name, now, ct));
-            }
+            var actionableDtos = actionableEntities.Select(b => mappedBillsById[b.Id]).ToList();
+            var allTenantBillDtos = tBills
+                .OrderBy(x => x.Status == "Paid" ? 1 : 0)
+                .ThenBy(x => x.DueDateUtc)
+                .Select(b => mappedBillsById[b.Id])
+                .ToList();
 
             var unpaidOrDisputedWindow = actionableEntities
                 .Where(b => (b.Status == "Unpaid" || b.Status == "Disputed") && b.DueDateUtc <= cutoff10d)
@@ -687,7 +756,8 @@ public class TenancyBillsAndReceivablesController : ControllerBase
         [FromBody] CreateTenancyServiceBillRequest req,
         CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.FinanceViewers, null, null, ct);
+        var orgId = access.OrganisationId;
         var uid = _currentUser.UserId!.Value;
 
         if (string.IsNullOrWhiteSpace(req.Title))
@@ -698,6 +768,7 @@ public class TenancyBillsAndReceivablesController : ControllerBase
         var tenancy = await _db.Tenancies.AsNoTracking()
             .FirstOrDefaultAsync(t => t.Id == req.TenancyId && t.OrganisationId == orgId, ct)
             ?? throw new KeyNotFoundException("Tenancy not found in this organisation.");
+        access.EnsurePropertyAccess(tenancy.PropertyId);
 
         var dueUtc = req.DueDateUtc.Kind == DateTimeKind.Unspecified
             ? DateTime.SpecifyKind(req.DueDateUtc, DateTimeKind.Utc)
@@ -757,7 +828,8 @@ public class TenancyBillsAndReceivablesController : ControllerBase
         [FromBody] ConfirmOrInitiateTenancyBillsPaidRequest req,
         CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.FinanceManagers, null, null, ct);
+        var orgId = access.OrganisationId;
         var uid = _currentUser.UserId!.Value;
 
         if (req.BillIds is null || req.BillIds.Count == 0)
@@ -782,14 +854,14 @@ public class TenancyBillsAndReceivablesController : ControllerBase
             bill.PaidInitiatedByLandlord = initiatedDirectlyByLandlord;
             bill.DisputeComment = null;
 
-            // Advance next recurring cycle automatically if not OneOff
+            // Advance next recurring cycle strictly from the ORIGINAL bill due date + billing interval (never paid date!)
             var nextDue = AdvanceCycleDueDate(bill.DueDateUtc, bill.BillingCycle);
             if (nextDue > bill.DueDateUtc)
             {
                 bool nextExists = await _db.TenancyBills.AsNoTracking()
                     .AnyAsync(x => x.TenancyId == bill.TenancyId &&
-                                   x.Title == bill.Title &&
-                                   x.Status != "Paid" &&
+                                   ((bill.UnitBillId.HasValue && x.UnitBillId == bill.UnitBillId) || x.Title == bill.Title) &&
+                                   (x.Status != "Paid" || x.DueDateUtc == nextDue) &&
                                    x.Id != bill.Id, ct);
                 if (!nextExists)
                 {
@@ -804,7 +876,7 @@ public class TenancyBillsAndReceivablesController : ControllerBase
                         Title = bill.Title,
                         Category = bill.Category,
                         BillingCycle = bill.BillingCycle,
-                        PeriodLabel = nextDue.ToString("MMM yyyy"),
+                        PeriodLabel = FormatPeriodLabelForDueDate(nextDue, bill.BillingCycle),
                         Amount = bill.Amount,
                         Currency = bill.Currency,
                         DueDateUtc = nextDue,
@@ -855,7 +927,8 @@ public class TenancyBillsAndReceivablesController : ControllerBase
         [FromBody] DisputeTenancyBillsRequest req,
         CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.FinanceManagers, null, null, ct);
+        var orgId = access.OrganisationId;
         var uid = _currentUser.UserId!.Value;
 
         if (req.BillIds is null || req.BillIds.Count == 0)
@@ -1018,5 +1091,597 @@ public class TenancyBillsAndReceivablesController : ControllerBase
 
         string url = await _storage.SignObjectReadUrlAsync(bill.ReceiptObjectKey, 120, ct);
         return Ok(new ApiEnvelope<object>(true, new { Url = url, bill.ReceiptFileName, bill.ReceiptContentType }));
+    }
+
+    // =========================================================================
+    // 3. LANDLORD PORTAL & MOBILE: COMPREHENSIVE PORTFOLIO, BILLS & REPAIRS ANALYTICS
+    // =========================================================================
+
+    [HttpGet("landlord/analytics")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetLandlordComprehensiveAnalytics(
+        [FromQuery] string period = "6m",
+        [FromQuery] DateTime? fromUtc = null,
+        [FromQuery] DateTime? toUtc = null,
+        [FromQuery] Guid? propertyId = null,
+        CancellationToken ct = default)
+    {
+        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var now = DateTime.UtcNow;
+        var activeStatuses = new[] { TenancyStatus.Active, TenancyStatus.ExpiringSoon };
+
+        string normalizedPeriod = (period ?? "6m").Trim().ToLowerInvariant();
+        DateTime? effectiveFrom = null;
+        DateTime effectiveTo = toUtc.HasValue
+            ? DateTime.SpecifyKind(toUtc.Value, DateTimeKind.Utc).Date.AddDays(1).AddTicks(-1)
+            : now;
+
+        string periodLabel;
+        switch (normalizedPeriod)
+        {
+            case "30d":
+                effectiveFrom = now.AddDays(-30);
+                periodLabel = "Last 30 Days";
+                break;
+            case "90d":
+                effectiveFrom = now.AddDays(-90);
+                periodLabel = "Last 90 Days";
+                break;
+            case "6m":
+                effectiveFrom = now.AddMonths(-6);
+                periodLabel = "Last 6 Months";
+                break;
+            case "12m":
+                effectiveFrom = now.AddMonths(-12);
+                periodLabel = "Last 12 Months";
+                break;
+            case "ytd":
+                effectiveFrom = new DateTime(now.Year, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                periodLabel = $"Year to Date ({now.Year})";
+                break;
+            case "custom" when fromUtc.HasValue:
+                effectiveFrom = DateTime.SpecifyKind(fromUtc.Value, DateTimeKind.Utc).Date;
+                periodLabel = $"{effectiveFrom.Value:dd MMM yyyy} – {effectiveTo:dd MMM yyyy}";
+                break;
+            case "all":
+                effectiveFrom = null;
+                periodLabel = "All Time";
+                break;
+            default:
+                effectiveFrom = now.AddMonths(-6);
+                normalizedPeriod = "6m";
+                periodLabel = "Last 6 Months";
+                break;
+        }
+
+        var allOrgProps = await _db.Properties.AsNoTracking()
+            .Where(p => p.OrganisationId == orgId && !p.IsDeleted)
+            .OrderBy(p => p.Name)
+            .ToListAsync(ct);
+
+        var scopedProps = propertyId.HasValue
+            ? allOrgProps.Where(p => p.Id == propertyId.Value).ToList()
+            : allOrgProps;
+        var scopedPropIds = scopedProps.Select(p => p.Id).ToHashSet();
+
+        // Provision current bills on running tenancies so analytics reflects live scheduled bills
+        var runningOrgTenancies = await _db.Tenancies.AsNoTracking()
+            .Where(t => t.OrganisationId == orgId && activeStatuses.Contains(t.Status) && t.EndDateUtc >= now)
+            .ToListAsync(ct);
+        await EnsureBillsProvisionedForRunningTenanciesAsync(runningOrgTenancies, now, ct);
+
+        var units = scopedPropIds.Count == 0
+            ? new List<OgaLandLord.Domain.Modules.Properties.Unit>()
+            : await _db.Units.AsNoTracking()
+                .Where(u => u.OrganisationId == orgId && !u.IsDeleted && scopedPropIds.Contains(u.PropertyId))
+                .ToListAsync(ct);
+        var unitsById = units.ToDictionary(u => u.Id);
+        var propsById = scopedProps.ToDictionary(p => p.Id);
+
+        var tenancies = scopedPropIds.Count == 0
+            ? new List<OgaLandLord.Domain.Modules.Tenancies.Tenancy>()
+            : await _db.Tenancies.AsNoTracking()
+                .Where(t => t.OrganisationId == orgId && scopedPropIds.Contains(t.PropertyId))
+                .ToListAsync(ct);
+
+        var tenantsById = await _db.Tenants.AsNoTracking()
+            .Where(t => t.OrganisationId == orgId)
+            .ToDictionaryAsync(t => t.Id, ct);
+
+        var activeTenancies = tenancies
+            .Where(t => activeStatuses.Contains(t.Status) && t.StartDateUtc <= now && t.EndDateUtc >= now)
+            .ToList();
+        var occupiedUnitIds = activeTenancies.Select(t => t.UnitId).Distinct().ToHashSet();
+
+        int totalUnits = units.Count;
+        int occupiedUnitsCount = units.Count(u => occupiedUnitIds.Contains(u.Id));
+        int vacantEnabledCount = units.Count(u => !occupiedUnitIds.Contains(u.Id) && u.IsEnabled);
+        int disabledUnitsCount = units.Count(u => !occupiedUnitIds.Contains(u.Id) && !u.IsEnabled);
+        decimal occupancyRatePct = totalUnits > 0
+            ? decimal.Round((decimal)occupiedUnitsCount / totalUnits * 100m, 1)
+            : 0m;
+
+        decimal contractedAnnualRentRoll = activeTenancies.Sum(t => t.RentAmount);
+        decimal vacantPotentialRent = units.Where(u => !occupiedUnitIds.Contains(u.Id) && u.IsEnabled).Sum(u => u.StandardRentAmount);
+
+        int exp30 = activeTenancies.Count(t => t.EndDateUtc <= now.AddDays(30));
+        int exp60 = activeTenancies.Count(t => t.EndDateUtc <= now.AddDays(60));
+        int exp90 = activeTenancies.Count(t => t.EndDateUtc <= now.AddDays(90));
+        int pastTenanciesCount = Math.Max(0, tenancies.Count - activeTenancies.Count);
+
+        var tenancyIds = tenancies.Select(t => t.Id).ToHashSet();
+        var agreements = tenancyIds.Count == 0
+            ? new List<OgaLandLord.Domain.Modules.Agreements.Agreement>()
+            : await _db.Agreements.AsNoTracking()
+                .Include(a => a.Acknowledgements)
+                .Where(a => a.OrganisationId == orgId && tenancyIds.Contains(a.TenancyId))
+                .ToListAsync(ct);
+        int agreementsUploadedCount = agreements.Select(a => a.TenancyId).Distinct().Count();
+        int agreementsConfirmedCount = agreements
+            .Where(a => a.Acknowledgements.Any(ack => ack.SignerRole == "Tenant"))
+            .Select(a => a.TenancyId)
+            .Distinct()
+            .Count();
+
+        // ---------------------------------------------------------------------
+        // A. RENT & ONE-OFF LEASE PAYMENTS (Strictly separate from TenancyBills!)
+        // ---------------------------------------------------------------------
+        var obligationsQuery = _db.RentObligations.AsNoTracking()
+            .Where(o => o.OrganisationId == orgId && scopedPropIds.Contains(o.PropertyId) &&
+                        o.Status != ObligationStatus.Waived && o.Status != ObligationStatus.Reversed);
+
+        var allScopedObligations = scopedPropIds.Count == 0
+            ? new List<RentObligation>()
+            : await obligationsQuery.ToListAsync(ct);
+
+        var periodObligations = effectiveFrom.HasValue
+            ? allScopedObligations.Where(o =>
+                (o.CreatedAtUtc >= effectiveFrom.Value && o.CreatedAtUtc <= effectiveTo) ||
+                (o.DueDateUtc >= effectiveFrom.Value && o.DueDateUtc <= effectiveTo)).ToList()
+            : allScopedObligations;
+
+        var verifiedRentPayments = scopedPropIds.Count == 0
+            ? new List<Payment>()
+            : await _db.Payments.AsNoTracking()
+                .Where(p => p.OrganisationId == orgId &&
+                            p.Purpose == PaymentPurpose.RentalPayment &&
+                            p.Status == PaymentStatus.Verified &&
+                            !p.IsReversed &&
+                            (!p.PropertyId.HasValue || scopedPropIds.Contains(p.PropertyId.Value)) &&
+                            (!effectiveFrom.HasValue || (p.PaidAtUtc >= effectiveFrom.Value && p.PaidAtUtc <= effectiveTo)))
+                .ToListAsync(ct);
+
+        decimal rentAndOneOffCollected = verifiedRentPayments.Sum(p => p.Amount);
+        decimal obligationPaidFallback = periodObligations.Sum(o => o.AmountPaid);
+        if (rentAndOneOffCollected == 0m && obligationPaidFallback > 0m)
+            rentAndOneOffCollected = obligationPaidFallback;
+
+        decimal outstandingRentArrears = allScopedObligations.Where(o => o.BalanceAmount > 0m).Sum(o => o.BalanceAmount);
+        decimal securityDepositsHeld = scopedPropIds.Count == 0
+            ? 0m
+            : await _db.Deposits.AsNoTracking()
+                .Where(d => d.OrganisationId == orgId && scopedPropIds.Contains(d.PropertyId))
+                .SumAsync(d => (decimal?)(d.AmountHeld - d.AmountRefunded), ct) ?? 0m;
+
+        int officialReceiptsCount = scopedPropIds.Count == 0
+            ? 0
+            : await _db.Receipts.AsNoTracking()
+                .CountAsync(r => r.OrganisationId == orgId &&
+                                 scopedPropIds.Contains(r.PropertyId) &&
+                                 !r.IsVoidedByReversal &&
+                                 (!effectiveFrom.HasValue || (r.PaymentDateUtc >= effectiveFrom.Value && r.PaymentDateUtc <= effectiveTo)), ct);
+
+        var rentByType = periodObligations
+            .GroupBy(o => o.ObligationType.ToString())
+            .Select(g => new
+            {
+                Type = g.Key,
+                Count = g.Count(),
+                BilledAmount = g.Sum(x => x.TotalAmount),
+                PaidAmount = g.Sum(x => x.AmountPaid),
+                BalanceAmount = g.Sum(x => x.BalanceAmount)
+            })
+            .OrderByDescending(x => x.BilledAmount)
+            .ToList();
+
+        // ---------------------------------------------------------------------
+        // B. TENANT SERVICE & UTILITY BILLS ANALYTICS (TenancyBill ONLY — Excludes Rent & One-Off Fees!)
+        // ---------------------------------------------------------------------
+        var allScopedBills = scopedPropIds.Count == 0
+            ? new List<TenancyBill>()
+            : await _db.TenancyBills.AsNoTracking()
+                .Where(b => b.OrganisationId == orgId && scopedPropIds.Contains(b.PropertyId))
+                .ToListAsync(ct);
+
+        var periodBills = effectiveFrom.HasValue
+            ? allScopedBills.Where(b =>
+            {
+                var refDate = b.ConfirmedAtUtc ?? b.MarkedPaidByTenantAtUtc ?? b.DueDateUtc;
+                return (refDate >= effectiveFrom.Value && refDate <= effectiveTo) ||
+                       (b.DueDateUtc >= effectiveFrom.Value && b.DueDateUtc <= effectiveTo) ||
+                       (b.CreatedAtUtc >= effectiveFrom.Value && b.CreatedAtUtc <= effectiveTo);
+            }).ToList()
+            : allScopedBills;
+
+        var paidBills = periodBills.Where(b => b.Status == "Paid").ToList();
+        var pendingBills = periodBills.Where(b => b.Status == "PendingConfirmation").ToList();
+        var disputedBills = periodBills.Where(b => b.Status == "Disputed").ToList();
+        var unpaidBills = periodBills.Where(b => b.Status != "Paid" && b.Status != "PendingConfirmation").ToList();
+        var overdueBills = periodBills.Where(b => b.Status != "Paid" && b.Status != "PendingConfirmation" && b.DueDateUtc < now).ToList();
+
+        decimal totalBillsAmount = periodBills.Sum(b => b.Amount);
+        decimal paidBillsAmount = paidBills.Sum(b => b.Amount);
+        decimal pendingBillsAmount = pendingBills.Sum(b => b.Amount);
+        decimal unpaidBillsAmount = unpaidBills.Sum(b => b.Amount);
+        decimal overdueBillsAmount = overdueBills.Sum(b => b.Amount);
+        decimal disputedBillsAmount = disputedBills.Sum(b => b.Amount);
+
+        decimal billsCollectionRatePct = totalBillsAmount > 0m
+            ? decimal.Round(paidBillsAmount / totalBillsAmount * 100m, 1)
+            : 0m;
+
+        int onTimePaidCount = paidBills.Count(b =>
+        {
+            var settledAt = b.MarkedPaidByTenantAtUtc ?? b.ConfirmedAtUtc ?? b.UpdatedAtUtc;
+            return settledAt.Date <= b.DueDateUtc.Date.AddDays(1);
+        });
+        decimal onTimeRatePct = paidBills.Count > 0
+            ? decimal.Round((decimal)onTimePaidCount / paidBills.Count * 100m, 1)
+            : 0m;
+
+        var billsByCategory = periodBills
+            .GroupBy(b => string.IsNullOrWhiteSpace(b.Category) ? "ServiceCharge" : b.Category)
+            .Select(g => new
+            {
+                Category = g.Key,
+                TotalCount = g.Count(),
+                TotalAmount = g.Sum(x => x.Amount),
+                PaidAmount = g.Where(x => x.Status == "Paid").Sum(x => x.Amount),
+                PendingAmount = g.Where(x => x.Status == "PendingConfirmation").Sum(x => x.Amount),
+                UnpaidAmount = g.Where(x => x.Status != "Paid" && x.Status != "PendingConfirmation").Sum(x => x.Amount),
+                OverdueAmount = g.Where(x => x.Status != "Paid" && x.Status != "PendingConfirmation" && x.DueDateUtc < now).Sum(x => x.Amount)
+            })
+            .OrderByDescending(x => x.TotalAmount)
+            .ToList();
+
+        var perTenantBillsScorecard = periodBills
+            .GroupBy(b => b.TenancyId)
+            .Select(g =>
+            {
+                var sample = g.First();
+                var tenant = tenantsById.GetValueOrDefault(sample.TenantId);
+                var prop = propsById.GetValueOrDefault(sample.PropertyId);
+                var unit = unitsById.GetValueOrDefault(sample.UnitId);
+                decimal tTotal = g.Sum(x => x.Amount);
+                decimal tPaid = g.Where(x => x.Status == "Paid").Sum(x => x.Amount);
+                decimal tPending = g.Where(x => x.Status == "PendingConfirmation").Sum(x => x.Amount);
+                decimal tUnpaid = g.Where(x => x.Status != "Paid" && x.Status != "PendingConfirmation").Sum(x => x.Amount);
+                int tOverdueCnt = g.Count(x => x.Status != "Paid" && x.Status != "PendingConfirmation" && x.DueDateUtc < now);
+                decimal tOverdueAmt = g.Where(x => x.Status != "Paid" && x.Status != "PendingConfirmation" && x.DueDateUtc < now).Sum(x => x.Amount);
+                int tDisputedCnt = g.Count(x => x.Status == "Disputed");
+                return new
+                {
+                    TenancyId = g.Key,
+                    TenantName = tenant?.FullName ?? "Tenant",
+                    PropertyName = prop?.Name ?? "Property",
+                    UnitNumber = unit?.UnitNumber ?? "Unit",
+                    TotalBillsCount = g.Count(),
+                    TotalBilledAmount = tTotal,
+                    PaidCount = g.Count(x => x.Status == "Paid"),
+                    PaidAmount = tPaid,
+                    PendingAmount = tPending,
+                    UnpaidAmount = tUnpaid,
+                    OverdueCount = tOverdueCnt,
+                    OverdueAmount = tOverdueAmt,
+                    DisputedCount = tDisputedCnt,
+                    CollectionRatePercent = tTotal > 0m ? decimal.Round(tPaid / tTotal * 100m, 1) : 0m
+                };
+            })
+            .OrderByDescending(x => x.OverdueAmount)
+            .ThenByDescending(x => x.TotalBilledAmount)
+            .ToList();
+
+        // ---------------------------------------------------------------------
+        // C. REPAIRS, TURNAROUND & MAINTENANCE COST ANALYTICS
+        // ---------------------------------------------------------------------
+        var allScopedRepairs = scopedPropIds.Count == 0
+            ? new List<MaintenanceRequest>()
+            : await _db.MaintenanceRequests.AsNoTracking()
+                .Where(m => m.OrganisationId == orgId && scopedPropIds.Contains(m.PropertyId))
+                .OrderByDescending(m => m.CreatedAtUtc)
+                .ToListAsync(ct);
+
+        var periodRepairs = effectiveFrom.HasValue
+            ? allScopedRepairs.Where(m =>
+                (m.CreatedAtUtc >= effectiveFrom.Value && m.CreatedAtUtc <= effectiveTo) ||
+                (m.ResolvedAtUtc.HasValue && m.ResolvedAtUtc.Value >= effectiveFrom.Value && m.ResolvedAtUtc.Value <= effectiveTo))
+                .ToList()
+            : allScopedRepairs;
+
+        var periodExpenses = scopedPropIds.Count == 0
+            ? new List<Expense>()
+            : await _db.Expenses.AsNoTracking()
+                .Where(e => e.OrganisationId == orgId &&
+                            scopedPropIds.Contains(e.PropertyId) &&
+                            (!effectiveFrom.HasValue || (e.IncurredDateUtc >= effectiveFrom.Value && e.IncurredDateUtc <= effectiveTo)))
+                .ToListAsync(ct);
+
+        bool IsDoneStatus(MaintenanceStatus s) =>
+            s == MaintenanceStatus.Resolved || s == MaintenanceStatus.TenantConfirmation;
+
+        var completedRepairs = periodRepairs.Where(m => IsDoneStatus(m.Status)).ToList();
+        var openRepairs = periodRepairs.Where(m => !IsDoneStatus(m.Status)).ToList();
+        int assignedRepairsCount = periodRepairs.Count(m => m.Status == MaintenanceStatus.Assigned);
+        int inProgressRepairsCount = periodRepairs.Count(m => m.Status == MaintenanceStatus.InProgress);
+        int safetyCriticalCount = periodRepairs.Count(m => m.IsSafetyCriticalEscalated && !IsDoneStatus(m.Status));
+
+        int landlordInitiatedCount = periodRepairs.Count(m =>
+        {
+            var tn = tenantsById.GetValueOrDefault(m.TenantId);
+            return m.SubmittedByUserId != Guid.Empty && tn?.UserId != m.SubmittedByUserId;
+        });
+        int tenantReportedCount = Math.Max(0, periodRepairs.Count - landlordInitiatedCount);
+
+        decimal totalRepairSpend = periodRepairs.Sum(m => m.TotalRecordedCost);
+        decimal avgCompletedRepairCost = completedRepairs.Count > 0
+            ? decimal.Round(completedRepairs.Sum(m => m.TotalRecordedCost) / completedRepairs.Count, 0)
+            : 0m;
+
+        var resolvedDurations = completedRepairs
+            .Where(m => m.ResolvedAtUtc.HasValue && m.ResolvedAtUtc.Value >= m.CreatedAtUtc)
+            .Select(m => (m.ResolvedAtUtc!.Value - m.CreatedAtUtc).TotalDays)
+            .ToList();
+        decimal avgResolutionDays = resolvedDurations.Count > 0
+            ? decimal.Round((decimal)resolvedDurations.Average(), 1)
+            : 0m;
+
+        // Avoid double-counting Expenses that explicitly reference a MaintenanceRequestId
+        decimal standaloneExpensesAmount = periodExpenses
+            .Where(e => !e.MaintenanceRequestId.HasValue)
+            .Sum(e => e.Amount);
+        decimal combinedMaintenanceOutflow = totalRepairSpend + standaloneExpensesAmount;
+
+        var repairsByCategory = periodRepairs
+            .GroupBy(m => m.Category.ToString())
+            .Select(g => new
+            {
+                Category = g.Key,
+                TicketCount = g.Count(),
+                CompletedCount = g.Count(x => IsDoneStatus(x.Status)),
+                OpenCount = g.Count(x => !IsDoneStatus(x.Status)),
+                TotalSpend = g.Sum(x => x.TotalRecordedCost)
+            })
+            .OrderByDescending(x => x.TotalSpend)
+            .ThenByDescending(x => x.TicketCount)
+            .ToList();
+
+        var repairsByProperty = scopedProps.Select(p =>
+        {
+            var pRepairs = periodRepairs.Where(m => m.PropertyId == p.Id).ToList();
+            decimal pRepSpend = pRepairs.Sum(m => m.TotalRecordedCost);
+            decimal pStandaloneExp = periodExpenses.Where(e => e.PropertyId == p.Id && !e.MaintenanceRequestId.HasValue).Sum(e => e.Amount);
+            return new
+            {
+                PropertyId = p.Id,
+                PropertyName = p.Name,
+                TicketCount = pRepairs.Count,
+                OpenCount = pRepairs.Count(m => !IsDoneStatus(m.Status)),
+                CompletedCount = pRepairs.Count(m => IsDoneStatus(m.Status)),
+                RepairSpend = pRepSpend,
+                LoggedExpenses = pStandaloneExp,
+                TotalSpend = pRepSpend + pStandaloneExp
+            };
+        })
+        .OrderByDescending(x => x.TotalSpend)
+        .ThenByDescending(x => x.TicketCount)
+        .ToList();
+
+        var topRepairs = periodRepairs
+            .OrderByDescending(m => m.TotalRecordedCost)
+            .ThenByDescending(m => m.CreatedAtUtc)
+            .Take(12)
+            .Select(m =>
+            {
+                var prop = propsById.GetValueOrDefault(m.PropertyId);
+                var unit = unitsById.GetValueOrDefault(m.UnitId);
+                var tn = tenantsById.GetValueOrDefault(m.TenantId);
+                string initBy = (m.SubmittedByUserId != Guid.Empty && tn?.UserId != m.SubmittedByUserId)
+                    ? "Landlord"
+                    : "Tenant";
+                return new
+                {
+                    m.Id,
+                    m.TicketNumber,
+                    m.Title,
+                    Category = m.Category.ToString(),
+                    Status = IsDoneStatus(m.Status) ? "Completed" : m.Status.ToString(),
+                    InitiatedBy = initBy,
+                    PropertyName = prop?.Name ?? "Property",
+                    UnitNumber = unit?.UnitNumber ?? "Unit",
+                    TenantName = tn?.FullName ?? "Tenant",
+                    AssignedTechnician = m.AssignedContractorOrStaffName,
+                    m.TotalRecordedCost,
+                    m.CreatedAtUtc,
+                    m.ResolvedAtUtc
+                };
+            })
+            .ToList();
+
+        // Monthly Trend (last 6 calendar months ending at effectiveTo)
+        int trendMonths = normalizedPeriod == "12m" ? 12 : 6;
+        var trendBuckets = Enumerable.Range(0, trendMonths)
+            .Select(offset =>
+            {
+                var dt = new DateTime(effectiveTo.Year, effectiveTo.Month, 1, 0, 0, 0, DateTimeKind.Utc).AddMonths(-(trendMonths - 1 - offset));
+                var nextDt = dt.AddMonths(1);
+                var mBillsPaid = allScopedBills
+                    .Where(b => b.Status == "Paid")
+                    .Where(b =>
+                    {
+                        var paidDate = b.ConfirmedAtUtc ?? b.MarkedPaidByTenantAtUtc ?? b.DueDateUtc;
+                        return paidDate >= dt && paidDate < nextDt;
+                    })
+                    .Sum(b => b.Amount);
+                var mBillsUnpaid = allScopedBills
+                    .Where(b => b.Status != "Paid" && b.DueDateUtc >= dt && b.DueDateUtc < nextDt)
+                    .Sum(b => b.Amount);
+                var mRepairSpend = allScopedRepairs
+                    .Where(m =>
+                    {
+                        var rDate = m.ResolvedAtUtc ?? m.CreatedAtUtc;
+                        return rDate >= dt && rDate < nextDt;
+                    })
+                    .Sum(m => m.TotalRecordedCost);
+                var mExpSpend = periodExpenses
+                    .Where(e => !e.MaintenanceRequestId.HasValue && e.IncurredDateUtc >= dt && e.IncurredDateUtc < nextDt)
+                    .Sum(e => e.Amount);
+                int mTickets = allScopedRepairs.Count(m => m.CreatedAtUtc >= dt && m.CreatedAtUtc < nextDt);
+
+                return new
+                {
+                    MonthKey = dt.ToString("yyyy-MM"),
+                    MonthLabel = dt.ToString("MMM yy"),
+                    BillsPaidAmount = mBillsPaid,
+                    BillsOpenAmount = mBillsUnpaid,
+                    RepairSpend = mRepairSpend,
+                    ExpenseSpend = mExpSpend,
+                    TotalMaintenanceSpend = mRepairSpend + mExpSpend,
+                    RepairTicketsCount = mTickets
+                };
+            })
+            .ToList();
+
+        // Property-level holistic breakdown
+        var portfolioByProperty = scopedProps.Select(p =>
+        {
+            var pUnits = units.Where(u => u.PropertyId == p.Id).ToList();
+            int pOcc = pUnits.Count(u => occupiedUnitIds.Contains(u.Id));
+            int pVac = pUnits.Count(u => !occupiedUnitIds.Contains(u.Id) && u.IsEnabled);
+            decimal pRentRoll = activeTenancies.Where(t => t.PropertyId == p.Id).Sum(t => t.RentAmount);
+            decimal pBillsPaid = paidBills.Where(b => b.PropertyId == p.Id).Sum(b => b.Amount);
+            decimal pRepCost = periodRepairs.Where(m => m.PropertyId == p.Id).Sum(m => m.TotalRecordedCost) +
+                               periodExpenses.Where(e => e.PropertyId == p.Id && !e.MaintenanceRequestId.HasValue).Sum(e => e.Amount);
+            return new
+            {
+                PropertyId = p.Id,
+                PropertyName = p.Name,
+                Location = $"{p.Neighbourhood}, {p.State}",
+                TotalUnits = pUnits.Count,
+                OccupiedUnits = pOcc,
+                VacantUnits = pVac,
+                OccupancyRatePercent = pUnits.Count > 0 ? decimal.Round((decimal)pOcc / pUnits.Count * 100m, 1) : 0m,
+                AnnualRentRoll = pRentRoll,
+                BillsPaidInPeriod = pBillsPaid,
+                RepairAndExpenseSpendInPeriod = pRepCost
+            };
+        }).ToList();
+
+        // Engagement & Operations counts
+        string? propIdStr = propertyId?.ToString();
+        int announcementsCount = await _db.Announcements.AsNoTracking()
+            .CountAsync(a => a.OrganisationId == orgId &&
+                             (propIdStr == null || a.TargetIdsJson == null || a.TargetIdsJson.Contains(propIdStr)) &&
+                             (!effectiveFrom.HasValue || (a.CreatedAtUtc >= effectiveFrom.Value && a.CreatedAtUtc <= effectiveTo)), ct);
+
+        int activeConvsCount = await _db.Conversations.AsNoTracking()
+            .CountAsync(c => c.OrganisationId == orgId && !c.IsClosed, ct);
+
+        int auditCount = await _db.AuditLogs.AsNoTracking()
+            .CountAsync(a => a.OrganisationId == orgId &&
+                             (!effectiveFrom.HasValue || (a.CreatedAtUtc >= effectiveFrom.Value && a.CreatedAtUtc <= effectiveTo)), ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            Period = new
+            {
+                PeriodKey = normalizedPeriod,
+                PeriodLabel = periodLabel,
+                FromUtc = effectiveFrom,
+                ToUtc = effectiveTo,
+                SelectedPropertyId = propertyId,
+                Properties = allOrgProps.Select(p => new { p.Id, p.Name }).ToList()
+            },
+            Portfolio = new
+            {
+                TotalProperties = scopedProps.Count,
+                TotalUnits = totalUnits,
+                OccupiedUnits = occupiedUnitsCount,
+                VacantEnabledUnits = vacantEnabledCount,
+                DisabledUnits = disabledUnitsCount,
+                OccupancyRatePercent = occupancyRatePct,
+                ContractedAnnualRentRoll = contractedAnnualRentRoll,
+                VacantAnnualPotentialRent = vacantPotentialRent,
+                FullOccupancyPotentialRent = contractedAnnualRentRoll + vacantPotentialRent,
+                ActiveTenanciesCount = activeTenancies.Count,
+                ExpiringIn30DaysCount = exp30,
+                ExpiringIn60DaysCount = exp60,
+                ExpiringIn90DaysCount = exp90,
+                PastTenanciesCount = pastTenanciesCount,
+                AgreementsUploadedCount = agreementsUploadedCount,
+                AgreementsConfirmedCount = agreementsConfirmedCount,
+                ByProperty = portfolioByProperty
+            },
+            RentAndOneOff = new
+            {
+                ScopeNote = "Contracted rent, caution deposits, and initial one-off lease fees (excludes recurring tenant service/utility bills).",
+                TotalBilledAmount = periodObligations.Sum(o => o.TotalAmount),
+                TotalCollectedAmount = rentAndOneOffCollected,
+                OutstandingArrearsAmount = outstandingRentArrears,
+                SecurityDepositsHeld = securityDepositsHeld,
+                OfficialReceiptsCount = officialReceiptsCount,
+                ByType = rentByType
+            },
+            TenantBills = new
+            {
+                ScopeNote = "Recurring & periodic service charges and utility bills (security, power/diesel, water, waste, common area) — tracked separately from rent & one-off lease fees.",
+                TotalBillsCount = periodBills.Count,
+                TotalBilledAmount = totalBillsAmount,
+                PaidCount = paidBills.Count,
+                PaidAmount = paidBillsAmount,
+                PaidByTenantUploadCount = paidBills.Count(b => !b.PaidInitiatedByLandlord),
+                PaidMarkedByLandlordCount = paidBills.Count(b => b.PaidInitiatedByLandlord),
+                OnTimePaidCount = onTimePaidCount,
+                OnTimeRatePercent = onTimeRatePct,
+                PendingConfirmationCount = pendingBills.Count,
+                PendingConfirmationAmount = pendingBillsAmount,
+                UnpaidCount = unpaidBills.Count,
+                UnpaidAmount = unpaidBillsAmount,
+                OverdueCount = overdueBills.Count,
+                OverdueAmount = overdueBillsAmount,
+                DisputedCount = disputedBills.Count,
+                DisputedAmount = disputedBillsAmount,
+                CollectionRatePercent = billsCollectionRatePct,
+                ByCategory = billsByCategory,
+                PerTenantScorecard = perTenantBillsScorecard
+            },
+            RepairsAndCosts = new
+            {
+                TotalTicketsCount = periodRepairs.Count,
+                CompletedCount = completedRepairs.Count,
+                OpenCount = openRepairs.Count,
+                AssignedCount = assignedRepairsCount,
+                InProgressCount = inProgressRepairsCount,
+                SafetyCriticalCount = safetyCriticalCount,
+                CompletionRatePercent = periodRepairs.Count > 0
+                    ? decimal.Round((decimal)completedRepairs.Count / periodRepairs.Count * 100m, 1)
+                    : 0m,
+                LandlordInitiatedCount = landlordInitiatedCount,
+                TenantReportedCount = tenantReportedCount,
+                TotalRepairSpend = totalRepairSpend,
+                AverageCostPerCompletedRepair = avgCompletedRepairCost,
+                AverageResolutionDays = avgResolutionDays,
+                LoggedPropertyExpenses = standaloneExpensesAmount,
+                CombinedMaintenanceOutflow = combinedMaintenanceOutflow,
+                ByCategory = repairsByCategory,
+                ByProperty = repairsByProperty,
+                TopRepairs = topRepairs
+            },
+            MonthlyTrend = trendBuckets,
+            Engagement = new
+            {
+                AnnouncementsPublishedCount = announcementsCount,
+                ActiveConversationsCount = activeConvsCount,
+                ActivityTrailActionsCount = auditCount
+            }
+        }));
     }
 }

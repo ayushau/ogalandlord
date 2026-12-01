@@ -48,6 +48,8 @@ public static class GoogleSecretCatalog
     public const string FlutterwaveLiveSecretKey = "ogl-flutterwave-live-secret-key";
     public const string FlutterwaveWebhookHash = "ogl-flutterwave-webhook-hash";
     public const string FlutterwaveLiveWebhookHash = "ogl-flutterwave-live-webhook-hash";
+    public const string TermiiApiKey = "ogl-termii-api-key";
+    public const string ExpoAccessToken = "ogl-expo-access-token";
 
     public static readonly IReadOnlyList<CanonicalSecretDescriptor> All =
     [
@@ -65,7 +67,9 @@ public static class GoogleSecretCatalog
         new(FlutterwaveSecretKey, "Payments:FlutterwaveSecretKey", "Payments", "Flutterwave default/sandbox secret key", RequiredInProduction: false),
         new(FlutterwaveLiveSecretKey, "Payments:FlutterwaveLiveSecretKey", "Live Payments", "Flutterwave production live secret key (FLWSECK-...)", RequiredInProduction: false),
         new(FlutterwaveWebhookHash, "Payments:FlutterwaveWebhookSecretHash", "Payments", "Flutterwave default webhook verification hash", RequiredInProduction: false),
-        new(FlutterwaveLiveWebhookHash, "Payments:FlutterwaveLiveWebhookHash", "Live Payments", "Flutterwave production live webhook verification hash", RequiredInProduction: false)
+        new(FlutterwaveLiveWebhookHash, "Payments:FlutterwaveLiveWebhookHash", "Live Payments", "Flutterwave production live webhook verification hash", RequiredInProduction: false),
+        new(TermiiApiKey, "Notifications:Termii:ApiKey", "Notifications", "Termii SMS API key (Nigerian SMS delivery)", RequiredInProduction: false),
+        new(ExpoAccessToken, "Notifications:Expo:AccessToken", "Notifications", "Expo push service access token (enhanced push security)", RequiredInProduction: false)
     ];
 
     public static readonly IReadOnlyDictionary<string, CanonicalSecretDescriptor> BySecretId =
@@ -728,8 +732,17 @@ public sealed class GoogleSecretManagerVaultService : ISecretVaultService
 
             if (runtimeRow is not null)
             {
+                if (!string.IsNullOrWhiteSpace(runtimeRow.PaystackTestSecretKey) && !IsVaultReference(runtimeRow.PaystackTestSecretKey))
+                    candidates[GoogleSecretCatalog.PaystackSecretKey] = runtimeRow.PaystackTestSecretKey.Trim();
+
                 if (!string.IsNullOrWhiteSpace(runtimeRow.PaystackLiveSecretKey) && !IsVaultReference(runtimeRow.PaystackLiveSecretKey))
                     candidates[GoogleSecretCatalog.PaystackLiveSecretKey] = runtimeRow.PaystackLiveSecretKey.Trim();
+
+                if (!string.IsNullOrWhiteSpace(runtimeRow.FlutterwaveTestSecretKey) && !IsVaultReference(runtimeRow.FlutterwaveTestSecretKey))
+                    candidates[GoogleSecretCatalog.FlutterwaveSecretKey] = runtimeRow.FlutterwaveTestSecretKey.Trim();
+
+                if (!string.IsNullOrWhiteSpace(runtimeRow.FlutterwaveTestWebhookHash) && !IsVaultReference(runtimeRow.FlutterwaveTestWebhookHash))
+                    candidates[GoogleSecretCatalog.FlutterwaveWebhookHash] = runtimeRow.FlutterwaveTestWebhookHash.Trim();
 
                 if (!string.IsNullOrWhiteSpace(runtimeRow.FlutterwaveLiveSecretKey) && !IsVaultReference(runtimeRow.FlutterwaveLiveSecretKey))
                     candidates[GoogleSecretCatalog.FlutterwaveLiveSecretKey] = runtimeRow.FlutterwaveLiveSecretKey.Trim();
@@ -770,9 +783,24 @@ public sealed class GoogleSecretManagerVaultService : ISecretVaultService
             if (_db is not null && runtimeRow is not null)
             {
                 bool dbChanged = false;
+                if (!string.IsNullOrWhiteSpace(runtimeRow.PaystackTestSecretKey) && !IsVaultReference(runtimeRow.PaystackTestSecretKey))
+                {
+                    runtimeRow.PaystackTestSecretKey = BuildVaultReference(ProjectId, GoogleSecretCatalog.PaystackSecretKey, runtimeRow.PaystackTestSecretKey);
+                    dbChanged = true;
+                }
                 if (!string.IsNullOrWhiteSpace(runtimeRow.PaystackLiveSecretKey) && !IsVaultReference(runtimeRow.PaystackLiveSecretKey))
                 {
                     runtimeRow.PaystackLiveSecretKey = BuildVaultReference(ProjectId, GoogleSecretCatalog.PaystackLiveSecretKey, runtimeRow.PaystackLiveSecretKey);
+                    dbChanged = true;
+                }
+                if (!string.IsNullOrWhiteSpace(runtimeRow.FlutterwaveTestSecretKey) && !IsVaultReference(runtimeRow.FlutterwaveTestSecretKey))
+                {
+                    runtimeRow.FlutterwaveTestSecretKey = BuildVaultReference(ProjectId, GoogleSecretCatalog.FlutterwaveSecretKey, runtimeRow.FlutterwaveTestSecretKey);
+                    dbChanged = true;
+                }
+                if (!string.IsNullOrWhiteSpace(runtimeRow.FlutterwaveTestWebhookHash) && !IsVaultReference(runtimeRow.FlutterwaveTestWebhookHash))
+                {
+                    runtimeRow.FlutterwaveTestWebhookHash = BuildVaultReference(ProjectId, GoogleSecretCatalog.FlutterwaveWebhookHash, runtimeRow.FlutterwaveTestWebhookHash);
                     dbChanged = true;
                 }
                 if (!string.IsNullOrWhiteSpace(runtimeRow.FlutterwaveLiveSecretKey) && !IsVaultReference(runtimeRow.FlutterwaveLiveSecretKey))

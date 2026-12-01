@@ -30,6 +30,7 @@ import { ModalErrorAlert, formatErrorMessage, parseApiErrorResponse } from '@sha
 import { useWarningConfirm } from '@shared-ui/WarningConfirmDialog';
 import { API_BASE, apiFetch } from '../lib/api';
 import { useNigeriaLocations, type LookupEntryOption } from '../hooks/useNigeriaLocations';
+import { getAccessToken } from '../lib/tokenStore';
 
 interface PropertyApartmentManagerProps {
   properties: any[];
@@ -1013,7 +1014,7 @@ export const PropertyApartmentManager: React.FC<PropertyApartmentManagerProps> =
 
     setUploadingUnitPhotos(true);
     try {
-      const token = localStorage.getItem('ogl_access_token') || '';
+      const token = getAccessToken() || '';
       const activeOrg = localStorage.getItem('ogl_active_org_id') || '';
       const resp = await fetch(`${API_BASE}/units/${u.id}/photos`, {
         method: 'POST',

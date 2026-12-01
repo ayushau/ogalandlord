@@ -11,6 +11,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   UserCheck,
   Wallet,
   X,
@@ -276,129 +277,160 @@ export const LandlordReceivablesModule: React.FC<LandlordReceivablesModuleProps>
       .join('');
 
   return (
-    <div className="space-y-6 tabular-nums">
-      {/* Top Portfolio Receivables KPI Strip */}
-      <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-2xl border border-[#E2E7E4] p-5 space-y-1">
-          <div className="text-xs font-bold text-[#65716B] uppercase tracking-wider">
-            Due Next 10 Days &amp; Overdue
-          </div>
-          <div className="text-2xl sm:text-3xl font-extrabold text-[#123D32]">
-            {formatCompactNaira(data?.totalReceivableNext10DaysOrOverdue ?? 0)}
-          </div>
-          <div className="text-xs text-[#4A5550]">
-            {data?.dueWithin10DaysCount ?? 0} upcoming (≤ 10 days) · {data?.overdueCount ?? 0} overdue
-          </div>
+    <div className="space-y-5 tabular-nums">
+      {/* Direct-Settlement Compliance Callout + Primary Action Bar */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="ogl-compliance-callout px-3.5 py-2.5 flex items-start gap-2.5 flex-1 min-w-0">
+          <ShieldCheck className="w-4 h-4 text-[#9A6B16] shrink-0 mt-0.5" />
+          <p className="text-xs leading-relaxed text-[#4E3B14] font-medium">
+            Rent, service charges, deposits and utility bills are paid directly between tenant and landlord — never collected in-app.
+          </p>
         </div>
 
-        <div
-          className={`rounded-2xl border p-5 space-y-1 ${
-            (data?.overdueCount ?? 0) > 0
-              ? 'bg-[#FFF5F5] border-[#FECACA]'
-              : 'bg-white border-[#E2E7E4]'
-          }`}
-        >
-          <div className="text-xs font-bold uppercase tracking-wider text-[#991B1B]">
-            Overdue Bills
-          </div>
-          <div className="text-2xl sm:text-3xl font-extrabold text-[#C94B4B]">
-            {data?.overdueCount ?? 0}{' '}
-            <span className="text-base font-bold">
-              ({formatCompactNaira(data?.overdueAmount ?? 0)})
-            </span>
-          </div>
-          <div className="text-xs text-[#65716B]">
-            Past due date — blinking on tenant&apos;s portal
-          </div>
-        </div>
-
-        <div
-          className={`rounded-2xl border p-5 space-y-1 ${
-            (data?.pendingConfirmationCount ?? 0) > 0
-              ? 'bg-[#EAF6EE] border-[#16845B]'
-              : 'bg-white border-[#E2E7E4]'
-          }`}
-        >
-          <div className="text-xs font-bold uppercase tracking-wider text-[#16845B]">
-            Receipts Awaiting Review
-          </div>
-          <div className="text-2xl sm:text-3xl font-extrabold text-[#123D32]">
-            {data?.pendingConfirmationCount ?? 0}{' '}
-            <span className="text-base font-bold">
-              ({formatCompactNaira(data?.pendingConfirmationAmount ?? 0)})
-            </span>
-          </div>
-          <div className="text-xs text-[#4A5550]">
-            Review uploaded receipt to Confirm or Dispute
-          </div>
-        </div>
-
-        <div className="bg-[#123D32] text-white rounded-2xl p-5 flex flex-col justify-between gap-3">
-          <div>
-            <div className="text-xs font-bold text-[#6EE7B7] uppercase tracking-wider">
-              Service Charge Billing
-            </div>
-            <div className="text-sm font-bold mt-1 leading-snug">
-              Schedule a bill or mark off-platform payments as Paid
-            </div>
-          </div>
-          <button
-            type="button"
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <ActionButton
+            variant="primary"
+            size="sm"
             disabled={tenantGroups.length === 0}
             onClick={() => openCreateBillModal()}
-            className="min-h-11 w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#16845B] hover:bg-[#1CA370] disabled:opacity-50 text-white text-xs sm:text-sm font-extrabold cursor-pointer transition-colors"
+            className="flex-1 sm:flex-none"
           >
-            <Plus className="w-4 h-4" /> Schedule New Service Bill
-          </button>
+            <Plus className="w-4 h-4 shrink-0" />
+            <span>Add Service Bill</span>
+          </ActionButton>
+          <ActionButton
+            variant="outline"
+            size="sm"
+            loading={loading}
+            onClick={() => onRefresh()}
+          >
+            <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+            <span>Refresh</span>
+          </ActionButton>
         </div>
       </div>
 
-      {/* Filter Pills + Search + Refresh */}
-      <div className="bg-white rounded-2xl border border-[#E2E7E4] p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              ['actionable', `Due ≤ 10 Days & Review`],
-              ['overdue', `Overdue (${data?.overdueCount ?? 0})`],
-              ['pending', `Receipts to Confirm (${data?.pendingConfirmationCount ?? 0})`],
-              ['all_tenants', `All Running Tenants (${tenantGroups.length})`],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setFilter(id)}
-              className={`min-h-10 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition-colors cursor-pointer ${
-                filter === id
-                  ? 'bg-[#123D32] text-white'
-                  : 'bg-[#F6F7F3] text-[#4A5550] hover:bg-[#EAF6EE]'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
+      {/* Unified Institutional 4-Metric Receivables Ledger Panel */}
+      <div className="ogl-panel overflow-hidden">
+        <div className="px-4 py-3 bg-[#FAFBF9] border-b border-[#E6ECE8] flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold text-[#17211D]">Upcoming Receivables</h2>
+            <p className="text-xs text-[#5B6862] mt-0.5">
+              Service bills grouped per tenant · Confirm receipts or mark Paid.
+            </p>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
-          <div className="relative flex-1 sm:w-64">
-            <Search className="w-4 h-4 text-[#65716B] absolute left-3.5 top-1/2 -translate-y-1/2" />
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#E6ECE8]">
+          <div className="p-4 space-y-1 min-w-0">
+            <div className="text-[11px] font-bold text-[#5B6862] uppercase tracking-wider">
+              Due ≤ 10d &amp; Overdue
+            </div>
+            <div className="text-xl sm:text-2xl font-extrabold text-[#123D32] break-words">
+              {formatNaira(data?.totalReceivableNext10DaysOrOverdue ?? 0)}
+            </div>
+            <div className="text-xs text-[#5B6862]">
+              {data?.dueWithin10DaysCount ?? 0} upcoming · {data?.overdueCount ?? 0} overdue
+            </div>
+          </div>
+
+          <div
+            className={`p-4 space-y-1 min-w-0 ${
+              (data?.overdueCount ?? 0) > 0 ? 'bg-[#FFF9F9]' : 'bg-white'
+            }`}
+          >
+            <div className="text-[11px] font-bold uppercase tracking-wider text-[#C94B4B]">
+              Overdue Bills
+            </div>
+            <div className="text-xl sm:text-2xl font-extrabold text-[#C94B4B] break-words">
+              {data?.overdueCount ?? 0}{' '}
+              <span className="text-sm font-bold">
+                · {formatCompactNaira(data?.overdueAmount ?? 0)}
+              </span>
+            </div>
+            <div className="text-xs text-[#5B6862]">
+              Past due date — highlighted for tenant
+            </div>
+          </div>
+
+          <div
+            className={`p-4 space-y-1 min-w-0 sm:border-t lg:border-t-0 border-[#E6ECE8] ${
+              (data?.pendingConfirmationCount ?? 0) > 0 ? 'bg-[#F3FAF6]' : 'bg-white'
+            }`}
+          >
+            <div className="text-[11px] font-bold uppercase tracking-wider text-[#075B3D]">
+              Receipts to Confirm
+            </div>
+            <div className="text-xl sm:text-2xl font-extrabold text-[#075B3D] break-words">
+              {data?.pendingConfirmationCount ?? 0}{' '}
+              <span className="text-sm font-bold">Pending</span>
+            </div>
+            <div className="text-xs text-[#5B6862]">
+              {formatCompactNaira(data?.pendingConfirmationAmount ?? 0)} awaiting review
+            </div>
+          </div>
+
+          <div className="p-4 space-y-1 min-w-0 sm:border-t lg:border-t-0 border-[#E6ECE8]">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-[#5B6862]">
+              Due in 10 Days
+            </div>
+            <div className="text-xl sm:text-2xl font-extrabold text-[#17211D] break-words">
+              {data?.dueWithin10DaysCount ?? 0}{' '}
+              <span className="text-sm font-bold text-[#5B6862]">Upcoming</span>
+            </div>
+            <div className="text-xs text-[#5B6862]">
+              Active 10-day service charge window
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Structured Wrapping Filters + Labelled Search Input */}
+      <div className="ogl-panel p-4 flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+        <div className="space-y-1.5 min-w-0">
+          <div className="text-[11px] font-semibold text-[#5B6862]">Filter Tenant Receivables</div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                ['actionable', `Due ≤ 10d & Review`],
+                ['overdue', `Overdue (${data?.overdueCount ?? 0})`],
+                ['pending', `To Confirm (${data?.pendingConfirmationCount ?? 0})`],
+                ['all_tenants', `All Tenants (${tenantGroups.length})`],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setFilter(id)}
+                className={`min-h-[36px] px-3 py-1.5 rounded-[6px] border text-xs font-semibold transition-colors cursor-pointer ${
+                  filter === id
+                    ? 'bg-[#075B3D] border-[#054830] text-white'
+                    : id === 'overdue' && (data?.overdueCount ?? 0) > 0
+                    ? 'bg-white border-[#E5B8B8] text-[#C94B4B] hover:bg-[#FDF2F2]'
+                    : 'bg-white border-[#D4DDD8] text-[#17211D] hover:bg-[#F6F7F3]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="w-full lg:w-80 space-y-1">
+          <label htmlFor="receivables-search-input" className="block text-[11px] font-semibold text-[#394640]">
+            Search Tenant or Apartment
+          </label>
+          <div className="relative">
+            <Search className="w-4 h-4 text-[#5B6862] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
+              id="receivables-search-input"
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search tenant or apartment…"
-              className="w-full min-h-10 pl-9 pr-3 py-2 rounded-xl bg-[#F6F7F3] border border-[#D8DFDC] focus:border-[#16845B] outline-none text-xs sm:text-sm text-[#17211D]"
+              placeholder="Search by tenant name, property or unit…"
+              className="w-full min-h-[38px] pl-9 pr-3 py-1.5 rounded-[6px] bg-white border border-[#C5D2CC] focus:border-[#16845B] outline-none text-xs sm:text-sm text-[#17211D]"
             />
           </div>
-          <button
-            type="button"
-            onClick={() => onRefresh()}
-            disabled={loading}
-            className="min-h-10 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#F6F7F3] hover:bg-[#EAF6EE] border border-[#D8DFDC] text-xs font-bold text-[#123D32] cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>Refresh</span>
-          </button>
         </div>
       </div>
 
@@ -443,43 +475,43 @@ export const LandlordReceivablesModule: React.FC<LandlordReceivablesModuleProps>
             return (
               <div
                 key={group.tenancyId}
-                className={`rounded-3xl bg-white border-2 overflow-hidden shadow-2xs ${
+                className={`rounded-[8px] bg-white border overflow-hidden shadow-[0_1px_2px_rgba(18,61,50,0.04)] ${
                   group.overdueCount > 0
-                    ? 'border-[#FCA5A5]'
+                    ? 'border-[#E5B8B8]'
                     : group.pendingConfirmationCount > 0
-                    ? 'border-[#16845B]'
-                    : 'border-[#E2E7E4]'
+                    ? 'border-[#9ED7BA]'
+                    : 'border-[#DCE3DF]'
                 }`}
               >
                 {/* Tenant Group Header */}
-                <div className="bg-[#FAFBF9] border-b border-[#E2E7E4] p-5 flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="w-12 h-12 rounded-2xl bg-[#123D32] text-[#6EE7B7] font-extrabold text-base flex items-center justify-center shrink-0">
+                <div className="bg-[#FAFBF9] border-b border-[#E6ECE8] p-4 flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-[6px] bg-[#123D32] text-[#D9F2E4] font-bold text-sm flex items-center justify-center shrink-0">
                       {getInitials(group.tenantName)}
                     </div>
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="text-base sm:text-lg font-extrabold text-[#17211D]">
+                        <h3 className="text-sm sm:text-base font-bold text-[#17211D] break-words">
                           {group.tenantName}
                         </h3>
-                        <span className="px-2.5 py-0.5 rounded-lg bg-[#EAF6EE] text-[#123D32] text-xs font-extrabold">
+                        <span className="px-2 py-0.5 rounded-[4px] bg-[#E9F6EE] border border-[#B7E1C9] text-[#075B3D] text-[11px] font-bold">
                           {group.propertyName} — {group.unitNumber}
                         </span>
                         {group.overdueCount > 0 && (
-                          <span className="px-2.5 py-0.5 rounded-full bg-[#FEE2E2] text-[#991B1B] text-xs font-extrabold">
-                            ⚠ {group.overdueCount} Overdue
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] bg-[#FDF2F2] border border-[#EBC2C2] text-[#B83B3B] text-[11px] font-bold">
+                            <AlertTriangle className="w-3 h-3" /> {group.overdueCount} Overdue
                           </span>
                         )}
                         {group.pendingConfirmationCount > 0 && (
-                          <span className="px-2.5 py-0.5 rounded-full bg-[#DCFCE7] text-[#166534] text-xs font-extrabold">
-                            📄 {group.pendingConfirmationCount} Receipt{group.pendingConfirmationCount === 1 ? '' : 's'} to Confirm
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] bg-[#E9F6EE] border border-[#B7E1C9] text-[#075B3D] text-[11px] font-bold">
+                            <FileText className="w-3 h-3" /> {group.pendingConfirmationCount} Receipt{group.pendingConfirmationCount === 1 ? '' : 's'} Ready
                           </span>
                         )}
                       </div>
-                      <div className="text-xs text-[#65716B]">
+                      <div className="text-xs text-[#5B6862] break-words">
                         {group.tenantEmail}
                         {group.tenantPhone ? ` · ${group.tenantPhone}` : ''} ·{' '}
-                        <strong>
+                        <strong className="text-[#17211D]">
                           Due ≤ 10d / Overdue: {formatNaira(group.dueIn10DaysOrOverdueTotal)}
                         </strong>
                       </div>

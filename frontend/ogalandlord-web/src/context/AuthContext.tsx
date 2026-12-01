@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { apiFetch, UserSummary } from '../lib/api';
+import { apiFetch, tryRotateRefreshToken, UserSummary } from '../lib/api';
+import { getAccessToken, setAccessToken } from '../lib/tokenStore';
 
 interface AuthContextValue {
   user: UserSummary | null;
@@ -25,9 +26,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setActiveOrgIdState(orgId);
   };
 
-  const loginWithTokens = (accessToken: string, refreshToken: string, u: UserSummary) => {
-    localStorage.setItem('ogl_access_token', accessToken);
-    localStorage.setItem('ogl_refresh_token', refreshToken);
+  // The refresh token is held by the API in an HttpOnly cookie; only the short-lived access token is kept (in memory).
+  const loginWithTokens = (accessToken: string, _refreshToken: string, u: UserSummary) => {
+    setAccessToken(accessToken);
     if (u.organisations?.length > 0 && !localStorage.getItem('ogl_active_org_id')) {
       localStorage.setItem('ogl_active_org_id', u.organisations[0].organisationId);
       setActiveOrgIdState(u.organisations[0].organisationId);
@@ -36,7 +37,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const refreshMe = async () => {
-    const token = localStorage.getItem('ogl_access_token');
+    // Page load: the access token is memory-only, so restore the session from the HttpOnly refresh cookie.
+    const token = getAccessToken() ?? (await tryRotateRefreshToken());
     if (!token) {
       setUser(null);
       setLoading(false);
@@ -49,8 +51,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setActiveOrgId(me.organisations[0].organisationId);
       }
     } catch {
-      localStorage.removeItem('ogl_access_token');
-      localStorage.removeItem('ogl_refresh_token');
+      setAccessToken(null);
       setUser(null);
     } finally {
       setLoading(false);
@@ -67,9 +68,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {
       // ignore
     }
+    setAccessToken(null);
     localStorage.removeItem('ogl_access_token');
     localStorage.removeItem('ogl_refresh_token');
     localStorage.removeItem('ogl_active_org_id');
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (
+          k &&
+          (k.startsWith('ogl_landlord_ai_threads_') || k.startsWith('ogl_tenant_ai_threads_'))
+        ) {
+          localStorage.removeItem(k);
+        }
+      }
+      sessionStorage.removeItem('ogl_web_pending_checkout_v2');
+    } catch {
+      // ignore storage enumeration errors
+    }
     setUser(null);
   };
 

@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Modal,
   Platform,
   RefreshControl,
   SafeAreaView,
@@ -10,7 +9,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { COLORS, formatNaira } from '../theme/colors';
+import { COLORS, FLAT_GLOSS, formatNaira, useResponsiveLayout } from '../theme/colors';
 import {
   ACTIVE_ORG_ID_KEY,
   MobileUserSummary,
@@ -24,7 +23,9 @@ import { usePreferences } from '../i18n/translations';
 import { parseLandlordVoiceIntent } from '../voice/voiceService';
 import {
   ActionTileCard,
+  AppIcon,
   LanguageAndAccessibilityModal,
+  MobileSubScreenHeader,
   OfflineOrErrorBanner,
   OgaHouseLogo,
   ReadAloudButton,
@@ -32,6 +33,7 @@ import {
   VoiceAssistantModal,
   VoiceMicBanner,
 } from '../design-system/DesignSystem';
+import { EstateHeroCard } from '../design-system/EstateHeroBackground';
 import { LandlordPropertiesView } from '../features/landlord/LandlordPropertiesView';
 import { LandlordTenantsAndVaultView } from '../features/landlord/LandlordTenantsAndVaultView';
 import {
@@ -40,8 +42,11 @@ import {
   LandlordMaintenanceView,
   LandlordPaymentsView,
 } from '../features/landlord/LandlordOpsAndPaymentsViews';
+import { LandlordAnalyticsView } from '../features/landlord/LandlordAnalyticsView';
 import { MessagingAndCommunityView } from '../features/shared/MessagingAndCommunityView';
+import * as Linking from 'expo-linking';
 import { LandlordSubscriptionAndStaffView } from '../features/shared/SubscriptionsAndCreditsViews';
+import { parseAndValidateMobilePaymentDeepLink } from '../lib/mobilePayments';
 import { LandlordAiWorkspaceView } from '../features/shared/AiAndDiscoveryViews';
 import {
   LandlordReceivablesMobileView,
@@ -51,6 +56,7 @@ import {
 type LandlordMainTab = 'home' | 'properties' | 'tenants' | 'payments';
 type LandlordMoreScreen =
   | null
+  | 'analytics'
   | 'receivables'
   | 'ai'
   | 'messages'
@@ -65,6 +71,7 @@ export const LandlordMobileShell: React.FC<{
   onLogout: () => void;
 }> = ({ user, initialOrgId, onLogout }) => {
   const { fs, t } = usePreferences();
+  const { isUltraNarrow, contentMaxWidth } = useResponsiveLayout();
   const [mainTab, setMainTab] = useState<LandlordMainTab>('home');
   const [moreScreen, setMoreScreen] = useState<LandlordMoreScreen>(null);
   const [moreDrawerOpen, setMoreDrawerOpen] = useState(false);
@@ -91,6 +98,28 @@ export const LandlordMobileShell: React.FC<{
 
   // Cross-Screen Signals
   const [addPropSignal, setAddPropSignal] = useState(0);
+  const [deepLinkPaymentRef, setDeepLinkPaymentRef] = useState<string | null>(null);
+
+  useEffect(() => {
+    const handleIncomingPaymentUrl = async (url: string | null) => {
+      if (!url) return;
+      const validated = await parseAndValidateMobilePaymentDeepLink(url, user.id);
+      if (validated.valid && validated.reference) {
+        setDeepLinkPaymentRef(validated.reference);
+        setMoreScreen('subscription');
+      }
+    };
+
+    Linking.getInitialURL()
+      .then(handleIncomingPaymentUrl)
+      .catch(() => {});
+    const sub = Linking.addEventListener('url', (ev) => {
+      handleIncomingPaymentUrl(ev.url);
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [user.id]);
   const [rentOutSignal, setRentOutSignal] = useState<{
     propertyId: string;
     unitId: string;
@@ -283,64 +312,75 @@ export const LandlordMobileShell: React.FC<{
   const arrears = Number(dashboard?.outstandingArrears ?? 0);
   const collectionPct = rentRoll > 0 ? Math.min(100, Math.round((collected / rentRoll) * 100)) : 0;
 
+  const containerCenterStyle = contentMaxWidth
+    ? ({ width: '100%', maxWidth: contentMaxWidth, alignSelf: 'center' } as const)
+    : undefined;
+
   return (
     <SafeAreaView style={styles.safeRoot}>
-      {/* Forest Green Top Bar with Multi-Organisation Switcher & Unread-Only Bell */}
+      {/* A. Executive Gloss Forest-Green Application Header */}
       <View style={styles.topHeader}>
-        <TouchableOpacity
-          accessible
-          accessibilityRole="button"
-          accessibilityLabel={`Current organisation: ${activeOrg?.organisationName || 'Portfolio'}. Tap to switch organisation.`}
-          onPress={() => setOrgModalOpen(true)}
-          activeOpacity={0.85}
-          style={styles.orgSwitcherBtn}
-        >
-          <OgaHouseLogo size={38} />
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <Text style={[styles.orgNameText, { fontSize: fs(14), flexShrink: 1 }]} numberOfLines={1}>
-                {activeOrg?.organisationName || 'My Portfolio'}
+        <View style={[styles.topHeaderInner, containerCenterStyle]}>
+          <TouchableOpacity
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel={`Current organisation: ${activeOrg?.organisationName || 'Portfolio'}. Tap to switch organisation.`}
+            onPress={() => setOrgModalOpen(true)}
+            activeOpacity={0.85}
+            style={styles.orgSwitcherBtn}
+          >
+            <OgaHouseLogo size={30} />
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                <Text
+                  style={[styles.orgNameText, { fontSize: fs(13), flexShrink: 1 }]}
+                  numberOfLines={2}
+                >
+                  {activeOrg?.organisationName || 'My Portfolio'}
+                </Text>
+                <AppIcon name="chevron-down" size={14} color={COLORS.lightMint} />
+              </View>
+              <Text style={[styles.orgRoleText, { fontSize: fs(11) }]} numberOfLines={1}>
+                {user.firstName} {user.lastName || ''} · {friendlyRole(activeOrg?.role)}
               </Text>
-              <Text style={{ color: COLORS.lightMint, fontWeight: '800', fontSize: fs(12) }}>▾</Text>
             </View>
-            <Text style={[styles.orgRoleText, { fontSize: fs(11.5) }]} numberOfLines={1}>
-              Hi, {user.firstName} · {friendlyRole(activeOrg?.role)}
-            </Text>
+          </TouchableOpacity>
+
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <TouchableOpacity
+              accessible
+              accessibilityRole="button"
+              accessibilityLabel="Voice Assistant"
+              onPress={() => setVoiceModalOpen(true)}
+              style={styles.headerIconBtn}
+            >
+              <AppIcon name="mic" size={16} color={COLORS.lightMint} />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              accessible
+              accessibilityRole="button"
+              accessibilityLabel={`Unread notifications: ${notifications.length}`}
+              onPress={() => setNotifModalOpen(true)}
+              style={styles.headerIconBtn}
+            >
+              <AppIcon name="bell" size={16} color={COLORS.lightMint} />
+              {notifications.length > 0 ? (
+                <View style={styles.unreadBadge}>
+                  <Text style={styles.unreadBadgeText}>
+                    {notifications.length > 99 ? '99+' : notifications.length}
+                  </Text>
+                </View>
+              ) : null}
+            </TouchableOpacity>
           </View>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          accessible
-          accessibilityRole="button"
-          accessibilityLabel="Speak a request"
-          onPress={() => setVoiceModalOpen(true)}
-          style={styles.headerIconBtn}
-        >
-          <Text style={{ fontSize: 18 }}>🎙️</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          accessible
-          accessibilityRole="button"
-          accessibilityLabel={`Unread notifications: ${notifications.length}`}
-          onPress={() => setNotifModalOpen(true)}
-          style={styles.headerIconBtn}
-        >
-          <Text style={{ fontSize: 18 }}>🔔</Text>
-          {notifications.length > 0 ? (
-            <View style={styles.unreadBadge}>
-              <Text style={styles.unreadBadgeText}>
-                {notifications.length > 99 ? '99+' : notifications.length}
-              </Text>
-            </View>
-          ) : null}
-        </TouchableOpacity>
+        </View>
       </View>
 
       <ScrollView
         ref={scrollRef}
         style={{ flex: 1 }}
-        contentContainerStyle={{ paddingBottom: 26 }}
+        contentContainerStyle={{ paddingBottom: 28 }}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -349,19 +389,152 @@ export const LandlordMobileShell: React.FC<{
           />
         }
       >
-        {/* Active Sub-Screen from "More" Drawer */}
-        {moreScreen ? (
-          <View style={styles.bodyPad}>
+        {/* Full-Screen Subviews (Replaces Modal Popups on Mobile) */}
+        {notifModalOpen ? (
+          <View style={[styles.bodyPad, containerCenterStyle]}>
+            <UnreadNotificationsModal
+              visible
+              notifications={notifications}
+              onClose={() => setNotifModalOpen(false)}
+              onSelectNotification={handleOpenNotification}
+              onMarkAllRead={handleMarkAllNotifsRead}
+            />
+          </View>
+        ) : voiceModalOpen ? (
+          <View style={[styles.bodyPad, containerCenterStyle]}>
+            <VoiceAssistantModal
+              visible
+              roleLabel="Landlord"
+              suggestedPrompts={[
+                'How much bills have my tenants paid in the last 6 months?',
+                'Analyse my repairs and total repair costs.',
+                'Who has not paid rent?',
+                'Show me my vacant apartments.',
+                'Which agreements expire in the next 60 days?',
+              ]}
+              onClose={() => setVoiceModalOpen(false)}
+              onSubmitUtterance={handleVoiceUtterance}
+            />
+          </View>
+        ) : langModalOpen ? (
+          <View style={[styles.bodyPad, containerCenterStyle]}>
+            <LanguageAndAccessibilityModal
+              visible
+              onClose={() => setLangModalOpen(false)}
+            />
+          </View>
+        ) : orgModalOpen ? (
+          <View style={[styles.bodyPad, containerCenterStyle]}>
+            <MobileSubScreenHeader
+              title="Switch Organisation Portfolio"
+              subtitle="Select the active landlord or estate portfolio to manage"
+              onBack={() => setOrgModalOpen(false)}
+            />
+            <View style={{ gap: 8 }}>
+              {(user.organisations || []).map((org) => {
+                const selected = org.organisationId === activeOrgId;
+                return (
+                  <TouchableOpacity
+                    key={org.organisationId}
+                    onPress={() => handleSelectOrganisation(org.organisationId)}
+                    style={[
+                      styles.drawerItem,
+                      selected && { borderColor: COLORS.emerald, backgroundColor: COLORS.softMint },
+                    ]}
+                  >
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={{ fontSize: fs(14), fontWeight: '700', color: COLORS.charcoal }}>
+                        {org.organisationName}
+                      </Text>
+                      <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
+                        Role: {friendlyRole(org.role)}
+                      </Text>
+                    </View>
+                    {selected ? <StatusBadge label="Active" tone="success" /> : null}
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </View>
+        ) : moreDrawerOpen ? (
+          <View style={[styles.bodyPad, containerCenterStyle]}>
+            <MobileSubScreenHeader
+              title="More Landlord Tools"
+              subtitle="Analytics, receivables, AI assistant, maintenance, notices & settings"
+              onBack={() => setMoreDrawerOpen(false)}
+            />
+            <View style={{ gap: 8 }}>
+              {[
+                ['bar-chart-2', 'Portfolio Analytics', 'Charts & KPIs by period — bills, repairs, rent & occupancy', () => setMoreScreen('analytics')],
+                ['credit-card', 'Upcoming Receivables', 'Per-tenant service bills, overdue & receipt confirmation', () => setMoreScreen('receivables')],
+                ['cpu', 'Landlord AI Assistant', 'Portfolio insights, charts & peer benchmarks', () => setMoreScreen('ai')],
+                ['message-square', 'Messages & Community Rooms', 'Direct tenant chat & estate rooms', () => setMoreScreen('messages')],
+                ['tool', 'Maintenance Triage', 'Assign contractors & resolve repair tickets', () => setMoreScreen('maintenance')],
+                ['bell', 'Estate Announcements', 'Send generator, water & security notices', () => setMoreScreen('announcements')],
+                ['clock', 'Activity Trail', 'Plain-English history of portfolio actions', () => setMoreScreen('activity')],
+                ['award', 'Annual Subscription & Team', 'Starter / Growth / Enterprise & 6 staff roles', () => setMoreScreen('subscription')],
+                ['globe', 'Language & Text Reading Size', 'English, Pidgin, Yorùbá, Igbo, Hausa', () => setLangModalOpen(true)],
+              ].map(([icon, title, sub, handler]: any) => (
+                <TouchableOpacity
+                  key={title}
+                  onPress={() => {
+                    setMoreDrawerOpen(false);
+                    handler();
+                  }}
+                  style={styles.drawerItem}
+                >
+                  <View style={styles.drawerIconBox}>
+                    <AppIcon name={icon} size={17} color={COLORS.deepGreen} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={{ fontSize: fs(13.5), fontWeight: '700', color: COLORS.charcoal }}>
+                      {title}
+                    </Text>
+                    <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>{sub}</Text>
+                  </View>
+                  <AppIcon name="chevron-right" size={16} color={COLORS.slate} />
+                </TouchableOpacity>
+              ))}
+
+              <TouchableOpacity
+                onPress={() => {
+                  setMoreDrawerOpen(false);
+                  onLogout();
+                }}
+                style={[styles.drawerItem, { backgroundColor: COLORS.errorBg, borderColor: '#EBC2C2' }]}
+              >
+                <View style={[styles.drawerIconBox, { backgroundColor: '#FCE6E6', borderColor: '#EBC2C2' }]}>
+                  <AppIcon name="log-out" size={16} color={COLORS.error} />
+                </View>
+                <Text style={{ flex: 1, fontSize: fs(13.5), fontWeight: '700', color: COLORS.error }}>
+                  Sign Out Safely
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : moreScreen ? (
+          <View style={[styles.bodyPad, containerCenterStyle]}>
             <TouchableOpacity
               onPress={() => setMoreScreen(null)}
               style={styles.backToMainBtn}
             >
-              <Text style={{ fontWeight: '800', color: COLORS.forest, fontSize: fs(13) }}>
-                ← Back to {mainTab.charAt(0).toUpperCase() + mainTab.slice(1)}
+              <AppIcon name="arrow-left" size={14} color={COLORS.deepGreen} />
+              <Text style={{ fontWeight: '700', color: COLORS.deepGreen, fontSize: fs(12.5) }}>
+                Back to {mainTab.charAt(0).toUpperCase() + mainTab.slice(1)}
               </Text>
             </TouchableOpacity>
 
-            {moreScreen === 'receivables' ? (
+            {moreScreen === 'analytics' ? (
+              <LandlordAnalyticsView
+                organisationId={activeOrgId}
+                onOpenReceivables={() => setMoreScreen('receivables')}
+                onOpenMaintenance={() => setMoreScreen('maintenance')}
+                onAskAi={(q) => {
+                  setAiPromptSignal({ text: q, stamp: Date.now() });
+                  setMoreScreen('ai');
+                }}
+              />
+            ) : moreScreen === 'receivables' ? (
               <LandlordReceivablesMobileView
                 organisationId={activeOrgId}
                 onOpenChatWithTenant={handleOpenDirectChatForTenancy}
@@ -385,6 +558,7 @@ export const LandlordMobileShell: React.FC<{
               <LandlordMaintenanceView
                 organisationId={activeOrgId}
                 tickets={maintenance}
+                tenancies={tenancies}
                 onRefresh={() => loadPortfolio(activeOrgId)}
               />
             ) : moreScreen === 'announcements' ? (
@@ -395,7 +569,12 @@ export const LandlordMobileShell: React.FC<{
             ) : moreScreen === 'activity' ? (
               <LandlordActivityTrailView organisationId={activeOrgId} />
             ) : (
-              <LandlordSubscriptionAndStaffView organisationId={activeOrgId} />
+              <LandlordSubscriptionAndStaffView
+                organisationId={activeOrgId}
+                userId={user.id}
+                initialRecoveryReference={deepLinkPaymentRef}
+                onConsumedRecoveryReference={() => setDeepLinkPaymentRef(null)}
+              />
             )}
           </View>
         ) : mainTab === 'home' ? (
@@ -403,18 +582,13 @@ export const LandlordMobileShell: React.FC<{
           <View>
             {/* Prominent Hero Financials Section */}
             <View style={styles.heroWrap}>
-              <View style={styles.heroCard}>
+              <EstateHeroCard style={[styles.heroCard, containerCenterStyle]}>
                 <View style={styles.headerBetween}>
                   <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text style={styles.heroLabel} numberOfLines={1}>
+                    <Text style={styles.heroLabel}>
                       CONTRACTED ANNUAL RENT ROLL
                     </Text>
-                    <Text
-                      style={[styles.heroAmount, { fontSize: fs(22) }]}
-                      numberOfLines={1}
-                      adjustsFontSizeToFit
-                      minimumFontScale={0.72}
-                    >
+                    <Text style={[styles.heroAmount, { fontSize: fs(21) }]}>
                       {formatNaira(rentRoll)}
                     </Text>
                   </View>
@@ -428,38 +602,28 @@ export const LandlordMobileShell: React.FC<{
                   <View style={[styles.progressFill, { width: `${collectionPct}%` }]} />
                 </View>
 
-                <View style={{ flexDirection: 'row', gap: 8 }}>
+                <View style={{ flexDirection: isUltraNarrow ? 'column' : 'row', gap: 8 }}>
                   <View style={styles.heroSubBox}>
-                    <Text style={{ color: COLORS.lightMint, fontSize: fs(10.5) }} numberOfLines={1}>
-                      ✓ Recorded Paid
+                    <Text style={{ color: COLORS.lightMint, fontSize: fs(10.5), fontWeight: '600' }}>
+                      Recorded Paid
                     </Text>
-                    <Text
-                      style={{ color: COLORS.mintAccent, fontWeight: '900', fontSize: fs(14) }}
-                      numberOfLines={1}
-                      adjustsFontSizeToFit
-                      minimumFontScale={0.76}
-                    >
+                    <Text style={{ color: COLORS.mintAccent, fontWeight: '800', fontSize: fs(14.5) }}>
                       {formatNaira(collected)}
                     </Text>
                   </View>
                   <View style={styles.heroSubBox}>
-                    <Text style={{ color: '#FDE68A', fontSize: fs(10.5) }} numberOfLines={1}>
-                      ⚠ Unpaid Arrears
+                    <Text style={{ color: '#FDE68A', fontSize: fs(10.5), fontWeight: '600' }}>
+                      Unpaid Arrears
                     </Text>
-                    <Text
-                      style={{ color: '#FCD34D', fontWeight: '900', fontSize: fs(14) }}
-                      numberOfLines={1}
-                      adjustsFontSizeToFit
-                      minimumFontScale={0.76}
-                    >
+                    <Text style={{ color: '#FCD34D', fontWeight: '800', fontSize: fs(14.5) }}>
                       {formatNaira(arrears)}
                     </Text>
                   </View>
                 </View>
-              </View>
+              </EstateHeroCard>
             </View>
 
-            <View style={styles.bodyPad}>
+            <View style={[styles.bodyPad, containerCenterStyle]}>
               {netNotice ? (
                 <OfflineOrErrorBanner
                   message={netNotice.text}
@@ -475,58 +639,40 @@ export const LandlordMobileShell: React.FC<{
                 onPress={() => setVoiceModalOpen(true)}
               />
 
-              {/* Clean 2x2 Portfolio KPI Grid (All 10 Mandatory BR-LLD-001 Figures) */}
+              {/* Portfolio KPI Grid (2-col on standard mobile/tablet, 1-col on ultra-narrow 320px) */}
               <View style={styles.kpiGrid}>
-                <View style={styles.kpiCard}>
-                  <Text style={styles.kpiMicro} numberOfLines={1}>
-                    PORTFOLIO SIZE
-                  </Text>
-                  <Text
-                    style={[styles.kpiValue, { fontSize: fs(15.5) }]}
-                    numberOfLines={1}
-                    adjustsFontSizeToFit
-                    minimumFontScale={0.78}
-                  >
+                <View style={[styles.kpiCard, isUltraNarrow && { width: '100%' }]}>
+                  <Text style={styles.kpiMicro}>PORTFOLIO SIZE</Text>
+                  <Text style={[styles.kpiValue, { fontSize: fs(15) }]}>
                     {dashboard?.totalProperties ?? properties.length} Props ·{' '}
                     {dashboard?.totalUnits ?? 0} Flats
                   </Text>
                   <StatusBadge
                     label={`${dashboard?.occupiedUnits ?? 0} Occ · ${vacantEnabledCount} Vac`}
                     tone="success"
-                    icon="🏘️"
+                    icon="home"
                   />
                 </View>
 
-                <View style={styles.kpiCard}>
-                  <Text style={styles.kpiMicro} numberOfLines={1}>
-                    OCCUPANCY RATE
-                  </Text>
-                  <Text
-                    style={[styles.kpiValue, { fontSize: fs(18), color: COLORS.deepGreen }]}
-                    numberOfLines={1}
-                  >
+                <View style={[styles.kpiCard, isUltraNarrow && { width: '100%' }]}>
+                  <Text style={styles.kpiMicro}>OCCUPANCY RATE</Text>
+                  <Text style={[styles.kpiValue, { fontSize: fs(17), color: COLORS.deepGreen }]}>
                     {Number(dashboard?.occupancyRatePercent ?? 0)}%
                   </Text>
                   <StatusBadge
                     label={`${vacantEnabledCount} Vacant`}
                     tone={vacantEnabledCount > 0 ? 'warning' : 'success'}
-                    icon="🔑"
+                    icon="key"
                   />
                 </View>
 
                 <TouchableOpacity
                   onPress={() => setMainTab('tenants')}
                   activeOpacity={0.86}
-                  style={styles.kpiCard}
+                  style={[styles.kpiCard, isUltraNarrow && { width: '100%' }]}
                 >
-                  <Text style={styles.kpiMicro} numberOfLines={1}>
-                    EXPIRING IN 60 DAYS
-                  </Text>
-                  <Text
-                    style={[styles.kpiValue, { fontSize: fs(16) }]}
-                    numberOfLines={1}
-                    adjustsFontSizeToFit
-                  >
+                  <Text style={styles.kpiMicro}>EXPIRING IN 60 DAYS</Text>
+                  <Text style={[styles.kpiValue, { fontSize: fs(15.5) }]}>
                     {dashboard?.expiringTenanciesCount ?? 0} Leases
                   </Text>
                   <StatusBadge
@@ -542,16 +688,10 @@ export const LandlordMobileShell: React.FC<{
                 <TouchableOpacity
                   onPress={() => setMoreScreen('maintenance')}
                   activeOpacity={0.86}
-                  style={styles.kpiCard}
+                  style={[styles.kpiCard, isUltraNarrow && { width: '100%' }]}
                 >
-                  <Text style={styles.kpiMicro} numberOfLines={1}>
-                    OPEN MAINTENANCE
-                  </Text>
-                  <Text
-                    style={[styles.kpiValue, { fontSize: fs(16) }]}
-                    numberOfLines={1}
-                    adjustsFontSizeToFit
-                  >
+                  <Text style={styles.kpiMicro}>OPEN MAINTENANCE</Text>
+                  <Text style={[styles.kpiValue, { fontSize: fs(15.5) }]}>
                     {dashboard?.openMaintenanceCount ?? 0} Tickets
                   </Text>
                   <StatusBadge
@@ -570,8 +710,17 @@ export const LandlordMobileShell: React.FC<{
               <View style={styles.tilesGrid}>
                 <ActionTileCard
                   fullWidth
-                  icon="💰"
-                  title="Receivables (Next 10 Days & Overdue)"
+                  icon="bar-chart-2"
+                  title="Portfolio Analytics"
+                  subtitle="Charts & cards by period — tenant bills (separate from rent), repairs, costs & occupancy"
+                  badgeText="Period Filter"
+                  iconBg={COLORS.softMint}
+                  onPress={() => setMoreScreen('analytics')}
+                />
+                <ActionTileCard
+                  fullWidth
+                  icon="credit-card"
+                  title="Upcoming Receivables"
                   subtitle={`${
                     receivablesSummary?.overdueCount ?? 0
                   } overdue · ${
@@ -648,7 +797,7 @@ export const LandlordMobileShell: React.FC<{
             </View>
           </View>
         ) : mainTab === 'properties' ? (
-          <View style={styles.bodyPad}>
+          <View style={[styles.bodyPad, containerCenterStyle]}>
             <LandlordPropertiesView
               organisationId={activeOrgId}
               properties={properties}
@@ -665,7 +814,7 @@ export const LandlordMobileShell: React.FC<{
             />
           </View>
         ) : mainTab === 'tenants' ? (
-          <View style={styles.bodyPad}>
+          <View style={[styles.bodyPad, containerCenterStyle]}>
             <LandlordTenantsAndVaultView
               organisationId={activeOrgId}
               properties={properties}
@@ -677,10 +826,11 @@ export const LandlordMobileShell: React.FC<{
             />
           </View>
         ) : (
-          <View style={styles.bodyPad}>
+          <View style={[styles.bodyPad, containerCenterStyle]}>
             <LandlordPaymentsView
               organisationId={activeOrgId}
               properties={properties}
+              tenancies={tenancies}
               initialFilter={paymentsFilter}
               onOpenChatWithTenant={handleOpenDirectChatForTenancy}
             />
@@ -691,12 +841,19 @@ export const LandlordMobileShell: React.FC<{
       {/* MANDATORY LANDLORD 5-TAB BOTTOM NAVIGATION (Home · Properties · Tenants · Payments · More) */}
       <View style={styles.bottomBar}>
         {[
-          { key: 'home', icon: '🏠', label: t('navHome') },
-          { key: 'properties', icon: '🏢', label: t('navProperties') },
-          { key: 'tenants', icon: '👥', label: t('navTenants') },
-          { key: 'payments', icon: '📒', label: t('navPayments') },
+          { key: 'home', icon: 'home', label: t('navHome') },
+          { key: 'properties', icon: 'layers', label: t('navProperties') },
+          { key: 'tenants', icon: 'users', label: t('navTenants') },
+          { key: 'payments', icon: 'credit-card', label: t('navPayments') },
         ].map((item) => {
-          const active = !moreScreen && mainTab === item.key;
+          const active =
+            !moreScreen &&
+            !moreDrawerOpen &&
+            !notifModalOpen &&
+            !voiceModalOpen &&
+            !langModalOpen &&
+            !orgModalOpen &&
+            mainTab === item.key;
           return (
             <TouchableOpacity
               key={item.key}
@@ -704,23 +861,29 @@ export const LandlordMobileShell: React.FC<{
               accessibilityRole="tab"
               accessibilityState={{ selected: active }}
               onPress={() => {
+                setMoreDrawerOpen(false);
+                setNotifModalOpen(false);
+                setVoiceModalOpen(false);
+                setLangModalOpen(false);
+                setOrgModalOpen(false);
                 setMoreScreen(null);
                 if (item.key === 'payments') setPaymentsFilter('receivables');
                 setMainTab(item.key as LandlordMainTab);
               }}
               style={[styles.navTabBtn, active && styles.navTabBtnActive]}
             >
-              <Text style={{ fontSize: 18 }}>{item.icon}</Text>
+              <AppIcon
+                name={item.icon}
+                size={17}
+                color={active ? COLORS.deepGreen : COLORS.slate}
+              />
               <Text
                 style={[
                   styles.navTabLabel,
-                  { fontSize: fs(10) },
+                  { fontSize: fs(10.5) },
                   active && styles.navTabLabelActive,
                 ]}
                 numberOfLines={1}
-                adjustsFontSizeToFit
-                minimumFontScale={0.75}
-                maxFontSizeMultiplier={1.06}
               >
                 {item.label}
               </Text>
@@ -732,168 +895,35 @@ export const LandlordMobileShell: React.FC<{
           accessible
           accessibilityRole="button"
           accessibilityLabel="More landlord tools"
-          onPress={() => setMoreDrawerOpen(true)}
-          style={[styles.navTabBtn, Boolean(moreScreen) && styles.navTabBtnActive]}
+          onPress={() => {
+            setNotifModalOpen(false);
+            setVoiceModalOpen(false);
+            setLangModalOpen(false);
+            setOrgModalOpen(false);
+            setMoreDrawerOpen((prev) => !prev);
+          }}
+          style={[
+            styles.navTabBtn,
+            (Boolean(moreScreen) || moreDrawerOpen) && styles.navTabBtnActive,
+          ]}
         >
-          <Text style={{ fontSize: 18 }}>☰</Text>
+          <AppIcon
+            name="menu"
+            size={17}
+            color={Boolean(moreScreen) || moreDrawerOpen ? COLORS.deepGreen : COLORS.slate}
+          />
           <Text
             style={[
               styles.navTabLabel,
-              { fontSize: fs(10) },
-              Boolean(moreScreen) && styles.navTabLabelActive,
+              { fontSize: fs(10.5) },
+              (Boolean(moreScreen) || moreDrawerOpen) && styles.navTabLabelActive,
             ]}
             numberOfLines={1}
-            adjustsFontSizeToFit
-            minimumFontScale={0.75}
-            maxFontSizeMultiplier={1.06}
           >
             {t('navMore')}
           </Text>
         </TouchableOpacity>
       </View>
-
-      {/* LANDLORD "MORE" HUB SHEET */}
-      <Modal
-        visible={moreDrawerOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setMoreDrawerOpen(false)}
-      >
-        <View style={styles.sheetBackdrop}>
-          <View style={styles.sheetCard}>
-            <View style={styles.headerBetween}>
-              <Text style={{ fontSize: fs(17), fontWeight: '800', color: COLORS.forest }}>
-                More Landlord Tools
-              </Text>
-              <TouchableOpacity
-                onPress={() => setMoreDrawerOpen(false)}
-                style={styles.closeBtn}
-              >
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView style={{ maxHeight: 460, marginTop: 10 }} contentContainerStyle={{ gap: 8 }}>
-              {[
-                ['💰', 'Receivables (Next 10 Days)', 'Per-tenant service bills, overdue & receipt confirmation', () => setMoreScreen('receivables')],
-                ['🤖', 'Landlord AI Assistant', 'Portfolio insights, charts & peer benchmarks', () => setMoreScreen('ai')],
-                ['💬', 'Messages & Community Rooms', 'Direct tenant chat & estate rooms', () => setMoreScreen('messages')],
-                ['🔧', 'Maintenance Triage', 'Assign contractors & resolve repair tickets', () => setMoreScreen('maintenance')],
-                ['📢', 'Estate Announcements', 'Send generator, water & security notices', () => setMoreScreen('announcements')],
-                ['🕒', 'Activity Trail', 'Plain-English history of portfolio actions', () => setMoreScreen('activity')],
-                ['💳', 'Annual Subscription & Team', 'Starter / Growth / Enterprise & 6 staff roles', () => setMoreScreen('subscription')],
-                ['🌐', 'Language & Text Reading Size', 'English, Pidgin, Yorùbá, Igbo, Hausa', () => setLangModalOpen(true)],
-              ].map(([icon, title, sub, handler]: any) => (
-                <TouchableOpacity
-                  key={title}
-                  onPress={() => {
-                    setMoreDrawerOpen(false);
-                    handler();
-                  }}
-                  style={styles.drawerItem}
-                >
-                  <Text style={{ fontSize: 21 }}>{icon}</Text>
-                  <View style={{ flex: 1 }}>
-                    <Text style={{ fontSize: fs(14), fontWeight: '800', color: COLORS.charcoal }}>
-                      {title}
-                    </Text>
-                    <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>{sub}</Text>
-                  </View>
-                  <Text style={{ fontWeight: '800', color: COLORS.deepGreen, fontSize: 16 }}>›</Text>
-                </TouchableOpacity>
-              ))}
-
-              <TouchableOpacity
-                onPress={() => {
-                  setMoreDrawerOpen(false);
-                  onLogout();
-                }}
-                style={[styles.drawerItem, { backgroundColor: COLORS.errorBg }]}
-              >
-                <Text style={{ fontSize: 20 }}>🚪</Text>
-                <Text style={{ flex: 1, fontSize: fs(14), fontWeight: '800', color: COLORS.error }}>
-                  Sign Out Safely
-                </Text>
-              </TouchableOpacity>
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
-      {/* MULTI-ORGANISATION SWITCHER SHEET */}
-      <Modal
-        visible={orgModalOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setOrgModalOpen(false)}
-      >
-        <View style={styles.sheetBackdrop}>
-          <View style={styles.sheetCard}>
-            <View style={styles.headerBetween}>
-              <Text style={{ fontSize: fs(17), fontWeight: '800', color: COLORS.forest }}>
-                Switch Organisation Portfolio
-              </Text>
-              <TouchableOpacity onPress={() => setOrgModalOpen(false)} style={styles.closeBtn}>
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-            <View style={{ gap: 8, marginTop: 12 }}>
-              {(user.organisations || []).map((org) => {
-                const selected = org.organisationId === activeOrgId;
-                return (
-                  <TouchableOpacity
-                    key={org.organisationId}
-                    onPress={() => handleSelectOrganisation(org.organisationId)}
-                    style={[
-                      styles.drawerItem,
-                      selected && { borderColor: COLORS.emerald, borderWidth: 2 },
-                    ]}
-                  >
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ fontSize: fs(14.5), fontWeight: '800', color: COLORS.charcoal }}>
-                        {org.organisationName}
-                      </Text>
-                      <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
-                        Role: {org.role}
-                      </Text>
-                    </View>
-                    {selected ? (
-                      <Text style={{ color: COLORS.emerald, fontWeight: '900' }}>✓ Active</Text>
-                    ) : null}
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      <UnreadNotificationsModal
-        visible={notifModalOpen}
-        notifications={notifications}
-        onClose={() => setNotifModalOpen(false)}
-        onSelectNotification={handleOpenNotification}
-        onMarkAllRead={handleMarkAllNotifsRead}
-      />
-
-      <VoiceAssistantModal
-        visible={voiceModalOpen}
-        roleLabel="Landlord"
-        suggestedPrompts={[
-          'Who has not paid rent?',
-          'Show me my vacant apartments.',
-          'Which agreements expire in the next 60 days?',
-          'Show me my maintenance requests.',
-          'Compare my rent and occupancy with peer landlords.',
-        ]}
-        onClose={() => setVoiceModalOpen(false)}
-        onSubmitUtterance={handleVoiceUtterance}
-      />
-
-      <LanguageAndAccessibilityModal
-        visible={langModalOpen}
-        onClose={() => setLangModalOpen(false)}
-      />
     </SafeAreaView>
   );
 };
@@ -905,72 +935,79 @@ const styles = StyleSheet.create({
   },
   topHeader: {
     backgroundColor: COLORS.forest,
-    paddingHorizontal: 14,
-    paddingTop: Platform.OS === 'android' ? 14 : 10,
-    paddingBottom: 12,
+    paddingHorizontal: 12,
+    paddingTop: Platform.OS === 'android' ? 12 : 9,
+    paddingBottom: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#0B2921',
+    ...(Platform.OS === 'web'
+      ? ({
+          backgroundImage:
+            'linear-gradient(180deg, rgba(255,255,255,0.08) 0%, rgba(255,255,255,0.01) 50%, rgba(0,0,0,0.06) 100%)',
+          boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.14)',
+        } as any)
+      : {}),
+  },
+  topHeaderInner: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
     gap: 8,
   },
   orgSwitcherBtn: {
     flex: 1,
-    minHeight: 50,
-    backgroundColor: COLORS.deepGreen,
-    borderRadius: 16,
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderWidth: 1,
-    borderColor: 'rgba(217,242,228,0.22)',
+    minWidth: 0,
+    minHeight: 44,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 9,
+    ...FLAT_GLOSS.darkHeaderPill,
   },
   orgNameText: {
     color: COLORS.white,
-    fontWeight: '800',
+    fontWeight: '700',
+    lineHeight: 17,
   },
   orgRoleText: {
     color: COLORS.lightMint,
     marginTop: 1,
+    opacity: 0.9,
   },
   headerIconBtn: {
-    width: 48,
-    height: 48,
-    borderRadius: 15,
-    backgroundColor: COLORS.deepGreen,
+    width: 38,
+    height: 38,
     alignItems: 'center',
     justifyContent: 'center',
     position: 'relative',
+    ...FLAT_GLOSS.darkHeaderPill,
   },
   unreadBadge: {
     position: 'absolute',
-    top: 3,
-    right: 3,
-    minWidth: 18,
-    height: 18,
-    borderRadius: 9,
+    top: -4,
+    right: -4,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 4,
     backgroundColor: COLORS.mutedGold,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 4,
+    paddingHorizontal: 3,
   },
   unreadBadgeText: {
-    fontSize: 10,
-    fontWeight: '900',
+    fontSize: 9.5,
+    fontWeight: '800',
     color: COLORS.charcoal,
   },
   heroWrap: {
     backgroundColor: COLORS.forest,
-    paddingHorizontal: 14,
-    paddingBottom: 18,
+    paddingHorizontal: 12,
+    paddingBottom: 14,
   },
   heroCard: {
-    backgroundColor: COLORS.deepGreen,
-    borderRadius: 20,
-    padding: 15,
-    borderWidth: 1,
-    borderColor: 'rgba(217,242,228,0.2)',
-    gap: 11,
+    padding: 14,
+    gap: 10,
   },
   headerBetween: {
     flexDirection: 'row',
@@ -979,31 +1016,33 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   heroLabel: {
-    fontSize: 11,
-    fontWeight: '800',
+    fontSize: 10.5,
+    fontWeight: '700',
     color: COLORS.lightMint,
     letterSpacing: 0.4,
   },
   heroAmount: {
     color: COLORS.white,
-    fontWeight: '900',
+    fontWeight: '800',
     marginTop: 2,
   },
   progressTrack: {
-    height: 9,
-    borderRadius: 999,
+    height: 6,
+    borderRadius: 3,
     backgroundColor: 'rgba(255,255,255,0.16)',
     overflow: 'hidden',
   },
   progressFill: {
-    height: 9,
-    borderRadius: 999,
+    height: 6,
+    borderRadius: 3,
     backgroundColor: COLORS.mintAccent,
   },
   heroSubBox: {
     flex: 1,
-    backgroundColor: 'rgba(18, 61, 50, 0.68)',
-    borderRadius: 13,
+    backgroundColor: 'rgba(9, 34, 27, 0.52)',
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.1)',
     padding: 10,
     gap: 2,
   },
@@ -1018,26 +1057,24 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   kpiCard: {
-    width: '48.2%',
-    backgroundColor: COLORS.white,
-    borderRadius: 18,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
-    padding: 13,
+    width: '48.4%',
+    flexGrow: 1,
+    padding: 12,
     gap: 6,
+    ...FLAT_GLOSS.card,
   },
   kpiMicro: {
     fontSize: 10.5,
-    fontWeight: '800',
+    fontWeight: '700',
     color: COLORS.slate,
     letterSpacing: 0.3,
   },
   kpiValue: {
-    fontWeight: '900',
+    fontWeight: '800',
     color: COLORS.charcoal,
   },
   sectionTitle: {
-    fontWeight: '800',
+    fontWeight: '700',
     color: COLORS.charcoal,
     marginTop: 2,
   },
@@ -1048,14 +1085,13 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   backToMainBtn: {
-    minHeight: 44,
+    minHeight: 38,
     alignSelf: 'flex-start',
-    paddingHorizontal: 14,
-    borderRadius: 12,
-    backgroundColor: COLORS.white,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
-    justifyContent: 'center',
+    paddingHorizontal: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    ...FLAT_GLOSS.secondaryButton,
   },
   bottomBar: {
     flexDirection: 'row',
@@ -1063,22 +1099,25 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: COLORS.border,
     paddingHorizontal: 6,
-    paddingVertical: 6,
+    paddingVertical: 5,
     gap: 4,
   },
   navTabBtn: {
     flex: 1,
-    minHeight: 52,
-    borderRadius: 15,
+    minHeight: 48,
+    borderRadius: 6,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingVertical: 4,
   },
   navTabBtnActive: {
-    backgroundColor: COLORS.lightMint,
+    backgroundColor: COLORS.softMint,
+    borderWidth: 1,
+    borderColor: '#B7E1C9',
   },
   navTabLabel: {
     color: COLORS.slate,
-    fontWeight: '700',
+    fontWeight: '600',
     marginTop: 2,
   },
   navTabLabelActive: {
@@ -1087,33 +1126,42 @@ const styles = StyleSheet.create({
   },
   sheetBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(18, 61, 50, 0.54)',
+    backgroundColor: 'rgba(18, 40, 33, 0.56)',
     justifyContent: 'flex-end',
   },
   sheetCard: {
     backgroundColor: COLORS.white,
-    borderTopLeftRadius: 26,
-    borderTopRightRadius: 26,
+    borderTopLeftRadius: 12,
+    borderTopRightRadius: 12,
     padding: 18,
-    paddingBottom: Platform.OS === 'ios' ? 32 : 20,
+    paddingBottom: Platform.OS === 'ios' ? 30 : 20,
   },
   closeBtn: {
-    width: 42,
-    height: 42,
-    borderRadius: 14,
+    width: 36,
+    height: 36,
+    borderRadius: 6,
     backgroundColor: COLORS.warmIvory,
+    borderWidth: 1,
+    borderColor: COLORS.border,
     alignItems: 'center',
     justifyContent: 'center',
   },
   drawerItem: {
-    minHeight: 58,
-    backgroundColor: COLORS.warmIvory,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    padding: 13,
+    minHeight: 54,
+    padding: 12,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
+    gap: 11,
+    ...FLAT_GLOSS.subCard,
+  },
+  drawerIconBox: {
+    width: 34,
+    height: 34,
+    borderRadius: 6,
+    backgroundColor: COLORS.softMint,
+    borderWidth: 1,
+    borderColor: '#BBE3CC',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

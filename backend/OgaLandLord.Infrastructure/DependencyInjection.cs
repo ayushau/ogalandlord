@@ -30,6 +30,8 @@ public static class DependencyInjection
             connString = "Host=localhost;Port=5432;Database=ogalandlord;Username=postgres";
         }
 
+        connString = ApplyConnectionPoolDefaults(connString, configuration);
+
         services.Configure<GoogleSecretManagerOptions>(configuration.GetSection(GoogleSecretManagerOptions.SectionName));
         services.AddSingleton<IGoogleSecretTokenProvider, DefaultGoogleCredentialTokenProvider>();
         services.AddHttpClient<GoogleSecretManagerClient>(c =>
@@ -53,12 +55,28 @@ public static class DependencyInjection
         services.AddScoped<IAppDbContext>(sp => sp.GetRequiredService<OgaLandLordDbContext>());
 
         var redisConn = configuration.GetConnectionString("Redis");
-        if (!string.IsNullOrWhiteSpace(redisConn) && IsRedisEndpointReachable(redisConn))
+        if (!string.IsNullOrWhiteSpace(redisConn))
         {
             services.AddStackExchangeRedisCache(opts =>
             {
-                opts.Configuration = redisConn;
+                var redisOptions = StackExchange.Redis.ConfigurationOptions.Parse(redisConn, ignoreUnknown: true);
+                redisOptions.AbortOnConnectFail = false;
+                redisOptions.ConnectRetry = 2;
+                redisOptions.ConnectTimeout = Math.Min(redisOptions.ConnectTimeout, 500);
+                redisOptions.SyncTimeout = Math.Min(redisOptions.SyncTimeout, 500);
+                redisOptions.AsyncTimeout = Math.Min(redisOptions.AsyncTimeout, 500);
+                opts.ConfigurationOptions = redisOptions;
                 opts.InstanceName = "ogalandlord:";
+            });
+
+            // Shared multiplexer for pub/sub relays (worker → API realtime events, session revocations).
+            services.AddSingleton<StackExchange.Redis.IConnectionMultiplexer>(_ =>
+            {
+                var muxOptions = StackExchange.Redis.ConfigurationOptions.Parse(redisConn, ignoreUnknown: true);
+                muxOptions.AbortOnConnectFail = false;
+                muxOptions.ConnectRetry = 3;
+                muxOptions.ClientName = "ogalandlord-relay";
+                return StackExchange.Redis.ConnectionMultiplexer.Connect(muxOptions);
             });
         }
         else
@@ -71,7 +89,22 @@ public static class DependencyInjection
         services.AddScoped<IEmailService, SmtpTemplatedEmailService>();
         services.AddScoped<IAuditService, AuditAndOutboxService>();
         services.AddScoped<INotificationService, NotificationDispatchService>();
+        services.AddHttpClient<IPushNotificationSender, ExpoPushNotificationSender>(c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(10);
+            c.MaxResponseContentBufferSize = 1024 * 1024;
+        });
+        services.AddHttpClient<ISmsSender, TermiiSmsSender>(c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(10);
+            c.MaxResponseContentBufferSize = 256 * 1024;
+        });
         services.AddScoped<IFileStorageService, GoogleCloudFileStorageService>();
+        services.AddScoped<PaymentEnvironmentResolver>();
+        services.AddHttpClient<PaystackPaymentProvider>(c => c.Timeout = TimeSpan.FromSeconds(30));
+        services.AddHttpClient<FlutterwavePaymentProvider>(c => c.Timeout = TimeSpan.FromSeconds(30));
+        services.AddScoped<IPaymentProvider>(sp => sp.GetRequiredService<PaystackPaymentProvider>());
+        services.AddScoped<IPaymentProvider>(sp => sp.GetRequiredService<FlutterwavePaymentProvider>());
         services.AddHttpClient<IPaymentGatewayService, PaystackFlutterwaveGatewayService>(c =>
         {
             c.Timeout = TimeSpan.FromSeconds(30);
@@ -81,7 +114,7 @@ public static class DependencyInjection
         {
             c.Timeout = TimeSpan.FromSeconds(25);
             c.MaxResponseContentBufferSize = 6 * 1024 * 1024;
-        });
+        }).ConfigurePrimaryHttpMessageHandler(() => LiveConnectorWebScraperService.CreateSafeOutboundSocketsHandler());
 
         services.AddScoped<IPropertyListingConnector, InternalMarketplaceConnector>();
         services.AddScoped<IPropertyListingConnector, AuthorisedPartnerFeedConnector>();
@@ -89,7 +122,7 @@ public static class DependencyInjection
         {
             c.Timeout = TimeSpan.FromSeconds(95);
             c.MaxResponseContentBufferSize = 8 * 1024 * 1024;
-        });
+        }).ConfigurePrimaryHttpMessageHandler(() => LiveConnectorWebScraperService.CreateSafeOutboundSocketsHandler());
 
         services.AddScoped<DeterministicValuationEngine>();
         services.AddScoped<TenancyDomainService>();
@@ -119,22 +152,30 @@ public static class DependencyInjection
         return services;
     }
 
-    private static bool IsRedisEndpointReachable(string redisConfig)
+    /// <summary>
+    /// Applies production-safe Npgsql pool defaults unless the connection string sets them explicitly.
+    /// Size the pool so (API instances + worker instances) x MaxPoolSize stays below Postgres
+    /// max_connections (or the PgBouncer pool) with headroom for admin/migration sessions.
+    /// </summary>
+    internal static string ApplyConnectionPoolDefaults(string connString, IConfiguration configuration)
     {
-        try
-        {
-            string firstPart = redisConfig.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)[0];
-            var hostPort = firstPart.Split(':', 2);
-            string host = hostPort[0];
-            int port = hostPort.Length == 2 && int.TryParse(hostPort[1], out int p) ? p : 6379;
+        var csb = new Npgsql.NpgsqlConnectionStringBuilder(connString);
+        string lowered = connString.ToLowerInvariant();
+        bool Has(params string[] keys) => keys.Any(k => lowered.Contains(k));
 
-            using var tcp = new System.Net.Sockets.TcpClient();
-            var connectTask = tcp.ConnectAsync(host, port);
-            return connectTask.Wait(TimeSpan.FromMilliseconds(200)) && tcp.Connected;
-        }
-        catch
-        {
-            return false;
-        }
+        if (!Has("maximum pool size", "max pool size", "maxpoolsize"))
+            csb.MaxPoolSize = configuration.GetValue("Database:MaxPoolSize", 100);
+        if (!Has("minimum pool size", "min pool size", "minpoolsize"))
+            csb.MinPoolSize = configuration.GetValue("Database:MinPoolSize", 10);
+        if (!Has("timeout=", "timeout ="))
+            csb.Timeout = configuration.GetValue("Database:ConnectTimeoutSeconds", 15);
+        if (!Has("command timeout", "commandtimeout"))
+            csb.CommandTimeout = configuration.GetValue("Database:CommandTimeoutSeconds", 30);
+        if (!Has("keepalive", "keep alive"))
+            csb.KeepAlive = 30;
+        if (!Has("connection idle lifetime", "connectionidlelifetime"))
+            csb.ConnectionIdleLifetime = 120;
+
+        return csb.ConnectionString;
     }
 }

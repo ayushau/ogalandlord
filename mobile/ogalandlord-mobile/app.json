@@ -16,6 +16,10 @@
       "supportsTablet": true,
       "bundleIdentifier": "ng.ogalandlord.mobile",
       "buildNumber": "2.0.0",
+      "associatedDomains": [
+        "applinks:app.ogalandlord.ng",
+        "applinks:api.ogalandlord.ng"
+      ],
       "infoPlist": {
         "NSCameraUsageDescription": "Capture apartment photographs for the 5-Picture Studio, defect evidence, and signed tenancy agreements.",
         "NSPhotoLibraryUsageDescription": "Select property images, maintenance defect photos, and chat image attachments.",
@@ -34,6 +38,41 @@
         "READ_MEDIA_IMAGES",
         "RECORD_AUDIO",
         "POST_NOTIFICATIONS"
+      ],
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "data": [
+            {
+              "scheme": "https",
+              "host": "app.ogalandlord.ng",
+              "pathPrefix": "/payment-callback"
+            },
+            {
+              "scheme": "https",
+              "host": "api.ogalandlord.ng",
+              "pathPrefix": "/api/v1/payments/mobile-return"
+            }
+          ],
+          "category": [
+            "BROWSABLE",
+            "DEFAULT"
+          ]
+        },
+        {
+          "action": "VIEW",
+          "data": [
+            {
+              "scheme": "ogalandlord",
+              "host": "payment-callback"
+            }
+          ],
+          "category": [
+            "BROWSABLE",
+            "DEFAULT"
+          ]
+        }
       ]
     },
     "plugins": [
@@ -45,7 +84,13 @@
           "cameraPermission": "Allow OgaLandLord to take photos of property defects and inspections."
         }
       ],
-      "expo-document-picker"
+      "expo-document-picker",
+      [
+        "expo-notifications",
+        {
+          "color": "#16845B"
+        }
+      ]
     ]
   }
 }

@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Configuration;
 using OgaLandLord.Application.Common;
 using OgaLandLord.Application.Modules.HouseHunting;
 using OgaLandLord.Contracts.Common;
@@ -10,6 +11,7 @@ using OgaLandLord.Contracts.Modules;
 using OgaLandLord.Domain.Common;
 using OgaLandLord.Domain.Modules.Lookups;
 using OgaLandLord.Infrastructure.Secrets;
+using OgaLandLord.Infrastructure.Services;
 
 namespace OgaLandLord.Api.Controllers;
 
@@ -22,6 +24,7 @@ public class LookupsAndLocationsController : ControllerBase
     private readonly IAuditService _audit;
     private readonly IDistributedCache? _cache;
     private readonly ISecretVaultService? _secretVault;
+    private readonly IConfiguration _config;
 
     private static readonly IReadOnlyList<(string Key, string Title, string Description)> SupportedCategories = new[]
     {
@@ -44,13 +47,15 @@ public class LookupsAndLocationsController : ControllerBase
         ICurrentUserContext currentUser,
         IAuditService audit,
         IDistributedCache? cache = null,
-        ISecretVaultService? secretVault = null)
+        ISecretVaultService? secretVault = null,
+        IConfiguration? configuration = null)
     {
         _db = db;
         _currentUser = currentUser;
         _audit = audit;
         _cache = cache;
         _secretVault = secretVault;
+        _config = configuration ?? new ConfigurationBuilder().Build();
     }
 
     public const string BootstrapLookupCacheKey = "lookups:bootstrap:v2";
@@ -92,21 +97,30 @@ public class LookupsAndLocationsController : ControllerBase
     {
         var settings = await GetOrSeedRuntimeSettingsAsync(ct);
         bool isLive = settings.IsLiveMode;
-        bool hasLiveKeys = settings.ActivePaymentProvider.Equals("Flutterwave", StringComparison.OrdinalIgnoreCase)
-            ? HasConfiguredLiveSecret(settings.FlutterwaveLiveSecretKey, GoogleSecretCatalog.FlutterwaveLiveSecretKey)
-            : HasConfiguredLiveSecret(settings.PaystackLiveSecretKey, GoogleSecretCatalog.PaystackLiveSecretKey);
+        var resolver = new PaymentEnvironmentResolver(_config, _secretVault);
+        var pskEnv = resolver.Resolve("Paystack", settings).PublicSummary;
+        var flwEnv = resolver.Resolve("Flutterwave", settings).PublicSummary;
+        var activeEnv = settings.ActivePaymentProvider.Equals("Flutterwave", StringComparison.OrdinalIgnoreCase)
+            ? flwEnv
+            : pskEnv;
 
         return Ok(new ApiEnvelope<object>(true, new
         {
             EnvironmentMode = isLive ? "Live" : "Development",
+            ApplicationPaymentMode = settings.ApplicationPaymentMode, // "TEST" | "LIVE"
             IsLiveMode = isLive,
             DemoLoginsEnabled = !isLive,
             DemoFeaturesEnabled = !isLive,
-            PaymentMode = isLive ? "LiveGateway" : "SandboxSimulator",
+            PaymentMode = "HostedGateway",
             ActivePaymentProvider = settings.ActivePaymentProvider,
-            PaystackPublicKey = isLive ? settings.PaystackLivePublicKey : null,
-            FlutterwavePublicKey = isLive ? settings.FlutterwaveLivePublicKey : null,
-            LivePaymentKeysConfigured = hasLiveKeys,
+            ActualProviderMode = activeEnv.ActualProviderMode,
+            IsFallbackToTest = activeEnv.IsFallbackToTest,
+            FallbackReason = activeEnv.FallbackReason,
+            PaystackActualMode = pskEnv.ActualProviderMode,
+            FlutterwaveActualMode = flwEnv.ActualProviderMode,
+            PaystackPublicKey = pskEnv.ResolvedPublicKey,
+            FlutterwavePublicKey = flwEnv.ResolvedPublicKey,
+            LivePaymentKeysConfigured = activeEnv.HasLiveCredentials,
             PaymentCallbackUrl = settings.PaymentCallbackUrl,
             GooglePlayStoreUrl = settings.GooglePlayStoreUrl,
             AppleAppStoreUrl = settings.AppleAppStoreUrl
@@ -182,7 +196,7 @@ public class LookupsAndLocationsController : ControllerBase
     {
         RequireAdmin();
         var s = await GetOrSeedRuntimeSettingsAsync(ct);
-        return Ok(new ApiEnvelope<object>(true, MapAdminRuntimeDto(s)));
+        return Ok(new ApiEnvelope<object>(true, await MapAdminRuntimeDtoAsync(s, ct)));
     }
 
     [Authorize]
@@ -193,7 +207,8 @@ public class LookupsAndLocationsController : ControllerBase
     {
         RequireAdmin();
         var s = await GetOrSeedRuntimeSettingsAsync(ct, asTracking: true);
-        string targetMode = string.Equals(req.EnvironmentMode?.Trim(), "Live", StringComparison.OrdinalIgnoreCase)
+        string targetMode = string.Equals(req.EnvironmentMode?.Trim(), "Live", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(req.EnvironmentMode?.Trim(), "LIVE", StringComparison.OrdinalIgnoreCase)
             ? "Live"
             : "Development";
 
@@ -201,14 +216,15 @@ public class LookupsAndLocationsController : ControllerBase
         s.UpdatedByUserId = _currentUser.UserId;
 
         _audit.EnqueueAudit("Platform.EnvironmentSwitched", nameof(PlatformRuntimeSettings), s.Id.ToString(), null, _currentUser.UserId,
-            new { summary = $"Switched platform environment mode to {targetMode.ToUpperInvariant()}" });
+            new { summary = $"Switched platform environment mode to {(targetMode == "Live" ? "LIVE" : "TEST")}" });
         await _db.SaveChangesAsync(ct);
         InvalidateRuntimeSettingsCache();
 
-        return Ok(new ApiEnvelope<object>(true, MapAdminRuntimeDto(s),
+        var dto = await MapAdminRuntimeDtoAsync(s, ct);
+        return Ok(new ApiEnvelope<object>(true, dto,
             targetMode == "Live"
-                ? "Platform switched to LIVE mode. All demo logins and sandbox shortcuts are now disabled, and live payment gateway processing is active."
-                : "Platform switched to DEVELOPMENT mode. Demo logins and sandbox payment simulator are enabled."));
+                ? "Platform switched to LIVE payment mode. Demo logins are disabled; provider checkouts use LIVE keys (or safely fall back to TEST checkout with prominent warning if LIVE keys are missing)."
+                : "Platform switched to TEST (Development) mode. Provider checkouts strictly use hosted TEST checkout."));
     }
 
     [Authorize]
@@ -220,17 +236,44 @@ public class LookupsAndLocationsController : ControllerBase
         RequireAdmin();
         var s = await GetOrSeedRuntimeSettingsAsync(ct, asTracking: true);
 
-        s.EnvironmentMode = string.Equals(req.EnvironmentMode?.Trim(), "Live", StringComparison.OrdinalIgnoreCase)
+        s.EnvironmentMode = string.Equals(req.EnvironmentMode?.Trim(), "Live", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(req.EnvironmentMode?.Trim(), "LIVE", StringComparison.OrdinalIgnoreCase)
             ? "Live"
             : "Development";
         s.ActivePaymentProvider = string.Equals(req.ActivePaymentProvider?.Trim(), "Flutterwave", StringComparison.OrdinalIgnoreCase)
             ? "Flutterwave"
             : "Paystack";
 
+        // Validate cross-environment key hygiene before persisting
+        if (!string.IsNullOrWhiteSpace(req.PaystackTestSecretKey) && req.PaystackTestSecretKey.Trim().StartsWith("sk_live_", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Cannot save a LIVE Paystack secret key (sk_live_...) in the Paystack TEST Secret Key field.");
+        if (!string.IsNullOrWhiteSpace(req.PaystackLiveSecretKey) && req.PaystackLiveSecretKey.Trim().StartsWith("sk_test_", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Cannot save a TEST Paystack secret key (sk_test_...) in the Paystack LIVE Secret Key field.");
+        if (!string.IsNullOrWhiteSpace(req.FlutterwaveTestSecretKey) &&
+            req.FlutterwaveTestSecretKey.Trim().StartsWith("FLWSECK-", StringComparison.OrdinalIgnoreCase) &&
+            !req.FlutterwaveTestSecretKey.Contains("TEST", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Cannot save a LIVE Flutterwave secret key in the Flutterwave TEST Secret Key field.");
+        if (!string.IsNullOrWhiteSpace(req.FlutterwaveLiveSecretKey) &&
+            (req.FlutterwaveLiveSecretKey.Trim().StartsWith("FLWSECK_TEST", StringComparison.OrdinalIgnoreCase) ||
+             req.FlutterwaveLiveSecretKey.Contains("_TEST-", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("Cannot save a TEST Flutterwave secret key in the Flutterwave LIVE Secret Key field.");
+
+        if (req.PaystackTestPublicKey is not null)
+            s.PaystackTestPublicKey = string.IsNullOrWhiteSpace(req.PaystackTestPublicKey) ? null : req.PaystackTestPublicKey.Trim();
+        if (!string.IsNullOrWhiteSpace(req.PaystackTestSecretKey) && !req.PaystackTestSecretKey.Contains('•'))
+            s.PaystackTestSecretKey = await VaultOrFallbackSecretAsync(GoogleSecretCatalog.PaystackSecretKey, req.PaystackTestSecretKey.Trim(), ct);
+
         if (req.PaystackLivePublicKey is not null)
             s.PaystackLivePublicKey = string.IsNullOrWhiteSpace(req.PaystackLivePublicKey) ? null : req.PaystackLivePublicKey.Trim();
         if (!string.IsNullOrWhiteSpace(req.PaystackLiveSecretKey) && !req.PaystackLiveSecretKey.Contains('•'))
             s.PaystackLiveSecretKey = await VaultOrFallbackSecretAsync(GoogleSecretCatalog.PaystackLiveSecretKey, req.PaystackLiveSecretKey.Trim(), ct);
+
+        if (req.FlutterwaveTestPublicKey is not null)
+            s.FlutterwaveTestPublicKey = string.IsNullOrWhiteSpace(req.FlutterwaveTestPublicKey) ? null : req.FlutterwaveTestPublicKey.Trim();
+        if (!string.IsNullOrWhiteSpace(req.FlutterwaveTestSecretKey) && !req.FlutterwaveTestSecretKey.Contains('•'))
+            s.FlutterwaveTestSecretKey = await VaultOrFallbackSecretAsync(GoogleSecretCatalog.FlutterwaveSecretKey, req.FlutterwaveTestSecretKey.Trim(), ct);
+        if (!string.IsNullOrWhiteSpace(req.FlutterwaveTestWebhookHash) && !req.FlutterwaveTestWebhookHash.Contains('•'))
+            s.FlutterwaveTestWebhookHash = await VaultOrFallbackSecretAsync(GoogleSecretCatalog.FlutterwaveWebhookHash, req.FlutterwaveTestWebhookHash.Trim(), ct);
 
         if (req.FlutterwaveLivePublicKey is not null)
             s.FlutterwaveLivePublicKey = string.IsNullOrWhiteSpace(req.FlutterwaveLivePublicKey) ? null : req.FlutterwaveLivePublicKey.Trim();
@@ -239,24 +282,28 @@ public class LookupsAndLocationsController : ControllerBase
         if (!string.IsNullOrWhiteSpace(req.FlutterwaveLiveWebhookHash) && !req.FlutterwaveLiveWebhookHash.Contains('•'))
             s.FlutterwaveLiveWebhookHash = await VaultOrFallbackSecretAsync(GoogleSecretCatalog.FlutterwaveLiveWebhookHash, req.FlutterwaveLiveWebhookHash.Trim(), ct);
 
+        if (req.AllowTestPaymentEntitlements.HasValue)
+            s.AllowTestPaymentEntitlements = req.AllowTestPaymentEntitlements.Value;
+
         if (!string.IsNullOrWhiteSpace(req.PaymentCallbackUrl))
-            s.PaymentCallbackUrl = req.PaymentCallbackUrl.Trim();
+            s.PaymentCallbackUrl = ValidateSafeAbsoluteHttpUrl(req.PaymentCallbackUrl, "Payment callback URL");
 
         if (!string.IsNullOrWhiteSpace(req.GooglePlayStoreUrl))
-            s.GooglePlayStoreUrl = req.GooglePlayStoreUrl.Trim();
+            s.GooglePlayStoreUrl = ValidateSafeAbsoluteHttpUrl(req.GooglePlayStoreUrl, "Google Play Store URL");
 
         if (!string.IsNullOrWhiteSpace(req.AppleAppStoreUrl))
-            s.AppleAppStoreUrl = req.AppleAppStoreUrl.Trim();
+            s.AppleAppStoreUrl = ValidateSafeAbsoluteHttpUrl(req.AppleAppStoreUrl, "Apple App Store URL");
 
         s.UpdatedByUserId = _currentUser.UserId;
 
         _audit.EnqueueAudit("Platform.RuntimeSettingsUpdated", nameof(PlatformRuntimeSettings), s.Id.ToString(), null, _currentUser.UserId,
-            new { summary = $"Updated runtime & live payment settings (Mode: {s.EnvironmentMode}, Provider: {s.ActivePaymentProvider})" });
+            new { summary = $"Updated unified payment settings (Mode: {s.ApplicationPaymentMode}, Provider: {s.ActivePaymentProvider})" });
         await _db.SaveChangesAsync(ct);
         InvalidateRuntimeSettingsCache();
 
-        return Ok(new ApiEnvelope<object>(true, MapAdminRuntimeDto(s),
-            $"Saved environment & payment settings (Active Mode: {s.EnvironmentMode})."));
+        var dto = await MapAdminRuntimeDtoAsync(s, ct);
+        return Ok(new ApiEnvelope<object>(true, dto,
+            $"Saved environment & unified payment gateway configuration (Application Mode: {s.ApplicationPaymentMode})."));
     }
 
     [Authorize]
@@ -266,23 +313,12 @@ public class LookupsAndLocationsController : ControllerBase
         CancellationToken ct)
     {
         RequireAdmin();
-        if (string.IsNullOrWhiteSpace(req.GooglePlayStoreUrl) ||
-            !(req.GooglePlayStoreUrl.Trim().StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-              req.GooglePlayStoreUrl.Trim().StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
-        {
-            throw new InvalidOperationException("Please provide a valid http(s) Google Play Store URL.");
-        }
-
-        if (string.IsNullOrWhiteSpace(req.AppleAppStoreUrl) ||
-            !(req.AppleAppStoreUrl.Trim().StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-              req.AppleAppStoreUrl.Trim().StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
-        {
-            throw new InvalidOperationException("Please provide a valid http(s) Apple App Store URL.");
-        }
+        string safePlayUrl = ValidateSafeAbsoluteHttpUrl(req.GooglePlayStoreUrl, "Google Play Store URL");
+        string safeAppleUrl = ValidateSafeAbsoluteHttpUrl(req.AppleAppStoreUrl, "Apple App Store URL");
 
         var s = await GetOrSeedRuntimeSettingsAsync(ct, asTracking: true);
-        s.GooglePlayStoreUrl = req.GooglePlayStoreUrl.Trim();
-        s.AppleAppStoreUrl = req.AppleAppStoreUrl.Trim();
+        s.GooglePlayStoreUrl = safePlayUrl;
+        s.AppleAppStoreUrl = safeAppleUrl;
         s.UpdatedByUserId = _currentUser.UserId;
 
         _audit.EnqueueAudit(
@@ -296,8 +332,25 @@ public class LookupsAndLocationsController : ControllerBase
         await _db.SaveChangesAsync(ct);
         InvalidateRuntimeSettingsCache();
 
-        return Ok(new ApiEnvelope<object>(true, MapAdminRuntimeDto(s),
+        var dto = await MapAdminRuntimeDtoAsync(s, ct);
+        return Ok(new ApiEnvelope<object>(true, dto,
             "Saved Google Play Store and Apple App Store installation links. All outgoing emails now use these URLs."));
+    }
+
+    private static string ValidateSafeAbsoluteHttpUrl(string? rawUrl, string fieldLabel)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl))
+            throw new InvalidOperationException($"Please provide a valid http(s) {fieldLabel}.");
+
+        string trimmed = rawUrl.Trim();
+        if (trimmed.IndexOfAny(['"', '\'', '<', '>', '\r', '\n']) >= 0 ||
+            !Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new InvalidOperationException($"Please provide a valid http(s) {fieldLabel}.");
+        }
+
+        return uri.AbsoluteUri;
     }
 
     private async Task<PlatformRuntimeSettings> GetOrSeedRuntimeSettingsAsync(CancellationToken ct, bool asTracking = false)
@@ -348,38 +401,135 @@ public class LookupsAndLocationsController : ControllerBase
         return !string.IsNullOrWhiteSpace(_secretVault?.GetCachedOrConfiguredSecret(secretId));
     }
 
-    private object MapAdminRuntimeDto(PlatformRuntimeSettings s)
+    private async Task<object> MapAdminRuntimeDtoAsync(PlatformRuntimeSettings s, CancellationToken ct)
     {
-        string? ResolveMasked(string? dbValOrRef, string secretId)
+        string? ResolveMasked(string? dbValOrRef, string secretId, string cfgKey)
         {
             if (!string.IsNullOrWhiteSpace(dbValOrRef))
                 return GoogleSecretManagerVaultService.MaskSecretPreview(dbValOrRef);
-            var fromVault = _secretVault?.GetCachedOrConfiguredSecret(secretId);
+            var fromVault = _secretVault?.GetCachedOrConfiguredSecret(secretId, cfgKey) ?? _config[cfgKey];
             return !string.IsNullOrWhiteSpace(fromVault)
                 ? GoogleSecretManagerVaultService.MaskSecretPreview(fromVault)
                 : null;
         }
 
-        bool hasPsk = HasConfiguredLiveSecret(s.PaystackLiveSecretKey, GoogleSecretCatalog.PaystackLiveSecretKey);
-        bool hasFlw = HasConfiguredLiveSecret(s.FlutterwaveLiveSecretKey, GoogleSecretCatalog.FlutterwaveLiveSecretKey);
-        bool hasFlwHash = HasConfiguredLiveSecret(s.FlutterwaveLiveWebhookHash, GoogleSecretCatalog.FlutterwaveLiveWebhookHash);
+        var resolver = new PaymentEnvironmentResolver(_config, _secretVault);
+        var pskEnv = resolver.Resolve("Paystack", s).PublicSummary;
+        var flwEnv = resolver.Resolve("Flutterwave", s).PublicSummary;
+        var selectedEnv = s.ActivePaymentProvider.Equals("Flutterwave", StringComparison.OrdinalIgnoreCase)
+            ? flwEnv
+            : pskEnv;
+
+        var recentGatewayVerifications = await _db.Payments.AsNoTracking()
+            .Where(p => p.SourceType == PaymentSourceType.GatewayVerified &&
+                        p.Status == PaymentStatus.Verified &&
+                        p.VerifiedAtUtc != null)
+            .OrderByDescending(p => p.VerifiedAtUtc)
+            .Take(20)
+            .Select(p => new
+            {
+                p.Provider,
+                p.PaymentReference,
+                p.ActualProviderMode,
+                p.ApplicationMode,
+                p.Amount,
+                p.Currency,
+                p.VerifiedAtUtc
+            })
+            .ToListAsync(ct);
+
+        var lastOverall = recentGatewayVerifications.FirstOrDefault();
+        var lastPaystack = recentGatewayVerifications.FirstOrDefault(x => string.Equals(x.Provider, "Paystack", StringComparison.OrdinalIgnoreCase));
+        var lastFlutterwave = recentGatewayVerifications.FirstOrDefault(x => string.Equals(x.Provider, "Flutterwave", StringComparison.OrdinalIgnoreCase));
+
+        static object BuildProviderAdminCard(ResolvedPaymentEnvironment env, dynamic? lastVerified)
+        {
+            string configStatus = env.HasLiveCredentials && env.HasTestCredentials
+                ? "Configured (TEST + LIVE)"
+                : env.HasLiveCredentials
+                    ? "LIVE Credentials Only"
+                    : env.HasTestCredentials
+                        ? "TEST Credentials Only"
+                        : "Unconfigured";
+
+            string health = !env.CanProceed
+                ? "Blocked — Missing Credentials"
+                : env.IsFallbackToTest
+                    ? "Degraded — Falling Back to TEST"
+                    : $"Ready ({env.ActualProviderMode} Hosted Checkout)";
+
+            return new
+            {
+                env.Provider,
+                ConfigurationStatus = configStatus,
+                TestCredentialsAvailable = env.HasTestCredentials,
+                LiveCredentialsAvailable = env.HasLiveCredentials,
+                TestWebhookConfigured = env.HasTestWebhookSecret,
+                LiveWebhookConfigured = env.HasLiveWebhookSecret,
+                env.ApplicationMode,
+                ActualEnvironmentSelected = env.ActualProviderMode,
+                env.CanProceed,
+                env.IsFallbackToTest,
+                env.FallbackReason,
+                env.ConfigurationError,
+                HealthStatus = health,
+                LastSuccessfulVerification = lastVerified
+            };
+        }
+
+        bool anyFallbackInLive = s.IsLiveMode && (pskEnv.IsFallbackToTest || flwEnv.IsFallbackToTest);
+        string? fallbackWarning = null;
+        if (anyFallbackInLive)
+        {
+            var fallingProviders = new List<string>();
+            if (pskEnv.IsFallbackToTest) fallingProviders.Add("Paystack");
+            if (flwEnv.IsFallbackToTest) fallingProviders.Add("Flutterwave");
+            fallbackWarning =
+                $"WARNING: Application payment mode is LIVE, but LIVE credentials are missing for {string.Join(" and ", fallingProviders)}. " +
+                "Checkouts for affected provider(s) are automatically falling back to genuine TEST hosted checkout — no real money will be collected until LIVE credentials are configured.";
+        }
 
         return new
         {
             s.Id,
             EnvironmentMode = s.IsLiveMode ? "Live" : "Development",
+            ApplicationPaymentMode = s.ApplicationPaymentMode, // "TEST" | "LIVE"
             IsLiveMode = s.IsLiveMode,
             s.ActivePaymentProvider,
+            ActualEnvironmentSelected = selectedEnv.ActualProviderMode,
+            IsFallbackToTest = selectedEnv.IsFallbackToTest,
+            FallbackReason = selectedEnv.FallbackReason,
+            AnyProviderFallingBackToTest = anyFallbackInLive,
+            FallbackWarningMessage = fallbackWarning,
+            s.AllowTestPaymentEntitlements,
             SecretStorageBackend = _secretVault is { IsEnabled: true } ? "GoogleSecretManager" : "LocalConfiguration",
             SecretManagerProjectId = _secretVault?.ProjectId ?? "oga-landlord-515908",
+
+            // Paystack Masked & Public Config (ZERO raw secrets!)
+            PaystackTestPublicKey = s.PaystackTestPublicKey ?? _config["Payments:PaystackTestPublicKey"],
+            HasPaystackTestSecretKey = pskEnv.HasTestCredentials,
+            MaskedPaystackTestSecretKey = ResolveMasked(s.PaystackTestSecretKey, GoogleSecretCatalog.PaystackSecretKey, "Payments:PaystackSecretKey"),
             s.PaystackLivePublicKey,
-            HasPaystackLiveSecretKey = hasPsk,
-            MaskedPaystackLiveSecretKey = ResolveMasked(s.PaystackLiveSecretKey, GoogleSecretCatalog.PaystackLiveSecretKey),
+            HasPaystackLiveSecretKey = pskEnv.HasLiveCredentials,
+            MaskedPaystackLiveSecretKey = ResolveMasked(s.PaystackLiveSecretKey, GoogleSecretCatalog.PaystackLiveSecretKey, "Payments:PaystackLiveSecretKey"),
+
+            // Flutterwave Masked & Public Config (ZERO raw secrets!)
+            FlutterwaveTestPublicKey = s.FlutterwaveTestPublicKey ?? _config["Payments:FlutterwaveTestPublicKey"],
+            HasFlutterwaveTestSecretKey = flwEnv.HasTestCredentials,
+            MaskedFlutterwaveTestSecretKey = ResolveMasked(s.FlutterwaveTestSecretKey, GoogleSecretCatalog.FlutterwaveSecretKey, "Payments:FlutterwaveSecretKey"),
+            HasFlutterwaveTestWebhookHash = flwEnv.HasTestWebhookSecret,
+            MaskedFlutterwaveTestWebhookHash = ResolveMasked(s.FlutterwaveTestWebhookHash, GoogleSecretCatalog.FlutterwaveWebhookHash, "Payments:FlutterwaveWebhookSecretHash"),
             s.FlutterwaveLivePublicKey,
-            HasFlutterwaveLiveSecretKey = hasFlw,
-            MaskedFlutterwaveLiveSecretKey = ResolveMasked(s.FlutterwaveLiveSecretKey, GoogleSecretCatalog.FlutterwaveLiveSecretKey),
-            HasFlutterwaveWebhookHash = hasFlwHash,
-            MaskedFlutterwaveWebhookHash = ResolveMasked(s.FlutterwaveLiveWebhookHash, GoogleSecretCatalog.FlutterwaveLiveWebhookHash),
+            HasFlutterwaveLiveSecretKey = flwEnv.HasLiveCredentials,
+            MaskedFlutterwaveLiveSecretKey = ResolveMasked(s.FlutterwaveLiveSecretKey, GoogleSecretCatalog.FlutterwaveLiveSecretKey, "Payments:FlutterwaveLiveSecretKey"),
+            HasFlutterwaveWebhookHash = flwEnv.HasLiveWebhookSecret,
+            MaskedFlutterwaveWebhookHash = ResolveMasked(s.FlutterwaveLiveWebhookHash, GoogleSecretCatalog.FlutterwaveLiveWebhookHash, "Payments:FlutterwaveLiveWebhookHash"),
+
+            // Structured Provider Status Cards & Last Verification Telemetry
+            PaystackStatus = BuildProviderAdminCard(pskEnv, lastPaystack),
+            FlutterwaveStatus = BuildProviderAdminCard(flwEnv, lastFlutterwave),
+            LastSuccessfulVerification = lastOverall,
+
             s.PaymentCallbackUrl,
             s.GooglePlayStoreUrl,
             s.AppleAppStoreUrl,
@@ -392,6 +542,7 @@ public class LookupsAndLocationsController : ControllerBase
     // =========================================================================
 
     [AllowAnonymous]
+    [Microsoft.AspNetCore.OutputCaching.OutputCache(PolicyName = OgaLandLord.Api.Infrastructure.PublicCachePolicies.PublicReference)]
     [HttpGet("lookups/bootstrap")]
     public async Task<IActionResult> GetLookupBootstrap(CancellationToken ct)
     {
@@ -525,6 +676,7 @@ public class LookupsAndLocationsController : ControllerBase
     }
 
     [AllowAnonymous]
+    [Microsoft.AspNetCore.OutputCaching.OutputCache(PolicyName = OgaLandLord.Api.Infrastructure.PublicCachePolicies.PublicReference)]
     [HttpGet("lookups/states")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetActiveStates([FromQuery] bool includeLgas = false, CancellationToken ct = default)
     {
@@ -571,6 +723,7 @@ public class LookupsAndLocationsController : ControllerBase
     }
 
     [AllowAnonymous]
+    [Microsoft.AspNetCore.OutputCaching.OutputCache(PolicyName = OgaLandLord.Api.Infrastructure.PublicCachePolicies.PublicReference)]
     [HttpGet("lookups/states/{stateKey}/lgas")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetLgasForState(string stateKey, CancellationToken ct)
     {
@@ -1120,6 +1273,7 @@ public class LookupsAndLocationsController : ControllerBase
     // =========================================================================
 
     [AllowAnonymous]
+    [Microsoft.AspNetCore.OutputCaching.OutputCache(PolicyName = OgaLandLord.Api.Infrastructure.PublicCachePolicies.PublicReference)]
     [HttpGet("lookups/states/{stateKey}/neighbourhoods")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetNeighbourhoodsForState(string stateKey, CancellationToken ct)
     {

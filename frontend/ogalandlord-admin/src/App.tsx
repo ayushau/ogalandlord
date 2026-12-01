@@ -121,7 +121,8 @@ const AiUsageReportSetup = withAdminSuspense(
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5088/api/v1';
 
 async function adminFetch<T = any>(path: string, options: RequestInit = {}): Promise<T> {
-  const token = localStorage.getItem('ogl_admin_token');
+  const token =
+    sessionStorage.getItem('ogl_admin_token') || localStorage.getItem('ogl_admin_token');
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(options.headers as Record<string, string>),
@@ -133,6 +134,14 @@ async function adminFetch<T = any>(path: string, options: RequestInit = {}): Pro
     res = await fetch(`${API_BASE}${path}`, { ...options, headers });
   } catch (networkErr) {
     throw new Error(formatErrorMessage(networkErr));
+  }
+
+  if (res.status === 401 && !path.startsWith('/auth/login')) {
+    sessionStorage.removeItem('ogl_admin_token');
+    sessionStorage.removeItem('ogl_admin_user');
+    localStorage.removeItem('ogl_admin_token');
+    localStorage.removeItem('ogl_admin_user');
+    window.dispatchEvent(new Event('ogl:admin-unauthorized'));
   }
 
   const json = await res.json().catch(() => null);
@@ -330,14 +339,25 @@ const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
 ];
 
 export const App: React.FC = () => {
-  const [token, setToken] = useState<string | null>(localStorage.getItem('ogl_admin_token'));
+  const [token, setToken] = useState<string | null>(
+    () => sessionStorage.getItem('ogl_admin_token') || localStorage.getItem('ogl_admin_token')
+  );
   const [runtimeMode, setRuntimeMode] = useState<'Development' | 'Live'>('Development');
-  const [email, setEmail] = useState('abiola.sheikh+1@gmail.com');
-  const [password, setPassword] = useState('password');
-  const [mfaCode, setMfaCode] = useState('123456');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginLoading, setLoginLoading] = useState(false);
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setAdminUser(null);
+      setToken(null);
+    };
+    window.addEventListener('ogl:admin-unauthorized', onUnauthorized);
+    return () => window.removeEventListener('ogl:admin-unauthorized', onUnauthorized);
+  }, []);
 
   useEffect(() => {
     adminFetch<any>('/system/runtime-mode')
@@ -370,7 +390,8 @@ export const App: React.FC = () => {
     email?: string;
   } | null>(() => {
     try {
-      const cached = localStorage.getItem('ogl_admin_user');
+      const cached =
+        sessionStorage.getItem('ogl_admin_user') || localStorage.getItem('ogl_admin_user');
       return cached ? JSON.parse(cached) : null;
     } catch {
       return null;
@@ -506,7 +527,7 @@ export const App: React.FC = () => {
     totalPages: 1,
   });
 
-  const loadLandlords = async (page = 1, pageSize = 1000) => {
+  const loadLandlords = async (page = 1, pageSize = 50) => {
     const q = new URLSearchParams({
       page: String(page),
       pageSize: String(pageSize),
@@ -515,7 +536,7 @@ export const App: React.FC = () => {
     setLandlordsData(res);
   };
 
-  const loadTenants = async (page = 1, pageSize = 1000) => {
+  const loadTenants = async (page = 1, pageSize = 50) => {
     const q = new URLSearchParams({
       page: String(page),
       pageSize: String(pageSize),
@@ -524,7 +545,7 @@ export const App: React.FC = () => {
     setTenantsData(res);
   };
 
-  const loadProperties = async (page = 1, pageSize = 1000) => {
+  const loadProperties = async (page = 1, pageSize = 50) => {
     const q = new URLSearchParams({
       page: String(page),
       pageSize: String(pageSize),
@@ -533,7 +554,7 @@ export const App: React.FC = () => {
     setPropsData(res);
   };
 
-  const loadApartments = async (page = 1, pageSize = 1000) => {
+  const loadApartments = async (page = 1, pageSize = 50) => {
     const q = new URLSearchParams({
       page: String(page),
       pageSize: String(pageSize),
@@ -542,7 +563,7 @@ export const App: React.FC = () => {
     setAptsData(res);
   };
 
-  const loadFinancialReport = async (page = 1, pageSize = 1000) => {
+  const loadFinancialReport = async (page = 1, pageSize = 50) => {
     const q = new URLSearchParams({
       page: String(page),
       pageSize: String(pageSize),
@@ -551,14 +572,14 @@ export const App: React.FC = () => {
     setFinReport(res);
   };
 
-  const loadModeration = async (page = 1, pageSize = 1000) => {
+  const loadModeration = async (page = 1, pageSize = 50) => {
     const res = await adminFetch(
       `/admin/listings/moderation?page=${page}&pageSize=${pageSize}`
     );
     setModeration(res);
   };
 
-  const loadOrgSubscriptions = async (page = 1, pageSize = 1000) => {
+  const loadOrgSubscriptions = async (page = 1, pageSize = 50) => {
     const res = await adminFetch(
       `/admin/subscriptions/organisations?page=${page}&pageSize=${pageSize}`
     );
@@ -610,13 +631,13 @@ export const App: React.FC = () => {
         adminFetch<any>('/subscriptions/feature-catalog').catch(() => ({ landlord: [], tenant: [] })),
         adminFetch<any[]>('/lookups/states').catch(() => []),
         adminFetch('/admin/ai-usage'),
-        adminFetch('/admin/audit-logs?limit=1000'),
+        adminFetch('/admin/audit-logs?limit=200'),
         adminFetch<any>('/ai-credits/config').catch(() => ({ pricePerCreditNgn: 50, minCreditPurchase: 10 })),
         adminFetch<any>('/auth/me').catch(() => null),
       ]);
       if (me) {
         setAdminUser(me);
-        localStorage.setItem('ogl_admin_user', JSON.stringify(me));
+        sessionStorage.setItem('ogl_admin_user', JSON.stringify(me));
       }
       if (creditCfg?.pricePerCreditNgn) setAdminCreditPriceNgn(Number(creditCfg.pricePerCreditNgn));
       if (creditCfg?.minCreditPurchase) setAdminMinCreditPurchase(Number(creditCfg.minCreditPurchase));
@@ -636,13 +657,13 @@ export const App: React.FC = () => {
       setAuditData(aud || { auditLogs: [], securityEvents: [], outboxMessages: [] });
 
       await Promise.all([
-        loadLandlords(1, 1000),
-        loadTenants(1, 1000),
-        loadProperties(1, 1000),
-        loadApartments(1, 1000),
-        loadFinancialReport(1, 1000),
-        loadModeration(1, 1000),
-        loadOrgSubscriptions(1, 1000),
+        loadLandlords(1, 50),
+        loadTenants(1, 50),
+        loadProperties(1, 50),
+        loadApartments(1, 50),
+        loadFinancialReport(1, 50),
+        loadModeration(1, 50),
+        loadOrgSubscriptions(1, 50),
       ]);
     } catch (err: any) {
       setBanner(err.message);
@@ -662,13 +683,20 @@ export const App: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({ emailOrPhone: email, password, mfaCode, platform: 'admin-web' }),
       });
-      if (!res.user?.globalRoles?.includes('PlatformAdministrator')) {
-        throw new Error('Privileged PlatformAdministrator role is required for this console.');
+      if (
+        !res.user?.globalRoles?.includes('PlatformAdministrator') &&
+        !res.user?.globalRoles?.includes('SupportAdministrator')
+      ) {
+        throw new Error(
+          'Privileged PlatformAdministrator or SupportAdministrator role is required for this console.'
+        );
       }
-      localStorage.setItem('ogl_admin_token', res.accessToken);
+      sessionStorage.setItem('ogl_admin_token', res.accessToken);
+      localStorage.removeItem('ogl_admin_token');
       if (res.user) {
         setAdminUser(res.user);
-        localStorage.setItem('ogl_admin_user', JSON.stringify(res.user));
+        sessionStorage.setItem('ogl_admin_user', JSON.stringify(res.user));
+        localStorage.removeItem('ogl_admin_user');
       }
       setToken(res.accessToken);
     } catch (err: any) {
@@ -983,8 +1011,8 @@ export const App: React.FC = () => {
                     </ActionButton>
                   </form>
 
-                  {/* Seeded Executive Test Account Quick-Fill (Development Mode Only) */}
-                  {runtimeMode !== 'Live' && (
+                  {/* Seeded Executive Test Account Quick-Fill (Local Dev Server Only — Stripped in Prod Builds) */}
+                  {import.meta.env.DEV && runtimeMode !== 'Live' && (
                     <div className="pt-4 border-t border-[#E2E7E4]">
                       <div className="rounded-2xl bg-[#F6F7F3] border border-[#E2E7E4] p-3.5 flex items-center justify-between gap-3">
                         <div className="text-[11px] leading-relaxed text-[#4A5550]">
@@ -1241,6 +1269,9 @@ export const App: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setProfileMenuOpen(false);
+                        adminFetch('/auth/logout', { method: 'POST' }).catch(() => {});
+                        sessionStorage.removeItem('ogl_admin_token');
+                        sessionStorage.removeItem('ogl_admin_user');
                         localStorage.removeItem('ogl_admin_token');
                         localStorage.removeItem('ogl_admin_user');
                         setAdminUser(null);
@@ -2595,14 +2626,19 @@ export const App: React.FC = () => {
 
             <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white rounded-2xl border border-[#E2E7E4] p-5">
-                <div className="text-xs text-[#65716B]">Total Platform Direct Revenue</div>
+                <div className="text-xs text-[#65716B]">Total Platform Direct Revenue (LIVE Only)</div>
                 <div className="text-2xl font-extrabold text-[#16845B] mt-1">
                   {formatNaira(finReport.summary.totalPlatformRevenue)}
                 </div>
                 <div className="text-[11px] text-[#65716B] mt-1">
-                  SaaS: {formatNaira(finReport.summary.landlordSaaSRevenue)} · HH:{' '}
+                  SaaS: {formatNaira(finReport.summary.landlordSaaSRevenue)} · AI Credits:{' '}
                   {formatNaira(finReport.summary.uniformHouseHuntingRevenue)}
                 </div>
+                {Number(finReport.summary.testTransactionsCountExcluded || 0) > 0 && (
+                  <div className="text-[10.5px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-0.5 mt-1.5 inline-block">
+                    TEST Excluded: {formatNaira(finReport.summary.testTransactionsVolumeExcluded)} ({finReport.summary.testTransactionsCountExcluded} test tx)
+                  </div>
+                )}
               </div>
               <div className="bg-white rounded-2xl border border-[#E2E7E4] p-5">
                 <div className="text-xs text-[#65716B]">Facilitated Rental Payments</div>
@@ -2662,6 +2698,12 @@ export const App: React.FC = () => {
                   getValue: (tx: any) => tx.provider,
                 },
                 {
+                  key: 'actualProviderMode',
+                  label: 'Payment Environment',
+                  placeholder: 'All Environments (LIVE & TEST)',
+                  getValue: (tx: any) => tx.actualProviderMode || 'TEST',
+                },
+                {
                   key: 'statusLabel',
                   label: 'Transaction Status',
                   placeholder: 'All Statuses',
@@ -2693,9 +2735,21 @@ export const App: React.FC = () => {
                   searchText: (tx: any) => `${tx.purposeLabel} ${tx.sourceType} ${tx.provider}`,
                   render: (tx: any) => (
                     <div>
-                      <div className="font-semibold">{tx.purposeLabel}</div>
+                      <div className="font-semibold flex items-center gap-1.5 flex-wrap">
+                        <span>{tx.purposeLabel}</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${
+                            tx.actualProviderMode === 'LIVE'
+                              ? 'bg-[#E9F6EE] text-[#075B3D]'
+                              : 'bg-amber-100 text-amber-900 border border-amber-300'
+                          }`}
+                        >
+                          {tx.actualProviderMode === 'LIVE' ? 'LIVE' : 'TEST'}
+                        </span>
+                      </div>
                       <div className="text-[11px] text-[#65716B]">
                         {tx.sourceType} ({tx.provider})
+                        {tx.isFallbackToTest ? ' · Fallback to TEST' : ''}
                       </div>
                     </div>
                   ),

@@ -177,9 +177,11 @@ public static class AuditLogHumaniser
             "Maintenance.Submitted" => ("Maintenance", detail is not null
                 ? $"Submitted a maintenance request ({detail})"
                 : "Submitted a new apartment maintenance request"),
-            "Maintenance.Assigned" => ("Maintenance", "Assigned a technician to handle a maintenance request"),
-            "Maintenance.InProgress" => ("Maintenance", "Technician started repair work on site"),
-            "Maintenance.Resolved" => ("Maintenance", "Marked maintenance repair as completed"),
+            "Maintenance.InitiatedByLandlord" => ("Maintenance", detail ?? "Landlord initiated an apartment repair work order"),
+            "Maintenance.Assigned" => ("Maintenance", detail ?? "Assigned a technician to handle a maintenance request"),
+            "Maintenance.InProgress" => ("Maintenance", detail ?? "Technician started repair work on site"),
+            "Maintenance.Resolved" => ("Maintenance", detail ?? "Marked maintenance repair as completed"),
+            "Maintenance.CostUpdated" => ("Maintenance", detail ?? "Edited total amount spent on completed repair"),
             "Maintenance.TenantFeedback" => ("Maintenance", "Tenant reviewed and updated maintenance completion status"),
 
             "Listing.Published" => ("Marketplace", "Published apartment listing to the marketplace"),

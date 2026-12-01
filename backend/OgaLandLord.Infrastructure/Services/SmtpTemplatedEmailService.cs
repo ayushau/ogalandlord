@@ -182,7 +182,7 @@ public class SmtpTemplatedEmailService : IEmailService
             ? File.ReadAllText(candidatePath, Encoding.UTF8)
             : "<html><body><h1>{{Title}}</h1><p>{{Body}}</p></body></html>";
 
-        string webBaseUrl = (_config["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173").TrimEnd('/');
+        string webBaseUrl = (_config["Frontend:WebBaseUrl"] ?? "https://app.ogalandlord.ng").TrimEnd('/');
         string dbPlayUrl = string.Empty;
         string dbAppleUrl = string.Empty;
         if (_db is not null && (!tokens.ContainsKey("GooglePlayStoreUrl") || !tokens.ContainsKey("AppleAppStoreUrl")))
@@ -224,22 +224,52 @@ public class SmtpTemplatedEmailService : IEmailService
 
         foreach (var kv in merged)
         {
-            bool isRawUrlKey = string.Equals(kv.Key, "ActionUrl", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(kv.Key, "AcceptInvitationUrl", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(kv.Key, "AgreementUrl", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(kv.Key, "GooglePlayStoreUrl", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(kv.Key, "AppleAppStoreUrl", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(kv.Key, "AndroidMascotSrc", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(kv.Key, "AppleLogoSrc", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(kv.Key, "SignUpUrl", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(kv.Key, "SignInUrl", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(kv.Key, "ActivateInvitationUrl", StringComparison.OrdinalIgnoreCase);
-            string safeVal = isRawUrlKey
-                ? kv.Value
+            bool isUrlOrAssetKey = string.Equals(kv.Key, "ActionUrl", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(kv.Key, "AcceptInvitationUrl", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(kv.Key, "AgreementUrl", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(kv.Key, "GooglePlayStoreUrl", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(kv.Key, "AppleAppStoreUrl", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(kv.Key, "AndroidMascotSrc", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(kv.Key, "AppleLogoSrc", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(kv.Key, "SignUpUrl", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(kv.Key, "SignInUrl", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(kv.Key, "ActivateInvitationUrl", StringComparison.OrdinalIgnoreCase);
+
+            string safeVal = isUrlOrAssetKey
+                ? SanitiseAndEncodeTemplateUrl(kv.Value, webBaseUrl)
                 : WebUtility.HtmlEncode(kv.Value);
             html = html.Replace($"{{{{{kv.Key}}}}}", safeVal, StringComparison.OrdinalIgnoreCase);
         }
 
         return html;
+    }
+
+    private static string SanitiseAndEncodeTemplateUrl(string? rawValue, string fallbackBaseUrl)
+    {
+        static string EscapeHtmlAttrChars(string s) =>
+            s.Replace("\"", "%22")
+             .Replace("'", "%27")
+             .Replace("<", "%3C")
+             .Replace(">", "%3E")
+             .Replace("\r", string.Empty)
+             .Replace("\n", string.Empty);
+
+        if (string.IsNullOrWhiteSpace(rawValue))
+            return EscapeHtmlAttrChars(fallbackBaseUrl);
+
+        string trimmed = rawValue.Trim();
+        if (trimmed.StartsWith("cid:", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("data:image/png;base64,", StringComparison.OrdinalIgnoreCase))
+        {
+            return EscapeHtmlAttrChars(trimmed);
+        }
+
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var parsed) &&
+            (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps))
+        {
+            return EscapeHtmlAttrChars(trimmed);
+        }
+
+        return EscapeHtmlAttrChars(fallbackBaseUrl);
     }
 }

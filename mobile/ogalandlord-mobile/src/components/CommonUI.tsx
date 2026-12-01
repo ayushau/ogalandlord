@@ -5,14 +5,14 @@ import {
   View,
   Text,
   TouchableOpacity,
-  Modal,
   ScrollView,
   StyleSheet,
   Platform,
   Image,
   Linking,
 } from 'react-native';
-import { COLORS, formatShortDate } from '../theme/colors';
+import { Feather } from '@expo/vector-icons';
+import { COLORS, FLAT_GLOSS, formatShortDate } from '../theme/colors';
 import { NIGERIA_STATES, formatStateLabel } from '../constants/nigeriaStates';
 
 export interface MobileStagedAttachment {
@@ -61,7 +61,7 @@ export const BrandTopBar: React.FC<{
           accessibilityLabel="Unread notifications"
           activeOpacity={0.8}
         >
-          <Text style={styles.bellIconText}>🔔</Text>
+          <Feather name="bell" size={17} color={COLORS.white} />
           {unreadNotificationsCount > 0 && (
             <View style={styles.unreadBadge}>
               <Text style={styles.unreadBadgeText}>
@@ -91,70 +91,80 @@ export const UnreadNotificationsModal: React.FC<{
   onSelectNotification: (n: any) => void;
   onMarkAllRead: () => void;
 }> = ({ visible, notifications, onClose, onSelectNotification, onMarkAllRead }) => {
-  // Strictly show ONLY unread notifications under notification icon
+  if (!visible) return null;
   const unreadItems = (notifications || []).filter((n) => !n.isRead);
 
   return (
-    <Modal
-      visible={visible}
-      animationType="slide"
-      transparent
-      onRequestClose={onClose}
-    >
-      <View style={styles.modalBackdrop}>
-        <View style={styles.modalSheet}>
-          <View style={styles.modalHeader}>
-            <View>
-              <Text style={styles.modalTitle}>Unread Notifications</Text>
-              <Text style={styles.modalSubtitle}>
-                {unreadItems.length === 0
-                  ? 'You are all caught up'
-                  : `${unreadItems.length} unread alert${unreadItems.length === 1 ? '' : 's'}`}
-              </Text>
-            </View>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              {unreadItems.length > 0 && (
-                <TouchableOpacity onPress={onMarkAllRead} style={styles.markReadBtn}>
-                  <Text style={styles.markReadBtnText}>Mark all read</Text>
-                </TouchableOpacity>
-              )}
-              <TouchableOpacity onPress={onClose} style={styles.closeBtn}>
-                <Text style={styles.closeBtnText}>✕</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
+    <View style={{ gap: 12 }}>
+      <View
+        style={{
+          padding: 12,
+          gap: 8,
+          ...FLAT_GLOSS.card,
+        }}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <TouchableOpacity
+            onPress={onClose}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              ...FLAT_GLOSS.secondaryButton,
+            }}
+          >
+            <Feather name="arrow-left" size={14} color={COLORS.deepGreen} />
+            <Text style={{ fontWeight: '700', fontSize: 13, color: COLORS.deepGreen }}>Back</Text>
+          </TouchableOpacity>
 
-          <ScrollView style={{ maxHeight: 420 }} contentContainerStyle={{ gap: 10, paddingVertical: 8 }}>
-            {unreadItems.length === 0 ? (
-              <View style={styles.emptyBox}>
-                <Text style={styles.emptyTitle}>No Unread Notifications</Text>
-                <Text style={styles.emptyDesc}>
-                  Read notifications and opened chats are automatically cleared from this tray.
-                </Text>
-              </View>
-            ) : (
-              unreadItems.map((n) => (
-                <TouchableOpacity
-                  key={n.id}
-                  onPress={() => onSelectNotification(n)}
-                  style={styles.notifCard}
-                  activeOpacity={0.85}
-                >
-                  <View style={styles.notifDot} />
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.notifTitle}>{n.title || 'Platform Update'}</Text>
-                    <Text style={styles.notifBody} numberOfLines={3}>
-                      {n.body || n.message || ''}
-                    </Text>
-                    <Text style={styles.notifMeta}>{formatShortDate(n.createdAtUtc)}</Text>
-                  </View>
-                </TouchableOpacity>
-              ))
-            )}
-          </ScrollView>
+          {unreadItems.length > 0 && (
+            <TouchableOpacity onPress={onMarkAllRead} style={styles.markReadBtn}>
+              <Text style={styles.markReadBtnText}>Mark all read</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+
+        <View>
+          <Text style={styles.modalTitle}>Unread Notifications</Text>
+          <Text style={styles.modalSubtitle}>
+            {unreadItems.length === 0
+              ? 'You are all caught up'
+              : `${unreadItems.length} unread alert${unreadItems.length === 1 ? '' : 's'}`}
+          </Text>
         </View>
       </View>
-    </Modal>
+
+      <View style={{ gap: 10 }}>
+        {unreadItems.length === 0 ? (
+          <View style={styles.emptyBox}>
+            <Text style={styles.emptyTitle}>No Unread Notifications</Text>
+            <Text style={styles.emptyDesc}>
+              Read notifications and opened chats are automatically cleared from this screen.
+            </Text>
+          </View>
+        ) : (
+          unreadItems.map((n) => (
+            <TouchableOpacity
+              key={n.id}
+              onPress={() => onSelectNotification(n)}
+              style={styles.notifCard}
+              activeOpacity={0.85}
+            >
+              <View style={styles.notifDot} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.notifTitle}>{n.title || 'Platform Update'}</Text>
+                <Text style={styles.notifBody}>
+                  {n.body || n.message || ''}
+                </Text>
+                <Text style={styles.notifMeta}>{formatShortDate(n.createdAtUtc)}</Text>
+              </View>
+            </TouchableOpacity>
+          ))
+        )}
+      </View>
+    </View>
   );
 };
 
@@ -180,73 +190,67 @@ export const StateSelectorDropdown: React.FC<{
       : 'Select State';
 
   return (
-    <>
+    <View style={{ gap: 6 }}>
       <TouchableOpacity
-        onPress={() => setOpen(true)}
+        onPress={() => setOpen((prev) => !prev)}
         style={[styles.stateSelectorBtn, compact && styles.stateSelectorCompact]}
         activeOpacity={0.8}
       >
-        <Text style={styles.statePinIcon}>📍</Text>
-        <Text style={styles.stateSelectorText} numberOfLines={1}>
+        <Feather name="map-pin" size={13} color={COLORS.deepGreen} />
+        <Text style={styles.stateSelectorText}>
           {displayLabel}
         </Text>
-        <Text style={styles.stateChevron}>▾</Text>
+        <Feather name={open ? 'chevron-up' : 'chevron-down'} size={13} color={COLORS.slate} />
       </TouchableOpacity>
 
-      <Modal visible={open} animationType="slide" transparent onRequestClose={() => setOpen(false)}>
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.modalHeader}>
-              <View>
-                <Text style={styles.modalTitle}>Select Nigerian State</Text>
-                <Text style={styles.modalSubtitle}>
-                  Lock property search &amp; results strictly to your chosen state
+      {open ? (
+        <View
+          style={{
+            padding: 10,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: COLORS.emerald,
+            backgroundColor: COLORS.white,
+          }}
+        >
+          <ScrollView nestedScrollEnabled style={{ maxHeight: 220 }} contentContainerStyle={{ gap: 5 }}>
+            {allowAllStates && (
+              <TouchableOpacity
+                onPress={() => {
+                  onChange('');
+                  setOpen(false);
+                }}
+                style={[styles.stateOptionRow, value === '' && styles.stateOptionActive]}
+              >
+                <Text style={[styles.stateOptionText, value === '' && styles.stateOptionTextActive]}>
+                  {allStatesLabel}
                 </Text>
-              </View>
-              <TouchableOpacity onPress={() => setOpen(false)} style={styles.closeBtn}>
-                <Text style={styles.closeBtnText}>✕</Text>
+                {value === '' && <Feather name="check" size={14} color={COLORS.deepGreen} />}
               </TouchableOpacity>
-            </View>
+            )}
 
-            <ScrollView style={{ maxHeight: 420 }} contentContainerStyle={{ gap: 6, paddingVertical: 6 }}>
-              {allowAllStates && (
+            {NIGERIA_STATES.map((st) => {
+              const active = value === st;
+              return (
                 <TouchableOpacity
+                  key={st}
                   onPress={() => {
-                    onChange('');
+                    onChange(st);
                     setOpen(false);
                   }}
-                  style={[styles.stateOptionRow, value === '' && styles.stateOptionActive]}
+                  style={[styles.stateOptionRow, active && styles.stateOptionActive]}
                 >
-                  <Text style={[styles.stateOptionText, value === '' && styles.stateOptionTextActive]}>
-                    {allStatesLabel}
+                  <Text style={[styles.stateOptionText, active && styles.stateOptionTextActive]}>
+                    {formatStateLabel(st)}
                   </Text>
-                  {value === '' && <Text style={styles.checkMark}>✓</Text>}
+                  {active && <Feather name="check" size={14} color={COLORS.deepGreen} />}
                 </TouchableOpacity>
-              )}
-
-              {NIGERIA_STATES.map((st) => {
-                const active = value === st;
-                return (
-                  <TouchableOpacity
-                    key={st}
-                    onPress={() => {
-                      onChange(st);
-                      setOpen(false);
-                    }}
-                    style={[styles.stateOptionRow, active && styles.stateOptionActive]}
-                  >
-                    <Text style={[styles.stateOptionText, active && styles.stateOptionTextActive]}>
-                      {formatStateLabel(st)}
-                    </Text>
-                    {active && <Text style={styles.checkMark}>✓</Text>}
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-          </View>
+              );
+            })}
+          </ScrollView>
         </View>
-      </Modal>
-    </>
+      ) : null}
+    </View>
   );
 };
 
@@ -403,8 +407,20 @@ export const TypingIndicatorRow: React.FC<{
 
 export const openExternalUrlSafely = async (url?: string | null) => {
   if (!url) return;
+  const trimmed = url.trim();
+  const lower = trimmed.toLowerCase();
+  const isAllowedScheme =
+    lower.startsWith('https://') ||
+    lower.startsWith('mailto:') ||
+    lower.startsWith('tel:') ||
+    (__DEV__ &&
+      (lower.startsWith('http://localhost') ||
+        lower.startsWith('http://127.0.0.1') ||
+        lower.startsWith('http://10.0.2.2')));
+
+  if (!isAllowedScheme) return;
   try {
-    await Linking.openURL(url);
+    await Linking.openURL(trimmed);
   } catch {
     // ignore
   }
@@ -559,10 +575,9 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   markReadBtn: {
-    backgroundColor: COLORS.softMint,
     paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: 999,
+    ...FLAT_GLOSS.pillActive,
   },
   markReadBtnText: {
     color: COLORS.forest,
@@ -603,9 +618,8 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: 10,
     padding: 12,
-    borderRadius: 14,
+    ...FLAT_GLOSS.subCard,
     backgroundColor: COLORS.softMint,
-    borderWidth: 1,
     borderColor: COLORS.lightMint,
   },
   notifDot: {
@@ -634,12 +648,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: COLORS.white,
-    borderWidth: 1,
-    borderColor: COLORS.inputBorder,
-    borderRadius: 12,
     paddingHorizontal: 10,
     paddingVertical: 7,
+    ...FLAT_GLOSS.secondaryButton,
   },
   stateSelectorCompact: {
     paddingHorizontal: 8,
@@ -653,7 +664,7 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     color: COLORS.forest,
-    maxWidth: 170,
+    flexShrink: 1,
   },
   stateChevron: {
     fontSize: 11,

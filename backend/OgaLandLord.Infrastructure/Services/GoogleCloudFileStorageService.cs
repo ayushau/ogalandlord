@@ -1,4 +1,9 @@
+using System.Collections.Concurrent;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 using Google.Apis.Auth.OAuth2;
 using Google.Cloud.Storage.V1;
 using Microsoft.EntityFrameworkCore;
@@ -13,18 +18,22 @@ namespace OgaLandLord.Infrastructure.Services;
 
 public class GoogleCloudFileStorageService : IFileStorageService
 {
-    private static readonly HashSet<string> AllowedContentTypes = new(StringComparer.OrdinalIgnoreCase)
+    private const long MaxUploadSizeBytes = 50L * 1024 * 1024;
+    private static readonly ConcurrentDictionary<string, (StorageClient Client, UrlSigner Signer)> CachedGcsClients = new(StringComparer.Ordinal);
+    private static readonly Regex SafeCategoryRegex = new(@"^[a-z0-9][a-z0-9/_-]{0,80}$", RegexOptions.Compiled);
+
+    private static readonly Dictionary<string, string[]> AllowedMimeToExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        "image/jpeg",
-        "image/png",
-        "image/webp",
-        "image/gif",
-        "application/pdf",
-        "video/mp4",
-        "text/csv",
-        "text/plain",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ["image/jpeg"] = [".jpg", ".jpeg"],
+        ["image/png"] = [".png"],
+        ["image/webp"] = [".webp"],
+        ["image/gif"] = [".gif"],
+        ["application/pdf"] = [".pdf"],
+        ["video/mp4"] = [".mp4"],
+        ["text/csv"] = [".csv"],
+        ["text/plain"] = [".txt"],
+        ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"] = [".docx"],
+        ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"] = [".xlsx"]
     };
 
     private static readonly HashSet<string> AllowedExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -33,7 +42,7 @@ public class GoogleCloudFileStorageService : IFileStorageService
         ".pdf", ".mp4", ".csv", ".txt", ".docx", ".xlsx"
     };
 
-    private static string SanitiseUploadFileName(string fileName)
+    private static string SanitiseUploadFileName(string fileName, string contentType)
     {
         string baseName = Path.GetFileName(fileName ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(baseName))
@@ -43,8 +52,22 @@ public class GoogleCloudFileStorageService : IFileStorageService
         if (string.IsNullOrWhiteSpace(ext) || !AllowedExtensions.Contains(ext))
             throw new InvalidOperationException($"Unsupported or disallowed file extension '{ext}'.");
 
-        string cleaned = System.Text.RegularExpressions.Regex.Replace(baseName, @"[^A-Za-z0-9._-]", "-");
-        return cleaned.Length > 120 ? $"{cleaned[..100]}{ext.ToLowerInvariant()}" : cleaned;
+        string normCt = (contentType ?? string.Empty).Trim().ToLowerInvariant();
+        if (!AllowedMimeToExtensions.TryGetValue(normCt, out var validExts) ||
+            !validExts.Any(e => string.Equals(e, ext, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new InvalidOperationException(
+                $"File extension '{ext}' does not match declared MIME content type '{contentType}'.");
+        }
+
+        string stem = Path.GetFileNameWithoutExtension(baseName);
+        string cleanedStem = Regex.Replace(stem, @"[^A-Za-z0-9._-]", "-").Trim('-', '.');
+        if (string.IsNullOrWhiteSpace(cleanedStem))
+            cleanedStem = "document";
+        if (cleanedStem.Length > 96)
+            cleanedStem = cleanedStem[..96];
+
+        return $"{cleanedStem}{ext.ToLowerInvariant()}";
     }
 
     private static void ValidateFileSignatureMagicBytes(ReadOnlySpan<byte> bytes, string contentType, string safeName)
@@ -52,45 +75,51 @@ public class GoogleCloudFileStorageService : IFileStorageService
         if (bytes.Length == 0)
             throw new InvalidOperationException("Uploaded file content cannot be empty.");
 
-        // Reject Windows PE / ELF binaries universally
+        // Reject Windows PE / ELF / Mach-O / script shebang binaries universally
         if ((bytes.Length >= 2 && bytes[0] == 0x4D && bytes[1] == 0x5A) ||
-            (bytes.Length >= 4 && bytes[0] == 0x7F && bytes[1] == (byte)'E' && bytes[2] == (byte)'L' && bytes[3] == (byte)'F'))
+            (bytes.Length >= 4 && bytes[0] == 0x7F && bytes[1] == (byte)'E' && bytes[2] == (byte)'L' && bytes[3] == (byte)'F') ||
+            (bytes.Length >= 2 && bytes[0] == (byte)'#' && bytes[1] == (byte)'!'))
         {
-            throw new InvalidOperationException("Executable binary files are strictly prohibited.");
+            throw new InvalidOperationException("Executable binary or shell script files are strictly prohibited.");
         }
 
         string ct = contentType.Trim().ToLowerInvariant();
         string ext = Path.GetExtension(safeName).ToLowerInvariant();
+        if (!AllowedMimeToExtensions.TryGetValue(ct, out var allowedExts) ||
+            !allowedExts.Any(e => string.Equals(e, ext, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new InvalidOperationException($"MIME type '{ct}' does not match file extension '{ext}'.");
+        }
 
-        if (ct == "application/pdf" || ext == ".pdf")
+        if (ct == "application/pdf")
         {
             if (bytes.Length < 5 || bytes[0] != (byte)'%' || bytes[1] != (byte)'P' || bytes[2] != (byte)'D' || bytes[3] != (byte)'F' || bytes[4] != (byte)'-')
                 throw new InvalidOperationException("File content does not match a valid PDF document signature.");
             return;
         }
 
-        if (ct == "image/png" || ext == ".png")
+        if (ct == "image/png")
         {
             if (bytes.Length < 8 || bytes[0] != 0x89 || bytes[1] != (byte)'P' || bytes[2] != (byte)'N' || bytes[3] != (byte)'G')
                 throw new InvalidOperationException("File content does not match a valid PNG image signature.");
             return;
         }
 
-        if (ct == "image/jpeg" || ext is ".jpg" or ".jpeg")
+        if (ct == "image/jpeg")
         {
             if (bytes.Length < 3 || bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[2] != 0xFF)
                 throw new InvalidOperationException("File content does not match a valid JPEG image signature.");
             return;
         }
 
-        if (ct == "image/gif" || ext == ".gif")
+        if (ct == "image/gif")
         {
             if (bytes.Length < 6 || bytes[0] != (byte)'G' || bytes[1] != (byte)'I' || bytes[2] != (byte)'F' || bytes[3] != (byte)'8')
                 throw new InvalidOperationException("File content does not match a valid GIF image signature.");
             return;
         }
 
-        if (ct == "image/webp" || ext == ".webp")
+        if (ct == "image/webp")
         {
             if (bytes.Length < 12 ||
                 bytes[0] != (byte)'R' || bytes[1] != (byte)'I' || bytes[2] != (byte)'F' || bytes[3] != (byte)'F' ||
@@ -99,27 +128,34 @@ public class GoogleCloudFileStorageService : IFileStorageService
             return;
         }
 
-        if (ext is ".docx" or ".xlsx" || ct.Contains("openxmlformats"))
+        if (ext is ".docx" or ".xlsx")
         {
             if (bytes.Length < 4 || bytes[0] != 0x50 || bytes[1] != 0x4B || bytes[2] != 0x03 || bytes[3] != 0x04)
                 throw new InvalidOperationException("File content does not match a valid Office Open XML archive signature.");
             return;
         }
 
-        if (ct == "video/mp4" || ext == ".mp4")
+        if (ct == "video/mp4")
         {
             if (bytes.Length < 12 || bytes[4] != (byte)'f' || bytes[5] != (byte)'t' || bytes[6] != (byte)'y' || bytes[7] != (byte)'p')
                 throw new InvalidOperationException("File content does not match a valid MP4 media container signature.");
             return;
         }
 
-        if (ct is "text/plain" or "text/csv" || ext is ".txt" or ".csv")
+        if (ct is "text/plain" or "text/csv")
         {
             int sampleLen = Math.Min(bytes.Length, 4096);
             for (int i = 0; i < sampleLen; i++)
             {
                 if (bytes[i] == 0x00)
                     throw new InvalidOperationException("Binary data is not permitted in plain-text or CSV uploads.");
+            }
+            string preview = Encoding.UTF8.GetString(bytes[..Math.Min(bytes.Length, 512)]);
+            if (preview.Contains("<script", StringComparison.OrdinalIgnoreCase) ||
+                preview.Contains("<!DOCTYPE html", StringComparison.OrdinalIgnoreCase) ||
+                preview.Contains("<html", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("HTML or script markup is not permitted inside plain-text or CSV uploads.");
             }
         }
     }
@@ -189,31 +225,92 @@ public class GoogleCloudFileStorageService : IFileStorageService
         return candidates.FirstOrDefault(File.Exists);
     }
 
-    private (StorageClient Client, UrlSigner Signer)? TryCreateGcsClients()
+    private string ComputeKeyedSignature(string message)
+    {
+        string key = _config["Security:ShareSigningKey"]
+                     ?? _config["Jwt:SecretKey"]
+                     ?? "OgaLandLord-Storage-Hmac-Key-2026";
+        byte[] mac = HMACSHA256.HashData(Encoding.UTF8.GetBytes(key), Encoding.UTF8.GetBytes(message));
+        return Convert.ToHexString(mac).ToLowerInvariant();
+    }
+
+    private async Task<(bool ScannedByDaemon, string Summary)> ScanStreamWithOptionalClamAvAsync(Stream stream, CancellationToken ct)
+    {
+        string? clamHost = _config["GoogleCloudStorage:ClamAvHost"] ?? Environment.GetEnvironmentVariable("CLAMAV_HOST");
+        if (string.IsNullOrWhiteSpace(clamHost))
+            return (false, "PolicyVerified (Magic-byte + strict MIME/extension + 50MB limit enforced; external ClamAV daemon not configured)");
+
+        int clamPort = _config.GetValue("GoogleCloudStorage:ClamAvPort", 3310);
+        using var tcp = new TcpClient();
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+        await tcp.ConnectAsync(clamHost.Trim(), clamPort, timeoutCts.Token);
+
+        await using var net = tcp.GetStream();
+        byte[] cmd = Encoding.ASCII.GetBytes("zINSTREAM\0");
+        await net.WriteAsync(cmd, timeoutCts.Token);
+
+        stream.Position = 0;
+        byte[] chunkBuf = new byte[16 * 1024];
+        byte[] lenBytes = new byte[4];
+        int read;
+        while ((read = await stream.ReadAsync(chunkBuf.AsMemory(0, chunkBuf.Length), timeoutCts.Token)) > 0)
+        {
+            lenBytes[0] = (byte)((read >> 24) & 0xFF);
+            lenBytes[1] = (byte)((read >> 16) & 0xFF);
+            lenBytes[2] = (byte)((read >> 8) & 0xFF);
+            lenBytes[3] = (byte)(read & 0xFF);
+            await net.WriteAsync(lenBytes, timeoutCts.Token);
+            await net.WriteAsync(chunkBuf.AsMemory(0, read), timeoutCts.Token);
+        }
+
+        await net.WriteAsync(new byte[4], timeoutCts.Token);
+        await net.FlushAsync(timeoutCts.Token);
+        stream.Position = 0;
+
+        byte[] respBuf = new byte[512];
+        int respLen = await net.ReadAsync(respBuf, timeoutCts.Token);
+        string reply = Encoding.ASCII.GetString(respBuf, 0, Math.Max(0, respLen)).Trim('\0', '\r', '\n', ' ');
+        if (reply.Contains("FOUND", StringComparison.OrdinalIgnoreCase))
+        {
+            _audit.LogSecurityEvent("MalwareUploadBlocked", "Critical", $"ClamAV rejected infected upload ({reply}).");
+            throw new InvalidOperationException("Security alert: Uploaded file failed malware signature inspection and was rejected.");
+        }
+
+        if (!reply.EndsWith("OK", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"Malware scanner returned unexpected status: {reply}");
+
+        return (true, $"ClamAV Clean ({reply})");
+    }
+
+    private (StorageClient Client, UrlSigner Signer)? TryGetCachedGcsClients()
     {
         if (!IsGcsEnabled) return null;
         var credPath = ResolveCredentialFilePath();
         if (string.IsNullOrWhiteSpace(credPath)) return null;
 
+        return CachedGcsClients.GetOrAdd(credPath, static path =>
+        {
 #pragma warning disable CS0618
-        var credential = GoogleCredential.FromFile(credPath)
-            .CreateScoped("https://www.googleapis.com/auth/devstorage.full_control");
-        var client = StorageClient.Create(credential);
-        var signer = UrlSigner.FromCredentialFile(credPath);
+            var credential = GoogleCredential.FromFile(path)
+                .CreateScoped("https://www.googleapis.com/auth/devstorage.full_control");
+            var client = StorageClient.Create(credential);
+            var signer = UrlSigner.FromCredentialFile(path);
 #pragma warning restore CS0618
-        return (client, signer);
+            return (client, signer);
+        });
     }
 
     public async Task<IReadOnlyList<string>> EnsureBucketFoldersProvisionedAsync(CancellationToken ct = default)
     {
-        var gcs = TryCreateGcsClients();
+        var gcs = TryGetCachedGcsClients();
         if (gcs is null)
         {
             _logger.LogWarning("GCS service account key not found or disabled; skipping live bucket folder provisioning.");
             return Array.Empty<string>();
         }
 
-        using var client = gcs.Value.Client;
+        var client = gcs.Value.Client;
         var desiredFolders = new HashSet<string>(CanonicalBaseFolders, StringComparer.Ordinal);
 
         // Provision clean, relevant subfolders strictly inside each active organisation (`organisations/{orgId}/...`)
@@ -301,10 +398,10 @@ public class GoogleCloudFileStorageService : IFileStorageService
 
     public async Task<IReadOnlyList<string>> EnsureEntityFoldersAsync(Guid? userId, Guid? organisationId, CancellationToken ct = default)
     {
-        var gcs = TryCreateGcsClients();
+        var gcs = TryGetCachedGcsClients();
         if (gcs is null) return Array.Empty<string>();
 
-        using var client = gcs.Value.Client;
+        var client = gcs.Value.Client;
         var targets = new List<string>();
 
         if (userId.HasValue)
@@ -334,6 +431,24 @@ public class GoogleCloudFileStorageService : IFileStorageService
         return targets;
     }
 
+    private static string SanitiseCategorySegment(string? category, bool isPublic)
+    {
+        if (string.IsNullOrWhiteSpace(category))
+            return isPublic ? "marketplace/listings" : "documents";
+
+        string cleaned = category.Trim().Replace('\\', '/').Trim('/').ToLowerInvariant();
+        while (cleaned.Contains("..", StringComparison.Ordinal))
+            cleaned = cleaned.Replace("..", "", StringComparison.Ordinal);
+        while (cleaned.Contains("//", StringComparison.Ordinal))
+            cleaned = cleaned.Replace("//", "/", StringComparison.Ordinal);
+        cleaned = cleaned.Trim('/');
+
+        if (string.IsNullOrWhiteSpace(cleaned) || !SafeCategoryRegex.IsMatch(cleaned))
+            throw new InvalidOperationException("Invalid storage category format.");
+
+        return cleaned;
+    }
+
     public static (string FolderCategory, string ObjectPrefix) BuildStructuredPrefix(
         Guid userId,
         Guid? orgId,
@@ -342,9 +457,7 @@ public class GoogleCloudFileStorageService : IFileStorageService
         string? category)
     {
         string normScope = (scope ?? string.Empty).Trim().ToLowerInvariant();
-        string normCat = string.IsNullOrWhiteSpace(category)
-            ? (isPublic ? "marketplace/listings" : "documents")
-            : category.Trim().Trim('/').ToLowerInvariant().Replace("..", "");
+        string normCat = SanitiseCategorySegment(category, isPublic);
 
         if (isPublic || normScope == "public")
         {
@@ -375,12 +488,13 @@ public class GoogleCloudFileStorageService : IFileStorageService
         string? category = null,
         CancellationToken ct = default)
     {
-        if (!AllowedContentTypes.Contains(contentType))
+        string normContentType = (contentType ?? string.Empty).Trim().ToLowerInvariant();
+        if (!AllowedMimeToExtensions.ContainsKey(normContentType))
             throw new InvalidOperationException($"Unsupported file content type '{contentType}'.");
-        if (sizeBytes <= 0 || sizeBytes > 50 * 1024 * 1024)
+        if (sizeBytes <= 0 || sizeBytes > MaxUploadSizeBytes)
             throw new InvalidOperationException("File size must be between 1 byte and 50 MB.");
 
-        string safeName = SanitiseUploadFileName(fileName);
+        string safeName = SanitiseUploadFileName(fileName, normContentType);
         var (folderCat, prefix) = BuildStructuredPrefix(userId, orgId, isPublic, scope, category);
         string objectKey = $"{prefix}/{Guid.NewGuid():N}-{safeName}";
 
@@ -391,7 +505,7 @@ public class GoogleCloudFileStorageService : IFileStorageService
             BucketCategory = $"{BucketName}:{folderCat}",
             ObjectKey = objectKey,
             OriginalFileName = safeName,
-            ContentType = contentType,
+            ContentType = normContentType,
             SizeBytes = sizeBytes,
             Status = "PendingUpload",
             IsPublic = isPublic
@@ -399,15 +513,15 @@ public class GoogleCloudFileStorageService : IFileStorageService
         _db.StoredFiles.Add(record);
 
         string signedUploadUrl;
-        var gcs = TryCreateGcsClients();
+        var gcs = TryGetCachedGcsClients();
         int expiryMins = Math.Clamp(_config.GetValue("GoogleCloudStorage:SignedUrlExpiryMinutes", 15), 5, 60);
 
         if (gcs is not null)
         {
-            using var client = gcs.Value.Client;
             var contentHeaders = new Dictionary<string, IEnumerable<string>>
             {
-                ["Content-Type"] = [contentType]
+                ["Content-Type"] = [normContentType],
+                ["Content-Length"] = [sizeBytes.ToString()]
             };
             var reqTemplate = UrlSigner.RequestTemplate
                 .FromBucket(BucketName)
@@ -422,8 +536,9 @@ public class GoogleCloudFileStorageService : IFileStorageService
         }
         else
         {
-            string sig = _tokens.ComputeSha256($"{record.Id}:{objectKey}:{DateTime.UtcNow:yyyyMMddHH}");
-            signedUploadUrl = $"/api/v1/files/{record.Id}/upload-content?expires={DateTimeOffset.UtcNow.AddMinutes(expiryMins).ToUnixTimeSeconds()}&sig={sig[..24]}";
+            long expUnix = DateTimeOffset.UtcNow.AddMinutes(expiryMins).ToUnixTimeSeconds();
+            string sig = ComputeKeyedSignature($"put:{record.Id}:{objectKey}:{sizeBytes}:{expUnix}");
+            signedUploadUrl = $"/api/v1/files/{record.Id}/upload-content?expires={expUnix}&sig={sig[..32]}";
         }
 
         _audit.EnqueueAudit("File.GcsSignedUploadCreated", nameof(StoredFile), record.Id.ToString(), orgId, userId);
@@ -442,31 +557,68 @@ public class GoogleCloudFileStorageService : IFileStorageService
         string? category = null,
         CancellationToken ct = default)
     {
-        if (!AllowedContentTypes.Contains(contentType))
+        string normContentType = (contentType ?? string.Empty).Trim().ToLowerInvariant();
+        if (!AllowedMimeToExtensions.ContainsKey(normContentType))
             throw new InvalidOperationException($"Unsupported file content type '{contentType}'.");
 
-        string safeName = SanitiseUploadFileName(fileName);
-        using var ms = new MemoryStream();
-        await contentStream.CopyToAsync(ms, ct);
-        if (ms.Length <= 0 || ms.Length > 50 * 1024 * 1024)
+        string safeName = SanitiseUploadFileName(fileName, normContentType);
+
+        // Stream in bounded chunks, verify magic signature on the first 4 KB immediately, and avoid ms.ToArray() LOH duplication
+        using var boundedBuffer = new MemoryStream();
+        using var sha256Hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] chunk = new byte[64 * 1024];
+        byte[] headerSample = new byte[4096];
+        int headerLen = 0;
+        bool signatureValidated = false;
+        long totalRead = 0;
+
+        int read;
+        while ((read = await contentStream.ReadAsync(chunk.AsMemory(0, chunk.Length), ct)) > 0)
+        {
+            totalRead += read;
+            if (totalRead > MaxUploadSizeBytes)
+                throw new InvalidOperationException("File size must not exceed 50 MB.");
+
+            if (headerLen < headerSample.Length)
+            {
+                int toCopy = Math.Min(read, headerSample.Length - headerLen);
+                Buffer.BlockCopy(chunk, 0, headerSample, headerLen, toCopy);
+                headerLen += toCopy;
+            }
+
+            if (!signatureValidated && headerLen >= 512)
+            {
+                ValidateFileSignatureMagicBytes(headerSample.AsSpan(0, headerLen), normContentType, safeName);
+                signatureValidated = true;
+            }
+
+            sha256Hasher.AppendData(chunk, 0, read);
+            boundedBuffer.Write(chunk, 0, read);
+        }
+
+        if (totalRead <= 0)
             throw new InvalidOperationException("File size must be between 1 byte and 50 MB.");
 
-        byte[] bytes = ms.ToArray();
-        ValidateFileSignatureMagicBytes(bytes, contentType, safeName);
-        string sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+        if (!signatureValidated)
+        {
+            ValidateFileSignatureMagicBytes(headerSample.AsSpan(0, headerLen), normContentType, safeName);
+        }
+
+        var (scannedByClamAv, scanSummary) = await ScanStreamWithOptionalClamAvAsync(boundedBuffer, ct);
+
+        string sha256 = Convert.ToHexString(sha256Hasher.GetHashAndReset()).ToLowerInvariant();
         var (folderCat, prefix) = BuildStructuredPrefix(userId, orgId, isPublic, scope, category);
         string objectKey = $"{prefix}/{Guid.NewGuid():N}-{safeName}";
 
-        var gcs = TryCreateGcsClients();
+        var gcs = TryGetCachedGcsClients();
         if (gcs is not null)
         {
-            using var client = gcs.Value.Client;
-            using var uploadStream = new MemoryStream(bytes);
-            await client.UploadObjectAsync(
+            boundedBuffer.Position = 0;
+            await gcs.Value.Client.UploadObjectAsync(
                 BucketName,
                 objectKey,
-                contentType,
-                uploadStream,
+                normContentType,
+                boundedBuffer,
                 cancellationToken: ct);
         }
 
@@ -477,8 +629,8 @@ public class GoogleCloudFileStorageService : IFileStorageService
             BucketCategory = $"{BucketName}:{folderCat}",
             ObjectKey = objectKey,
             OriginalFileName = safeName,
-            ContentType = contentType,
-            SizeBytes = bytes.LongLength,
+            ContentType = normContentType,
+            SizeBytes = totalRead,
             ChecksumSha256 = sha256,
             Status = "Active",
             IsPublic = isPublic,
@@ -491,9 +643,9 @@ public class GoogleCloudFileStorageService : IFileStorageService
         _db.FileProcessingJobs.Add(new FileProcessingJob
         {
             StoredFileId = record.Id,
-            JobType = "GcsDirectUploadAndChecksumScan",
+            JobType = scannedByClamAv ? "ClamAvMalwareAndMagicByteScan" : "MagicByteAndSizePolicyCheck",
             Status = "Completed",
-            ResultNotes = $"Uploaded to gs://{BucketName}/{objectKey} (SHA-256: {sha256[..16]}...)."
+            ResultNotes = $"Uploaded to gs://{BucketName}/{objectKey} (SHA-256: {sha256[..16]}... | {scanSummary})."
         });
 
         _audit.EnqueueAudit("File.GcsUploaded", nameof(StoredFile), record.Id.ToString(), orgId, userId);
@@ -508,23 +660,54 @@ public class GoogleCloudFileStorageService : IFileStorageService
         var file = await _db.StoredFiles.FirstOrDefaultAsync(f => f.Id == fileId, ct)
                    ?? throw new InvalidOperationException("Pending file record not found.");
 
-        var gcs = TryCreateGcsClients();
+        string scanNote = "Verified pending upload metadata (local non-GCS test mode)";
+        bool scannedByDaemon = false;
+        var gcs = TryGetCachedGcsClients();
         if (gcs is not null)
         {
-            using var client = gcs.Value.Client;
+            var client = gcs.Value.Client;
+            Google.Apis.Storage.v1.Data.Object meta;
             try
             {
-                var meta = await client.GetObjectAsync(BucketName, file.ObjectKey, cancellationToken: ct);
-                if (meta.Size.HasValue && meta.Size.Value > 0)
-                    file.SizeBytes = (long)meta.Size.Value;
+                meta = await client.GetObjectAsync(BucketName, file.ObjectKey, cancellationToken: ct);
             }
             catch (Google.GoogleApiException ex) when (ex.HttpStatusCode == System.Net.HttpStatusCode.NotFound)
             {
-                // Allow logical completion in tests or pre-signed flows where client hasn't pushed bytes yet
+                throw new InvalidOperationException("Uploaded object was not found in Google Cloud Storage. Complete the signed PUT upload before activating the file.");
             }
+
+            long actualBytes = (long)(meta.Size ?? 0UL);
+            if (actualBytes <= 0 || actualBytes > MaxUploadSizeBytes)
+            {
+                try { await client.DeleteObjectAsync(BucketName, file.ObjectKey, cancellationToken: ct); } catch { /* best-effort */ }
+                file.Status = "Rejected";
+                await _db.SaveChangesAsync(ct);
+                throw new InvalidOperationException("Uploaded object violates the 50 MB size policy and was removed.");
+            }
+
+            file.SizeBytes = actualBytes;
+
+            // Range-download the first 4 KB from GCS to enforce magic-byte file signature on pre-signed uploads!
+            using var headerStream = new MemoryStream(4096);
+            await client.DownloadObjectAsync(
+                BucketName,
+                file.ObjectKey,
+                headerStream,
+                new DownloadObjectOptions { Range = new RangeHeaderValue(0, Math.Min(actualBytes - 1, 4095)) },
+                ct);
+            ValidateFileSignatureMagicBytes(headerStream.GetBuffer().AsSpan(0, (int)headerStream.Length), file.ContentType, file.OriginalFileName);
+            scanNote = $"Verified GCS object size ({actualBytes} B) and magic-byte signature in gs://{BucketName}/{file.ObjectKey}.";
         }
 
-        file.ChecksumSha256 = sha256Checksum ?? _tokens.ComputeSha256(file.ObjectKey);
+        if (!string.IsNullOrWhiteSpace(sha256Checksum) &&
+            (sha256Checksum.Trim().Length != 64 || !sha256Checksum.Trim().All(Uri.IsHexDigit)))
+        {
+            throw new InvalidOperationException("Provided SHA-256 checksum must be a 64-character hexadecimal string.");
+        }
+
+        file.ChecksumSha256 = string.IsNullOrWhiteSpace(sha256Checksum)
+            ? _tokens.ComputeSha256(file.ObjectKey)
+            : sha256Checksum.Trim().ToLowerInvariant();
         file.Status = "Active";
         file.PublicOrSignedPath = file.IsPublic
             ? $"https://storage.googleapis.com/{BucketName}/{file.ObjectKey}"
@@ -533,9 +716,9 @@ public class GoogleCloudFileStorageService : IFileStorageService
         _db.FileProcessingJobs.Add(new FileProcessingJob
         {
             StoredFileId = file.Id,
-            JobType = "MalwareScanAndMetadataCheck",
+            JobType = scannedByDaemon ? "ClamAvMalwareAndMagicByteScan" : "GcsMagicByteAndSizeVerification",
             Status = "Completed",
-            ResultNotes = $"Verified in gs://{BucketName}/{file.ObjectKey}."
+            ResultNotes = scanNote
         });
 
         _audit.EnqueueOutboxEvent(EventRoutingKeys.DocumentUploaded, file.Id, file.OrganisationId, file.UploadedByUserId);
@@ -557,10 +740,9 @@ public class GoogleCloudFileStorageService : IFileStorageService
         });
         await _db.SaveChangesAsync(ct);
 
-        var gcs = TryCreateGcsClients();
+        var gcs = TryGetCachedGcsClients();
         if (gcs is not null)
         {
-            using var client = gcs.Value.Client;
             var reqTemplate = UrlSigner.RequestTemplate
                 .FromBucket(BucketName)
                 .WithObjectName(file.ObjectKey)
@@ -575,8 +757,9 @@ public class GoogleCloudFileStorageService : IFileStorageService
         if (file.IsPublic)
             return file.PublicOrSignedPath ?? $"/api/v1/files/{file.Id}/public";
 
-        string sig = _tokens.ComputeSha256($"{file.Id}:{accessorUserId}:{expires:O}");
-        return $"/api/v1/files/{file.Id}/private?exp={new DateTimeOffset(expires).ToUnixTimeSeconds()}&sig={sig[..24]}";
+        long expUnix = new DateTimeOffset(expires).ToUnixTimeSeconds();
+        string sig = ComputeKeyedSignature($"get:{file.Id}:{accessorUserId}:{expUnix}");
+        return $"/api/v1/files/{file.Id}/private?exp={expUnix}&sig={sig[..32]}";
     }
 
     public static string? TryExtractBucketObjectKey(string? rawKeyOrUrl, string bucketName)
@@ -634,11 +817,10 @@ public class GoogleCloudFileStorageService : IFileStorageService
             objectKey = extracted;
         }
 
-        var gcs = TryCreateGcsClients();
+        var gcs = TryGetCachedGcsClients();
         if (gcs is null)
             return $"https://storage.googleapis.com/{BucketName}/{objectKey}";
 
-        using var client = gcs.Value.Client;
         var reqTemplate = UrlSigner.RequestTemplate
             .FromBucket(BucketName)
             .WithObjectName(objectKey)
@@ -650,15 +832,33 @@ public class GoogleCloudFileStorageService : IFileStorageService
             ct);
     }
 
+    private static bool IsSafeScopedDeletionPrefix(string prefix)
+    {
+        if (string.IsNullOrWhiteSpace(prefix) || !prefix.EndsWith('/') || prefix.Contains("..", StringComparison.Ordinal))
+            return false;
+
+        var segments = prefix.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        // Require at least 4 segments for organisation entity sweeps: organisations/{orgId}/{properties|apartments}/{entityId}/
+        if (segments.Length >= 4 &&
+            string.Equals(segments[0], "organisations", StringComparison.Ordinal) &&
+            segments[1].Length >= 32 &&
+            segments[3].Length >= 32)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
     public async Task<int> DeleteObjectsAsync(
         IEnumerable<string> objectKeys,
         IEnumerable<Guid>? deletedUserIds = null,
         CancellationToken ct = default)
     {
-        var gcs = TryCreateGcsClients();
+        var gcs = TryGetCachedGcsClients();
         if (gcs is null) return 0;
 
-        using var client = gcs.Value.Client;
+        var client = gcs.Value.Client;
         int deletedCount = 0;
         var exactKeys = new HashSet<string>(StringComparer.Ordinal);
         var prefixesToSweep = new HashSet<string>(StringComparer.Ordinal);
@@ -666,20 +866,32 @@ public class GoogleCloudFileStorageService : IFileStorageService
         foreach (var raw in objectKeys ?? Array.Empty<string>())
         {
             string? resolved = TryExtractBucketObjectKey(raw, BucketName);
-            if (string.IsNullOrWhiteSpace(resolved))
+            if (string.IsNullOrWhiteSpace(resolved) || resolved.Contains("..", StringComparison.Ordinal))
                 continue;
 
             if (resolved.EndsWith('/'))
-                prefixesToSweep.Add(resolved);
+            {
+                if (IsSafeScopedDeletionPrefix(resolved))
+                {
+                    prefixesToSweep.Add(resolved);
+                }
+                else
+                {
+                    _logger.LogWarning("Blocked unsafe root or cross-tenant GCS deletion prefix '{Prefix}'.", resolved);
+                }
+            }
             else
+            {
                 exactKeys.Add(resolved);
+            }
         }
 
         if (deletedUserIds is not null)
         {
             foreach (var uid in deletedUserIds.Distinct())
             {
-                prefixesToSweep.Add($"personal/{uid:N}/");
+                if (uid != Guid.Empty)
+                    prefixesToSweep.Add($"personal/{uid:N}/");
             }
         }
 
@@ -721,14 +933,14 @@ public class GoogleCloudFileStorageService : IFileStorageService
 
     public async Task<object> GetStorageOverviewAsync(CancellationToken ct = default)
     {
-        var gcs = TryCreateGcsClients();
+        var gcs = TryGetCachedGcsClients();
         var folders = new List<string>();
         int objectCount = 0;
         long totalBytes = 0;
 
         if (gcs is not null)
         {
-            using var client = gcs.Value.Client;
+            var client = gcs.Value.Client;
             await foreach (var obj in client.ListObjectsAsync(BucketName, null).WithCancellation(ct))
             {
                 if (obj.Name.EndsWith('/'))

@@ -2,6 +2,7 @@ using System.Text;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
 using OgaLandLord.Api.Infrastructure;
 using OgaLandLord.Application.Common;
 using OgaLandLord.Contracts.Common;
@@ -16,12 +17,26 @@ namespace OgaLandLord.Api.Controllers;
 [Route("api/v1")]
 public class SubscriptionsAndAdminController : ControllerBase
 {
+    private static readonly string[] AllowedPreviewPortalHostSuffixes =
+    {
+        "nigeriapropertycentre.com",
+        "propertypro.ng",
+        "privateproperty.com.ng",
+        "jiji.ng",
+        "hutbay.com",
+        "property24.com.ng",
+        "buyletlive.com",
+        "villaafrika.com",
+        "cwlagos.com"
+    };
+
     private readonly IAppDbContext _db;
     private readonly ICurrentUserContext _currentUser;
     private readonly IAuditService _audit;
     private readonly OgaLandLord.Infrastructure.Connectors.ILiveConnectorWebScraperService? _liveScraper;
     private readonly IOandaExchangeRateService? _oandaFx;
     private readonly IFileStorageService? _fileStorage;
+    private readonly IHostEnvironment? _env;
 
     public SubscriptionsAndAdminController(
         IAppDbContext db,
@@ -29,7 +44,8 @@ public class SubscriptionsAndAdminController : ControllerBase
         IAuditService audit,
         OgaLandLord.Infrastructure.Connectors.ILiveConnectorWebScraperService? liveScraper = null,
         IOandaExchangeRateService? oandaFx = null,
-        IFileStorageService? fileStorage = null)
+        IFileStorageService? fileStorage = null,
+        IHostEnvironment? env = null)
     {
         _db = db;
         _currentUser = currentUser;
@@ -37,9 +53,11 @@ public class SubscriptionsAndAdminController : ControllerBase
         _liveScraper = liveScraper;
         _oandaFx = oandaFx;
         _fileStorage = fileStorage;
+        _env = env;
     }
 
     [AllowAnonymous]
+    [Microsoft.AspNetCore.OutputCaching.OutputCache(PolicyName = OgaLandLord.Api.Infrastructure.PublicCachePolicies.PublicReference)]
     [HttpGet("subscriptions/feature-catalog")]
     public ActionResult<ApiEnvelope<object>> GetSubscriptionFeatureCatalog()
     {
@@ -54,6 +72,7 @@ public class SubscriptionsAndAdminController : ControllerBase
     }
 
     [AllowAnonymous]
+    [Microsoft.AspNetCore.OutputCaching.OutputCache(PolicyName = OgaLandLord.Api.Infrastructure.PublicCachePolicies.PublicReference)]
     [HttpGet("subscriptions/plans")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetSubscriptionPlans([FromQuery] string? audience = null, CancellationToken ct = default)
     {
@@ -145,7 +164,8 @@ public class SubscriptionsAndAdminController : ControllerBase
     [HttpPost("subscriptions/activate-freemium")]
     public async Task<ActionResult<ApiEnvelope<object>>> ActivateLandlordFreemiumPlan([FromQuery] Guid? planId = null, CancellationToken ct = default)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.OwnerAndAdmin, null, null, ct);
+        var orgId = access.OrganisationId;
         var freePlan = planId.HasValue
             ? await _db.SubscriptionPlans.FirstOrDefaultAsync(p => p.Id == planId.Value && p.IsActive && p.IsFreemium && p.Audience == "Landlord", ct)
             : await _db.SubscriptionPlans.FirstOrDefaultAsync(p => p.IsActive && p.IsFreemium && p.Audience == "Landlord", ct);
@@ -154,9 +174,21 @@ public class SubscriptionsAndAdminController : ControllerBase
             throw new InvalidOperationException("Landlord Freemium package is currently unavailable.");
 
         var sub = await _db.OrganisationSubscriptions
+            .Include(s => s.Plan)
             .Where(s => s.OrganisationId == orgId)
             .OrderByDescending(s => s.ExpiresAtUtc)
             .FirstOrDefaultAsync(ct);
+
+        if (sub is not null &&
+            sub.Status == "Active" &&
+            sub.ExpiresAtUtc > DateTime.UtcNow &&
+            sub.Plan is not null &&
+            !sub.Plan.IsFreemium &&
+            sub.Plan.AnnualPrice > 0m)
+        {
+            throw new InvalidOperationException(
+                $"Your organisation already has an active paid '{sub.Plan.Name}' subscription valid until {sub.ExpiresAtUtc:dd MMM yyyy}. Paid plans cannot be overwritten with Freemium before expiry.");
+        }
 
         if (sub is null)
         {
@@ -193,6 +225,12 @@ public class SubscriptionsAndAdminController : ControllerBase
             throw new UnauthorizedAccessException("Platform Administrator permissions required.");
     }
 
+    private void RequireSupportOrAdmin()
+    {
+        if (!_currentUser.IsAdminOrSupport)
+            throw new UnauthorizedAccessException("Platform Administrator or Support Administrator permissions required.");
+    }
+
     // =========================================================================
     // 1. ROBUST ANALYTICS DASHBOARD ENDPOINT (ALL PLATFORM METRICS — PRD §12/18)
     // =========================================================================
@@ -201,7 +239,7 @@ public class SubscriptionsAndAdminController : ControllerBase
     [HttpGet("admin/overview")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetComprehensiveAnalytics(CancellationToken ct)
     {
-        RequireAdmin();
+        RequireSupportOrAdmin();
         var now = DateTime.UtcNow;
         var activeTenancyStatuses = new[] { TenancyStatus.Active, TenancyStatus.ExpiringSoon };
 
@@ -242,46 +280,90 @@ public class SubscriptionsAndAdminController : ControllerBase
             t => activeTenancyStatuses.Contains(t.Status) && t.EndDateUtc <= now.AddDays(60) && t.EndDateUtc >= now, ct);
         int pendingInvitations = await _db.TenantInvitations.CountAsync(i => !i.IsUsed && i.ExpiresAtUtc > now, ct);
 
-        // Revenue & Financial KPIs
-        var allPayments = await _db.Payments.AsNoTracking()
-            .Select(p => new { p.Purpose, p.Status, p.SourceType, p.Amount, p.IsReversed, p.PaidAtUtc })
+        // Revenue & Financial KPIs — Push aggregation down to SQL GroupBy (zero full-table Payments materialisation in RAM!)
+        var payGroups = await _db.Payments.AsNoTracking()
+            .GroupBy(p => new
+            {
+                p.Purpose,
+                p.Status,
+                p.IsReversed,
+                IsLive = p.ActualProviderMode != null && p.ActualProviderMode.ToUpper() == "LIVE"
+            })
+            .Select(g => new
+            {
+                g.Key.Purpose,
+                g.Key.Status,
+                g.Key.IsReversed,
+                g.Key.IsLive,
+                TotalAmount = g.Sum(x => x.Amount),
+                TxCount = g.Count()
+            })
             .ToListAsync(ct);
 
-        decimal saasRevenue = allPayments
-            .Where(p => p.Purpose == PaymentPurpose.LandlordSubscription && p.Status == PaymentStatus.Verified && !p.IsReversed)
-            .Sum(p => p.Amount);
+        decimal saasRevenue = payGroups
+            .Where(g => g.Purpose == PaymentPurpose.LandlordSubscription && g.Status == PaymentStatus.Verified && !g.IsReversed && g.IsLive)
+            .Sum(g => g.TotalAmount);
 
-        decimal hhRevenue = allPayments
-            .Where(p => (p.Purpose == PaymentPurpose.HouseHuntingFee || p.Purpose == PaymentPurpose.TenantAiCredits) && p.Status == PaymentStatus.Verified && !p.IsReversed)
-            .Sum(p => p.Amount);
+        decimal hhRevenue = payGroups
+            .Where(g => (g.Purpose == PaymentPurpose.HouseHuntingFee || g.Purpose == PaymentPurpose.TenantAiCredits) && g.Status == PaymentStatus.Verified && !g.IsReversed && g.IsLive)
+            .Sum(g => g.TotalAmount);
 
-        decimal aiCreditRevenue = allPayments
-            .Where(p => p.Purpose == PaymentPurpose.TenantAiCredits && p.Status == PaymentStatus.Verified && !p.IsReversed)
-            .Sum(p => p.Amount);
+        decimal aiCreditRevenue = payGroups
+            .Where(g => g.Purpose == PaymentPurpose.TenantAiCredits && g.Status == PaymentStatus.Verified && !g.IsReversed && g.IsLive)
+            .Sum(g => g.TotalAmount);
 
-        decimal verifiedRentalVolume = allPayments
-            .Where(p => p.Purpose == PaymentPurpose.RentalPayment && p.Status == PaymentStatus.Verified && !p.IsReversed)
-            .Sum(p => p.Amount);
+        decimal testTransactionsVolume = payGroups
+            .Where(g => g.Purpose != PaymentPurpose.RentalPayment && g.Status == PaymentStatus.Verified && !g.IsReversed && !g.IsLive)
+            .Sum(g => g.TotalAmount);
+        int testTransactionsCount = payGroups
+            .Where(g => g.Purpose != PaymentPurpose.RentalPayment && g.Status == PaymentStatus.Verified && !g.IsReversed && !g.IsLive)
+            .Sum(g => g.TxCount);
 
-        decimal reversedVolume = allPayments.Where(p => p.IsReversed).Sum(p => p.Amount);
-        int verifiedTxCount = allPayments.Count(p => p.Status == PaymentStatus.Verified && !p.IsReversed);
-        decimal paymentSuccessRate = allPayments.Count > 0
-            ? decimal.Round((decimal)verifiedTxCount / allPayments.Count * 100m, 1)
+        decimal verifiedRentalVolume = payGroups
+            .Where(g => g.Purpose == PaymentPurpose.RentalPayment && g.Status == PaymentStatus.Verified && !g.IsReversed)
+            .Sum(g => g.TotalAmount);
+
+        decimal reversedVolume = payGroups.Where(g => g.IsReversed).Sum(g => g.TotalAmount);
+        int totalPayCount = payGroups.Sum(g => g.TxCount);
+        int verifiedTxCount = payGroups.Where(g => g.Status == PaymentStatus.Verified && !g.IsReversed).Sum(g => g.TxCount);
+        decimal paymentSuccessRate = totalPayCount > 0
+            ? decimal.Round((decimal)verifiedTxCount / totalPayCount * 100m, 1)
             : 100m;
 
         decimal totalArrearsAcrossPlatform = await _db.RentObligations.AsNoTracking()
             .Where(o => o.BalanceAmount > 0m && o.Status != ObligationStatus.Waived && o.Status != ObligationStatus.Reversed)
             .SumAsync(o => (decimal?)o.BalanceAmount, ct) ?? 0m;
 
+        var trendStartUtc = new DateTime(now.Year, now.Month, 1, 0, 0, 0, DateTimeKind.Utc).AddMonths(-5);
+        var recentVerifiedMonthlyGroups = await _db.Payments.AsNoTracking()
+            .Where(p => p.Status == PaymentStatus.Verified && !p.IsReversed && p.PaidAtUtc >= trendStartUtc)
+            .GroupBy(p => new
+            {
+                p.PaidAtUtc.Year,
+                p.PaidAtUtc.Month,
+                IsRental = p.Purpose == PaymentPurpose.RentalPayment,
+                IsLive = p.ActualProviderMode != null && p.ActualProviderMode.ToUpper() == "LIVE"
+            })
+            .Select(g => new
+            {
+                g.Key.Year,
+                g.Key.Month,
+                g.Key.IsRental,
+                g.Key.IsLive,
+                TotalAmount = g.Sum(x => x.Amount)
+            })
+            .ToListAsync(ct);
+
         var monthlyFinancialTrend = Enumerable.Range(0, 6).Select(offset =>
         {
-            var dt = new DateTime(now.Year, now.Month, 1, 0, 0, 0, DateTimeKind.Utc).AddMonths(-5 + offset);
-            var monthPays = allPayments.Where(p => p.Status == PaymentStatus.Verified && !p.IsReversed && p.PaidAtUtc.Year == dt.Year && p.PaidAtUtc.Month == dt.Month).ToList();
+            var dt = trendStartUtc.AddMonths(offset);
+            var monthPays = recentVerifiedMonthlyGroups.Where(p => p.Year == dt.Year && p.Month == dt.Month).ToList();
             return new
             {
                 Month = dt.ToString("MMM yyyy"),
-                PlatformDirectRevenue = monthPays.Where(p => p.Purpose != PaymentPurpose.RentalPayment).Sum(p => p.Amount),
-                RentalVolumeProcessed = monthPays.Where(p => p.Purpose == PaymentPurpose.RentalPayment).Sum(p => p.Amount)
+                PlatformDirectRevenue = monthPays.Where(p => !p.IsRental && p.IsLive).Sum(p => p.TotalAmount),
+                TestPlatformVolumeExcluded = monthPays.Where(p => !p.IsRental && !p.IsLive).Sum(p => p.TotalAmount),
+                RentalVolumeProcessed = monthPays.Where(p => p.IsRental).Sum(p => p.TotalAmount)
             };
         }).ToList();
 
@@ -378,6 +460,8 @@ public class SubscriptionsAndAdminController : ControllerBase
             UniformHouseHuntingRevenue = hhRevenue,
             TenantAiCreditRevenue = aiCreditRevenue,
             TotalPlatformSaaSAndFeeRevenue = saasRevenue + hhRevenue,
+            TestTransactionsVolumeExcluded = testTransactionsVolume,
+            TestTransactionsCountExcluded = testTransactionsCount,
             VerifiedRentalPaymentVolume = verifiedRentalVolume,
             ReversedPaymentVolume = reversedVolume,
             PaymentSuccessRatePercent = paymentSuccessRate,
@@ -530,13 +614,13 @@ public class SubscriptionsAndAdminController : ControllerBase
     [HttpGet("admin/tenants")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetPaginatedAdminTenants(
         [FromQuery] int page = 1,
-        [FromQuery] int pageSize = 1000,
+        [FromQuery] int pageSize = 50,
         [FromQuery] string? search = null,
         CancellationToken ct = default)
     {
-        RequireAdmin();
+        RequireSupportOrAdmin();
         page = Math.Max(1, page);
-        pageSize = Math.Clamp(pageSize, 1, 1000);
+        pageSize = Math.Clamp(pageSize, 1, 250);
         var now = DateTime.UtcNow;
         var activeTenancyStatuses = new[] { TenancyStatus.Active, TenancyStatus.ExpiringSoon };
 
@@ -880,6 +964,10 @@ public class SubscriptionsAndAdminController : ControllerBase
             new { summary = $"{(req.IsEnabled ? "Enabled" : "Disabled")} tenant '{displayLabel}'" });
 
         await _db.SaveChangesAsync(ct);
+        if (user is not null)
+        {
+            AuthSessionSecurityTracker.InvalidateUser(user.Id);
+        }
 
         return Ok(new ApiEnvelope<object>(
             true,
@@ -1478,26 +1566,53 @@ public class SubscriptionsAndAdminController : ControllerBase
     {
         RequireAdmin();
         page = Math.Max(1, page);
-        pageSize = Math.Clamp(pageSize, 1, 1000);
+        pageSize = Math.Clamp(pageSize, 1, 250);
 
-        var allPays = await _db.Payments.AsNoTracking().ToListAsync(ct);
+        // Push financial summary aggregation down to SQL GroupBy (zero full-table Payments materialisation!)
+        var payReportGroups = await _db.Payments.AsNoTracking()
+            .GroupBy(p => new
+            {
+                p.Purpose,
+                p.SourceType,
+                p.Status,
+                p.IsReversed,
+                IsLive = p.ActualProviderMode != null && p.ActualProviderMode.ToUpper() == "LIVE"
+            })
+            .Select(g => new
+            {
+                g.Key.Purpose,
+                g.Key.SourceType,
+                g.Key.Status,
+                g.Key.IsReversed,
+                g.Key.IsLive,
+                TotalAmount = g.Sum(x => x.Amount),
+                TxCount = g.Count()
+            })
+            .ToListAsync(ct);
 
-        decimal saasVerified = allPays
-            .Where(p => p.Purpose == PaymentPurpose.LandlordSubscription && p.Status == PaymentStatus.Verified && !p.IsReversed)
-            .Sum(p => p.Amount);
-        decimal aiCreditsVerified = allPays
-            .Where(p => p.Purpose == PaymentPurpose.TenantAiCredits && p.Status == PaymentStatus.Verified && !p.IsReversed)
-            .Sum(p => p.Amount);
-        decimal hhVerified = allPays
-            .Where(p => p.Purpose == PaymentPurpose.HouseHuntingFee && p.Status == PaymentStatus.Verified && !p.IsReversed)
-            .Sum(p => p.Amount) + aiCreditsVerified;
-        decimal rentalGateway = allPays
-            .Where(p => p.Purpose == PaymentPurpose.RentalPayment && p.SourceType == PaymentSourceType.GatewayVerified && p.Status == PaymentStatus.Verified && !p.IsReversed)
-            .Sum(p => p.Amount);
-        decimal rentalManual = allPays
-            .Where(p => p.Purpose == PaymentPurpose.RentalPayment && p.SourceType == PaymentSourceType.ManualRecord && p.Status == PaymentStatus.Verified && !p.IsReversed)
-            .Sum(p => p.Amount);
-        decimal reversedTotal = allPays.Where(p => p.IsReversed).Sum(p => p.Amount);
+        // Section 11: Real revenue strictly excludes TEST transactions!
+        decimal saasVerified = payReportGroups
+            .Where(g => g.Purpose == PaymentPurpose.LandlordSubscription && g.Status == PaymentStatus.Verified && !g.IsReversed && g.IsLive)
+            .Sum(g => g.TotalAmount);
+        decimal aiCreditsVerified = payReportGroups
+            .Where(g => g.Purpose == PaymentPurpose.TenantAiCredits && g.Status == PaymentStatus.Verified && !g.IsReversed && g.IsLive)
+            .Sum(g => g.TotalAmount);
+        decimal hhVerified = payReportGroups
+            .Where(g => g.Purpose == PaymentPurpose.HouseHuntingFee && g.Status == PaymentStatus.Verified && !g.IsReversed && g.IsLive)
+            .Sum(g => g.TotalAmount) + aiCreditsVerified;
+        decimal testTransactionsVolume = payReportGroups
+            .Where(g => g.Purpose != PaymentPurpose.RentalPayment && g.Status == PaymentStatus.Verified && !g.IsReversed && !g.IsLive)
+            .Sum(g => g.TotalAmount);
+        int testTransactionsCount = payReportGroups
+            .Where(g => g.Purpose != PaymentPurpose.RentalPayment && g.Status == PaymentStatus.Verified && !g.IsReversed && !g.IsLive)
+            .Sum(g => g.TxCount);
+        decimal rentalGateway = payReportGroups
+            .Where(g => g.Purpose == PaymentPurpose.RentalPayment && g.SourceType == PaymentSourceType.GatewayVerified && g.Status == PaymentStatus.Verified && !g.IsReversed && g.IsLive)
+            .Sum(g => g.TotalAmount);
+        decimal rentalManual = payReportGroups
+            .Where(g => g.Purpose == PaymentPurpose.RentalPayment && g.SourceType == PaymentSourceType.ManualRecord && g.Status == PaymentStatus.Verified && !g.IsReversed)
+            .Sum(g => g.TotalAmount);
+        decimal reversedTotal = payReportGroups.Where(g => g.IsReversed).Sum(g => g.TotalAmount);
 
         decimal depositsHeld = await _db.Deposits.AsNoTracking().SumAsync(d => (decimal?)(d.AmountHeld - d.AmountRefunded), ct) ?? 0m;
         decimal expensesLogged = await _db.Expenses.AsNoTracking().SumAsync(e => (decimal?)e.Amount, ct) ?? 0m;
@@ -1522,6 +1637,16 @@ public class SubscriptionsAndAdminController : ControllerBase
                                 StatusLabel = p.Status.ToString(),
                                 p.Provider,
                                 p.PaymentMethod,
+                                p.ApplicationMode,
+                                p.ActualProviderMode,
+                                p.IsFallbackToTest,
+                                p.FallbackReason,
+                                p.ProviderTransactionId,
+                                p.FulfilmentStatus,
+                                p.ClientPlatform,
+                                p.VerifiedAtUtc,
+                                p.CreatedAtUtc,
+                                IsTestTransaction = p.ActualProviderMode != "LIVE",
                                 p.Amount,
                                 p.AllocatedAmount,
                                 p.Currency,
@@ -1549,8 +1674,11 @@ public class SubscriptionsAndAdminController : ControllerBase
             Summary = new
             {
                 LandlordSaaSRevenue = saasVerified,
+                TenantAiCreditsRevenue = aiCreditsVerified,
                 UniformHouseHuntingRevenue = hhVerified,
                 TotalPlatformRevenue = saasVerified + hhVerified,
+                TestTransactionsVolumeExcluded = testTransactionsVolume,
+                TestTransactionsCountExcluded = testTransactionsCount,
                 RentalGatewayVerifiedVolume = rentalGateway,
                 RentalManualRecordedVolume = rentalManual,
                 TotalRentalVolumeFacilitated = rentalGateway + rentalManual,
@@ -1586,23 +1714,29 @@ public class SubscriptionsAndAdminController : ControllerBase
             select new
             {
                 p.PaidAtUtc,
+                p.VerifiedAtUtc,
                 p.PaymentReference,
                 p.Purpose,
                 p.SourceType,
                 p.Status,
                 p.Provider,
+                p.ApplicationMode,
+                p.ActualProviderMode,
+                p.IsFallbackToTest,
+                p.FallbackReason,
+                p.FulfilmentStatus,
                 p.Amount,
                 p.Currency,
                 p.IsReversed,
                 PayerEmail = payer != null ? payer.Email : "",
                 OrganisationName = org != null ? org.Name : "Platform Direct"
-            }).ToListAsync(ct);
+            }).Take(25_000).ToListAsync(ct);
 
         var sb = new StringBuilder();
-        sb.AppendLine("PaidAtUtc,PaymentReference,Purpose,VerificationSource,Status,Provider,Amount,Currency,IsReversed,PayerEmail,Organisation");
+        sb.AppendLine("PaidAtUtc,VerifiedAtUtc,PaymentReference,Purpose,VerificationSource,Status,Provider,ApplicationMode,ActualProviderMode,IsFallbackToTest,FallbackReason,FulfilmentStatus,Amount,Currency,IsReversed,PayerEmail,Organisation");
         foreach (var r in rows)
         {
-            sb.AppendLine($"{r.PaidAtUtc:O},{EscapeCsv(r.PaymentReference)},{r.Purpose},{r.SourceType},{r.Status},{EscapeCsv(r.Provider)},{r.Amount:0.00},{r.Currency},{r.IsReversed},{EscapeCsv(r.PayerEmail)},{EscapeCsv(r.OrganisationName)}");
+            sb.AppendLine($"{r.PaidAtUtc:O},{r.VerifiedAtUtc:O},{EscapeCsv(r.PaymentReference)},{r.Purpose},{r.SourceType},{r.Status},{EscapeCsv(r.Provider)},{r.ApplicationMode},{r.ActualProviderMode},{r.IsFallbackToTest},{EscapeCsv(r.FallbackReason)},{EscapeCsv(r.FulfilmentStatus)},{r.Amount:0.00},{r.Currency},{r.IsReversed},{EscapeCsv(r.PayerEmail)},{EscapeCsv(r.OrganisationName)}");
         }
 
         return File(Encoding.UTF8.GetBytes(sb.ToString()), "text/csv", $"ogalandlord-financial-report-{DateTime.UtcNow:yyyy-MM-dd}.csv");
@@ -1611,9 +1745,12 @@ public class SubscriptionsAndAdminController : ControllerBase
     private static string EscapeCsv(string? val)
     {
         if (string.IsNullOrEmpty(val)) return "";
-        if (val.Contains(',') || val.Contains('"'))
-            return $"\"{val.Replace("\"", "\"\"")}\"";
-        return val;
+        string safe = val.Replace("\"", "\"\"");
+        if (safe.Length > 0 && (safe[0] is '=' or '+' or '-' or '@' or '\t' or '\r'))
+        {
+            safe = $"'{safe}";
+        }
+        return $"\"{safe}\"";
     }
 
     // =========================================================================
@@ -1623,7 +1760,7 @@ public class SubscriptionsAndAdminController : ControllerBase
     [HttpGet("admin/users")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetUsers(CancellationToken ct)
     {
-        RequireAdmin();
+        RequireSupportOrAdmin();
         var list = await (
             from u in _db.Users.AsNoTracking()
             join p in _db.UserProfiles.AsNoTracking() on u.Id equals p.UserId into profs
@@ -1642,7 +1779,7 @@ public class SubscriptionsAndAdminController : ControllerBase
                 u.SuspensionReason,
                 u.LastLoginAtUtc,
                 u.CreatedAtUtc
-            }).ToListAsync(ct);
+            }).Take(1000).ToListAsync(ct);
 
         return Ok(new ApiEnvelope<object>(true, list));
     }
@@ -1655,17 +1792,42 @@ public class SubscriptionsAndAdminController : ControllerBase
         var u = await _db.Users.FirstOrDefaultAsync(x => x.Id == id, ct) ?? throw new KeyNotFoundException("User not found.");
         u.IsSuspended = suspend;
         u.SuspensionReason = suspend ? (reason ?? "Suspended by Platform Administrator") : null;
+
+        if (suspend)
+        {
+            var activeSessions = await _db.UserSessions
+                .Where(s => s.UserId == u.Id && !s.IsRevoked)
+                .ToListAsync(ct);
+            var now = DateTime.UtcNow;
+            foreach (var sess in activeSessions)
+            {
+                sess.IsRevoked = true;
+                sess.RevokedAtUtc = now;
+                sess.RevocationReason = "UserSuspendedByAdmin";
+            }
+        }
+
         _audit.EnqueueAudit(suspend ? "User.Suspended" : "User.Unsuspended", nameof(Domain.Modules.Identity.User), u.Id.ToString());
         await _db.SaveChangesAsync(ct);
-        return Ok(new ApiEnvelope<object>(true, u));
+        AuthSessionSecurityTracker.InvalidateUser(u.Id);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            u.Id,
+            u.Email,
+            u.PhoneNumber,
+            u.IsSuspended,
+            u.SuspensionReason,
+            u.UpdatedAtUtc
+        }));
     }
 
     [Authorize]
     [HttpGet("admin/organisations")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetOrganisations(CancellationToken ct)
     {
-        RequireAdmin();
-        var orgs = await _db.Organisations.AsNoTracking().OrderByDescending(o => o.CreatedAtUtc).ToListAsync(ct);
+        RequireSupportOrAdmin();
+        var orgs = await _db.Organisations.AsNoTracking().OrderByDescending(o => o.CreatedAtUtc).Take(1000).ToListAsync(ct);
         return Ok(new ApiEnvelope<object>(true, orgs));
     }
 
@@ -1676,9 +1838,9 @@ public class SubscriptionsAndAdminController : ControllerBase
         [FromQuery] int pageSize = 8,
         CancellationToken ct = default)
     {
-        RequireAdmin();
+        RequireSupportOrAdmin();
         page = Math.Max(1, page);
-        pageSize = Math.Clamp(pageSize, 1, 1000);
+        pageSize = Math.Clamp(pageSize, 1, 250);
 
         var query = _db.PropertyListings.AsNoTracking()
             .OrderByDescending(l => l.IsFlaggedPotentialDuplicate)
@@ -1703,7 +1865,7 @@ public class SubscriptionsAndAdminController : ControllerBase
     [HttpPost("admin/listings/{id:guid}/moderate")]
     public async Task<ActionResult<ApiEnvelope<object>>> ModerateListing(Guid id, [FromQuery] ListingStatus newStatus, [FromQuery] string notes = "Reviewed by moderator", CancellationToken ct = default)
     {
-        RequireAdmin();
+        RequireSupportOrAdmin();
         var listing = await _db.PropertyListings.FirstOrDefaultAsync(l => l.Id == id, ct)
                       ?? throw new KeyNotFoundException("Listing not found.");
         var prev = listing.Status;
@@ -1873,11 +2035,14 @@ public class SubscriptionsAndAdminController : ControllerBase
         };
         _db.ListingSources.Add(source);
 
+        string candidateEndpoint = req.EndpointOrFeedPath?.Trim() ?? $"https://feeds.ogalandlord.ng/{code.ToLowerInvariant()}";
+        OgaLandLord.Infrastructure.Connectors.LiveConnectorWebScraperService.EnsureSafeExternalConnectorUrl(candidateEndpoint);
+
         var connector = new Domain.Modules.Discovery.SourceConnector
         {
             ListingSourceId = source.Id,
             ConnectorImplementationKey = "PartnerJsonFeed",
-            EndpointOrFeedPath = req.EndpointOrFeedPath?.Trim() ?? $"https://feeds.ogalandlord.ng/{code.ToLowerInvariant()}",
+            EndpointOrFeedPath = candidateEndpoint,
             HealthStatus = req.IsEnabled ? ConnectorHealthStatus.Healthy : ConnectorHealthStatus.Disabled,
             IsDisabled = !req.IsEnabled,
             ExtractionEnabled = req.ExtractionEnabled,
@@ -1932,6 +2097,10 @@ public class SubscriptionsAndAdminController : ControllerBase
             connector.Source.IsEnabled = req.IsEnabled;
         }
 
+        if (!string.IsNullOrWhiteSpace(req.EndpointOrFeedPath) && connector.ConnectorImplementationKey != "InternalMarketplace")
+        {
+            OgaLandLord.Infrastructure.Connectors.LiveConnectorWebScraperService.EnsureSafeExternalConnectorUrl(req.EndpointOrFeedPath.Trim());
+        }
         connector.EndpointOrFeedPath = req.EndpointOrFeedPath?.Trim() ?? connector.EndpointOrFeedPath;
         connector.ExtractionMode = string.IsNullOrWhiteSpace(req.ExtractionMode) ? connector.ExtractionMode : req.ExtractionMode.Trim();
         connector.SyncIntervalMinutes = Math.Clamp(req.SyncIntervalMinutes, 15, 10080);
@@ -2019,11 +2188,25 @@ public class SubscriptionsAndAdminController : ControllerBase
         [FromQuery] string? portalUrl = null)
     {
         static string H(string? s) => System.Net.WebUtility.HtmlEncode(s ?? string.Empty);
-        string safePortal = !string.IsNullOrWhiteSpace(portalUrl) && portalUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-            ? portalUrl
+        static bool IsAllowedPreviewUrl(string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+                return false;
+            if (!Uri.TryCreate(candidate.Trim(), UriKind.Absolute, out var uri) ||
+                !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                return false;
+            string host = uri.Host.ToLowerInvariant();
+            return AllowedPreviewPortalHostSuffixes.Any(suffix =>
+                host == suffix || host.EndsWith("." + suffix, StringComparison.OrdinalIgnoreCase));
+        }
+
+        string safePortal = IsAllowedPreviewUrl(portalUrl)
+            ? portalUrl!.Trim()
             : "https://nigeriapropertycentre.com/for-rent";
 
-        var photos = new[] { img1, img2, img3 }.Where(u => !string.IsNullOrWhiteSpace(u) && u.StartsWith("http", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var photos = new[] { img1, img2, img3 }
+            .Where(u => !string.IsNullOrWhiteSpace(u) && Uri.TryCreate(u.Trim(), UriKind.Absolute, out var pUri) && pUri.Scheme == Uri.UriSchemeHttps)
+            .ToArray();
         string heroImg = photos.FirstOrDefault() ?? "https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?auto=format&fit=crop&w=900&q=80";
 
         var thumbsHtml = new StringBuilder();
@@ -3939,11 +4122,11 @@ public class SubscriptionsAndAdminController : ControllerBase
         [FromQuery] string? user = null,
         [FromQuery] DateTime? fromUtc = null,
         [FromQuery] DateTime? toUtc = null,
-        [FromQuery] int limit = 500,
+        [FromQuery] int limit = 250,
         CancellationToken ct = default)
     {
-        RequireAdmin();
-        limit = Math.Clamp(limit, 25, 2000);
+        RequireSupportOrAdmin();
+        limit = Math.Clamp(limit, 25, 1000);
 
         DateTime? normalizedFrom = fromUtc.HasValue
             ? DateTime.SpecifyKind(fromUtc.Value, DateTimeKind.Utc)
@@ -3959,16 +4142,39 @@ public class SubscriptionsAndAdminController : ControllerBase
             rawAuditsQuery = rawAuditsQuery.Where(a => a.CreatedAtUtc >= normalizedFrom.Value);
         if (normalizedTo.HasValue)
             rawAuditsQuery = rawAuditsQuery.Where(a => a.CreatedAtUtc <= normalizedTo.Value);
+        if (!string.IsNullOrWhiteSpace(user) && Guid.TryParse(user.Trim(), out var filterActorGuid))
+            rawAuditsQuery = rawAuditsQuery.Where(a => a.ActorUserId == filterActorGuid);
+
+        int fetchCap = (!string.IsNullOrWhiteSpace(module) || !string.IsNullOrWhiteSpace(user))
+            ? Math.Clamp(limit * 4, 200, 2000)
+            : limit;
 
         var rawAudits = await rawAuditsQuery
             .OrderByDescending(a => a.CreatedAtUtc)
-            .Take(limit)
+            .Take(fetchCap)
             .ToListAsync(ct);
 
-        var allUsers = await _db.Users.AsNoTracking().ToListAsync(ct);
-        var allProfiles = await _db.UserProfiles.AsNoTracking().ToDictionaryAsync(p => p.UserId, ct);
-        var orgNames = await _db.Organisations.AsNoTracking().ToDictionaryAsync(o => o.Id, o => o.Name, ct);
-        var usersById = allUsers.ToDictionary(u => u.Id);
+        var distinctActorIds = rawAudits
+            .Where(a => a.ActorUserId.HasValue && a.ActorUserId.Value != Guid.Empty)
+            .Select(a => a.ActorUserId!.Value)
+            .Distinct()
+            .ToList();
+        var distinctOrgIds = rawAudits
+            .Where(a => a.OrganisationId.HasValue && a.OrganisationId.Value != Guid.Empty)
+            .Select(a => a.OrganisationId!.Value)
+            .Distinct()
+            .ToList();
+
+        var referencedUsers = distinctActorIds.Count == 0
+            ? new List<Domain.Modules.Identity.User>()
+            : await _db.Users.AsNoTracking().Where(u => distinctActorIds.Contains(u.Id)).ToListAsync(ct);
+        var allProfiles = distinctActorIds.Count == 0
+            ? new Dictionary<Guid, Domain.Modules.Identity.UserProfile>()
+            : await _db.UserProfiles.AsNoTracking().Where(p => distinctActorIds.Contains(p.UserId)).ToDictionaryAsync(p => p.UserId, ct);
+        var orgNames = distinctOrgIds.Count == 0
+            ? new Dictionary<Guid, string>()
+            : await _db.Organisations.AsNoTracking().Where(o => distinctOrgIds.Contains(o.Id)).ToDictionaryAsync(o => o.Id, o => o.Name, ct);
+        var usersById = referencedUsers.ToDictionary(u => u.Id);
 
         var enrichedAll = rawAudits.Select(a =>
         {
@@ -4043,7 +4249,7 @@ public class SubscriptionsAndAdminController : ControllerBase
             .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        var availableUsers = allUsers
+        var availableUsers = referencedUsers
             .Select(u =>
             {
                 allProfiles.TryGetValue(u.Id, out var p);
@@ -4078,7 +4284,7 @@ public class SubscriptionsAndAdminController : ControllerBase
 
         return Ok(new ApiEnvelope<object>(true, new
         {
-            AuditLogs = filtered.ToList(),
+            AuditLogs = filtered.Take(limit).ToList(),
             AvailableModules = availableModules,
             AvailableUsers = availableUsers,
             SecurityEvents = security,
@@ -4097,6 +4303,21 @@ public class SubscriptionsAndAdminController : ControllerBase
     public async Task<ActionResult<ApiEnvelope<object>>> PurgeAllTenanciesAndTenants(CancellationToken ct)
     {
         RequireAdmin();
+
+        var runtime = await _db.PlatformRuntimeSettings.AsNoTracking()
+            .OrderByDescending(s => s.UpdatedAtUtc)
+            .FirstOrDefaultAsync(ct);
+        if (_env?.IsProduction() == true || runtime?.IsLiveMode == true)
+        {
+            _audit.LogSecurityEvent(
+                "DestructivePurgeBlockedInLive",
+                "Critical",
+                "Blocked attempt to execute global tenant/tenancy purge while platform is in Live/Production mode.",
+                _currentUser.UserId);
+            await _db.SaveChangesAsync(ct);
+            throw new UnauthorizedAccessException(
+                "Global tenant and tenancy purge is strictly prohibited when OgaLandLord is operating in Live or Production mode.");
+        }
 
         // 1. Identify protected non-tenant accounts (Admins, Support, Landlords, Property Managers, Organisation Staff)
         var adminUserIds = await _db.UserRoleAssignments.AsNoTracking()

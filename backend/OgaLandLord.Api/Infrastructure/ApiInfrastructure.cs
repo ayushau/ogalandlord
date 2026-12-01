@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Security.Claims;
+using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
@@ -8,8 +10,130 @@ using OgaLandLord.Domain.Common;
 
 namespace OgaLandLord.Api.Infrastructure;
 
+public static class AuthSessionSecurityTracker
+{
+    private sealed record CachedAuthStatus(bool IsValid, string? DenialReason, DateTime ExpiresAtUtc);
+
+    private static readonly ConcurrentDictionary<string, CachedAuthStatus> Cache = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<Guid, DateTime> UserRevokedAfterUtc = new();
+
+    /// <summary>Set at startup by <see cref="RealtimeRelaySubscriberService"/> to broadcast revocations to other instances.</summary>
+    public static Action<Guid>? RevocationPublisher { get; set; }
+
+    /// <summary>Invalidates cached session state for the user on this instance and on every other API instance.</summary>
+    public static void InvalidateUser(Guid userId)
+    {
+        InvalidateUserLocal(userId);
+        try { RevocationPublisher?.Invoke(userId); } catch { /* best effort; local revocation already applied */ }
+    }
+
+    /// <summary>Applies a revocation to this instance only (also used when one arrives from another instance).</summary>
+    public static void InvalidateUserLocal(Guid userId)
+    {
+        UserRevokedAfterUtc[userId] = DateTime.UtcNow;
+        string prefix = $"{userId:N}:";
+        foreach (var key in Cache.Keys)
+        {
+            if (key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                Cache.TryRemove(key, out _);
+            }
+        }
+    }
+
+    public static async Task<(bool IsValid, string? DenialReason)> ValidateActivePrincipalAsync(
+        IAppDbContext db,
+        ClaimsPrincipal? principal,
+        CancellationToken ct = default)
+    {
+        if (principal?.Identity?.IsAuthenticated != true)
+            return (false, "Unauthenticated.");
+
+        var sub = principal.FindFirstValue(ClaimTypes.NameIdentifier) ?? principal.FindFirstValue("sub");
+        if (!Guid.TryParse(sub, out var userId))
+            return (false, "Invalid token subject.");
+
+        var sidRaw = principal.FindFirstValue("sid");
+        Guid? sessionId = Guid.TryParse(sidRaw, out var parsedSid) ? parsedSid : null;
+
+        // Check in-process immediate revocation watermark for tokens without sid (if issued before revocation)
+        if (!sessionId.HasValue && UserRevokedAfterUtc.TryGetValue(userId, out var revokedAt))
+        {
+            var iatClaim = principal.FindFirstValue("iat");
+            if (long.TryParse(iatClaim, out long iatUnix))
+            {
+                var issuedAt = DateTimeOffset.FromUnixTimeSeconds(iatUnix).UtcDateTime;
+                if (issuedAt <= revokedAt)
+                    return (false, "Session has been invalidated.");
+            }
+            else
+            {
+                return (false, "Session has been invalidated.");
+            }
+        }
+
+        string cacheKey = $"{userId:N}:{(sessionId.HasValue ? sessionId.Value.ToString("N") : "nosid")}";
+        var now = DateTime.UtcNow;
+        if (Cache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAtUtc > now)
+        {
+            return (cached.IsValid, cached.DenialReason);
+        }
+
+        var userState = await db.Users.AsNoTracking()
+            .Where(u => u.Id == userId)
+            .Select(u => new { u.IsSuspended, u.LockedOutUntilUtc })
+            .FirstOrDefaultAsync(ct);
+
+        if (userState is null)
+            return CacheAndReturn(cacheKey, false, "User account no longer exists.", now);
+
+        if (userState.IsSuspended)
+            return CacheAndReturn(cacheKey, false, "Account has been suspended.", now);
+
+        if (userState.LockedOutUntilUtc.HasValue && userState.LockedOutUntilUtc.Value > now)
+            return CacheAndReturn(cacheKey, false, "Account is temporarily locked.", now);
+
+        if (sessionId.HasValue)
+        {
+            var sessionState = await db.UserSessions.AsNoTracking()
+                .Where(s => s.Id == sessionId.Value && s.UserId == userId)
+                .Select(s => new { s.IsRevoked, s.ExpiresAtUtc, s.DeviceId })
+                .FirstOrDefaultAsync(ct);
+
+            if (sessionState is null || sessionState.IsRevoked || sessionState.ExpiresAtUtc <= now)
+                return CacheAndReturn(cacheKey, false, "Session has been logged out or revoked.", now);
+
+            if (sessionState.DeviceId.HasValue)
+            {
+                bool deviceRevoked = await db.UserDevices.AsNoTracking()
+                    .AnyAsync(d => d.Id == sessionState.DeviceId.Value && d.IsRevoked, ct);
+                if (deviceRevoked)
+                    return CacheAndReturn(cacheKey, false, "Device access has been revoked.", now);
+            }
+        }
+
+        return CacheAndReturn(cacheKey, true, null, now);
+    }
+
+    private static (bool IsValid, string? DenialReason) CacheAndReturn(string key, bool valid, string? reason, DateTime now)
+    {
+        if (Cache.Count > 20_000)
+        {
+            foreach (var kv in Cache)
+            {
+                if (kv.Value.ExpiresAtUtc <= now)
+                    Cache.TryRemove(kv.Key, out _);
+            }
+        }
+
+        Cache[key] = new CachedAuthStatus(valid, reason, now.AddSeconds(valid ? 10 : 30));
+        return (valid, reason);
+    }
+}
+
 public class HttpUserContext : ICurrentUserContext
 {
+    private const string VerifiedOrgItemKey = "VerifiedOrganisationId";
     private readonly IHttpContextAccessor _httpContextAccessor;
 
     public HttpUserContext(IHttpContextAccessor httpContextAccessor)
@@ -28,12 +152,35 @@ public class HttpUserContext : ICurrentUserContext
         }
     }
 
+    public Guid? SessionId
+    {
+        get
+        {
+            var sid = Ctx?.User?.FindFirstValue("sid");
+            return Guid.TryParse(sid, out var id) ? id : null;
+        }
+    }
+
     public string? Email => Ctx?.User?.FindFirstValue(ClaimTypes.Email) ?? Ctx?.User?.FindFirstValue("email");
+
+    public Guid? VerifiedOrganisationId =>
+        Ctx?.Items.TryGetValue(VerifiedOrgItemKey, out var val) == true && val is Guid g ? g : null;
+
+    public void SetVerifiedOrganisationId(Guid orgId)
+    {
+        if (Ctx is not null)
+        {
+            Ctx.Items[VerifiedOrgItemKey] = orgId;
+        }
+    }
 
     public Guid? ActiveOrganisationId
     {
         get
         {
+            if (VerifiedOrganisationId.HasValue)
+                return VerifiedOrganisationId;
+
             var headerOrg = Ctx?.Request.Headers["X-Organisation-Id"].FirstOrDefault();
             if (Guid.TryParse(headerOrg, out var hId)) return hId;
 
@@ -73,6 +220,71 @@ public class HttpUserContext : ICurrentUserContext
     public bool IsAdminOrSupport => IsPlatformAdmin || IsSupportAdmin;
 }
 
+public sealed record VerifiedOrgAccessContext(
+    Guid OrganisationId,
+    SystemRole Role,
+    bool CanAccessAllProperties,
+    IReadOnlySet<Guid>? AllowedPropertyIds)
+{
+    public bool CanAccessProperty(Guid propertyId) =>
+        CanAccessAllProperties ||
+        Role is SystemRole.PlatformAdministrator or SystemRole.OrganisationOwner or SystemRole.OrganisationAdministrator ||
+        (AllowedPropertyIds is not null && AllowedPropertyIds.Contains(propertyId));
+
+    public void EnsurePropertyAccess(Guid propertyId)
+    {
+        if (!CanAccessProperty(propertyId))
+            throw new UnauthorizedAccessException("Access denied: Your staff account is not assigned to this property.");
+    }
+}
+
+public static class OrgRoleSets
+{
+    public static readonly IReadOnlySet<SystemRole> OwnerAndAdmin = new HashSet<SystemRole>
+    {
+        SystemRole.OrganisationOwner,
+        SystemRole.OrganisationAdministrator
+    };
+
+    public static readonly IReadOnlySet<SystemRole> FinanceManagers = new HashSet<SystemRole>
+    {
+        SystemRole.OrganisationOwner,
+        SystemRole.OrganisationAdministrator,
+        SystemRole.FinanceOfficer
+    };
+
+    public static readonly IReadOnlySet<SystemRole> FinanceViewers = new HashSet<SystemRole>
+    {
+        SystemRole.OrganisationOwner,
+        SystemRole.OrganisationAdministrator,
+        SystemRole.FinanceOfficer,
+        SystemRole.PropertyManager
+    };
+
+    public static readonly IReadOnlySet<SystemRole> PortfolioManagers = new HashSet<SystemRole>
+    {
+        SystemRole.OrganisationOwner,
+        SystemRole.OrganisationAdministrator,
+        SystemRole.PropertyManager
+    };
+
+    public static readonly IReadOnlySet<SystemRole> MaintenanceStaff = new HashSet<SystemRole>
+    {
+        SystemRole.OrganisationOwner,
+        SystemRole.OrganisationAdministrator,
+        SystemRole.PropertyManager,
+        SystemRole.MaintenanceOfficer
+    };
+
+    public static readonly IReadOnlySet<SystemRole> ListingStaff = new HashSet<SystemRole>
+    {
+        SystemRole.OrganisationOwner,
+        SystemRole.OrganisationAdministrator,
+        SystemRole.PropertyManager,
+        SystemRole.PropertyAgent
+    };
+}
+
 public static class OrgAccessGuard
 {
     public static async Task<Guid> RequireOrgMembershipAsync(
@@ -81,34 +293,118 @@ public static class OrgAccessGuard
         Guid? requestedOrgId = null,
         CancellationToken ct = default)
     {
+        var access = await RequireOrgAccessAsync(db, user, requestedOrgId, allowedRoles: null, requiredPropertyId: null, ct);
+        return access.OrganisationId;
+    }
+
+    public static async Task<VerifiedOrgAccessContext> RequireOrgRolesAsync(
+        IAppDbContext db,
+        ICurrentUserContext user,
+        IReadOnlySet<SystemRole> allowedRoles,
+        Guid? requestedOrgId = null,
+        Guid? requiredPropertyId = null,
+        CancellationToken ct = default)
+    {
+        return await RequireOrgAccessAsync(db, user, requestedOrgId, allowedRoles, requiredPropertyId, ct);
+    }
+
+    public static async Task<VerifiedOrgAccessContext> RequireOrgAccessAsync(
+        IAppDbContext db,
+        ICurrentUserContext user,
+        Guid? requestedOrgId = null,
+        IReadOnlySet<SystemRole>? allowedRoles = null,
+        Guid? requiredPropertyId = null,
+        CancellationToken ct = default)
+    {
         if (!user.UserId.HasValue)
             throw new UnauthorizedAccessException("Authentication required.");
 
         if (user.IsPlatformAdmin && requestedOrgId.HasValue)
-            return requestedOrgId.Value;
+        {
+            user.SetVerifiedOrganisationId(requestedOrgId.Value);
+            return new VerifiedOrgAccessContext(requestedOrgId.Value, SystemRole.PlatformAdministrator, true, null);
+        }
 
         var targetOrgId = requestedOrgId ?? user.ActiveOrganisationId;
 
-        if (targetOrgId.HasValue)
+        var membershipQuery =
+            from m in db.UserOrganisationMemberships.AsNoTracking()
+            join o in db.Organisations.AsNoTracking() on m.OrganisationId equals o.Id
+            where m.UserId == user.UserId.Value && m.IsActive
+            select new
+            {
+                m.OrganisationId,
+                m.Role,
+                m.CanAccessAllProperties,
+                m.AssignedPropertyIdsJson,
+                OrgIsActive = o.IsActive
+            };
+
+        var resolved = targetOrgId.HasValue
+            ? await membershipQuery.FirstOrDefaultAsync(x => x.OrganisationId == targetOrgId.Value, ct)
+            : await membershipQuery.FirstOrDefaultAsync(ct);
+
+        if (resolved is null)
         {
-            bool member = await db.UserOrganisationMemberships.AsNoTracking()
-                .AnyAsync(m => m.UserId == user.UserId.Value && m.OrganisationId == targetOrgId.Value && m.IsActive, ct);
-
-            if (!member)
-                throw new UnauthorizedAccessException("Access denied: You are not an active member of this organisation.");
-
-            return targetOrgId.Value;
+            throw new UnauthorizedAccessException(targetOrgId.HasValue
+                ? "Access denied: You are not an active member of this organisation."
+                : "No active landlord or property management organisation found on your account.");
         }
 
-        var fallbackOrg = await db.UserOrganisationMemberships.AsNoTracking()
-            .Where(m => m.UserId == user.UserId.Value && m.IsActive)
-            .Select(m => (Guid?)m.OrganisationId)
-            .FirstOrDefaultAsync(ct);
+        if (!resolved.OrgIsActive && !user.IsPlatformAdmin)
+        {
+            throw new UnauthorizedAccessException("Access denied: This landlord organisation has been disabled by platform administration.");
+        }
 
-        if (!fallbackOrg.HasValue)
-            throw new UnauthorizedAccessException("No active landlord or property management organisation found on your account.");
+        if (allowedRoles is { Count: > 0 } && !user.IsPlatformAdmin && !allowedRoles.Contains(resolved.Role))
+        {
+            throw new UnauthorizedAccessException(
+                $"Access denied: Your organisation role ({resolved.Role}) does not have permission to perform this action.");
+        }
 
-        return fallbackOrg.Value;
+        bool fullPropertyScope = resolved.CanAccessAllProperties ||
+                                 resolved.Role is SystemRole.OrganisationOwner or SystemRole.OrganisationAdministrator;
+
+        HashSet<Guid>? allowedProps = null;
+        if (!fullPropertyScope)
+        {
+            allowedProps = ParseAssignedPropertyIds(resolved.AssignedPropertyIdsJson);
+        }
+
+        var ctx = new VerifiedOrgAccessContext(resolved.OrganisationId, resolved.Role, fullPropertyScope, allowedProps);
+        if (requiredPropertyId.HasValue)
+        {
+            ctx.EnsurePropertyAccess(requiredPropertyId.Value);
+        }
+
+        user.SetVerifiedOrganisationId(resolved.OrganisationId);
+        return ctx;
+    }
+
+    private static HashSet<Guid> ParseAssignedPropertyIds(string? json)
+    {
+        var result = new HashSet<Guid>();
+        if (string.IsNullOrWhiteSpace(json))
+            return result;
+
+        try
+        {
+            var ids = JsonSerializer.Deserialize<List<Guid>>(json);
+            if (ids is not null)
+            {
+                foreach (var id in ids)
+                {
+                    if (id != Guid.Empty)
+                        result.Add(id);
+                }
+            }
+        }
+        catch
+        {
+            // Fail closed (empty set) if malformed JSON was stored
+        }
+
+        return result;
     }
 }
 
@@ -132,17 +428,65 @@ public class CommunicationsHub : Hub
         await base.OnConnectedAsync();
     }
 
+    private async Task<bool> IsActiveConversationParticipantAsync(Guid conversationId, Guid userId)
+    {
+        bool isMember = await _db.ConversationMembers.AsNoTracking()
+            .AnyAsync(m => m.ConversationId == conversationId && m.UserId == userId && !m.IsBlocked);
+        if (!isMember)
+            return false;
+
+        var conv = await _db.Conversations.AsNoTracking()
+            .Where(c => c.Id == conversationId)
+            .Select(c => new { c.OrganisationId, c.ConversationType, c.PropertyId })
+            .FirstOrDefaultAsync();
+        if (conv is null)
+            return false;
+
+        bool isPlatformAdmin = Context.User?.IsInRole(SystemRole.PlatformAdministrator.ToString()) == true;
+        if (isPlatformAdmin)
+            return true;
+
+        if (!conv.OrganisationId.HasValue || conv.ConversationType == ConversationType.MarketplaceEnquiry)
+            return true;
+
+        bool isOrgStaff = await (
+            from m in _db.UserOrganisationMemberships.AsNoTracking()
+            join o in _db.Organisations.AsNoTracking() on m.OrganisationId equals o.Id
+            where m.OrganisationId == conv.OrganisationId.Value && m.UserId == userId && m.IsActive && o.IsActive
+            select m.Id
+        ).AnyAsync();
+        if (isOrgStaff)
+            return true;
+
+        // Tenant participant: must hold an active, enabled, portal-consented tenancy in this organisation
+        var activeTenancies = await (
+            from t in _db.Tenancies.AsNoTracking()
+            join tn in _db.Tenants.AsNoTracking() on t.TenantId equals tn.Id
+            where t.OrganisationId == conv.OrganisationId.Value &&
+                  tn.UserId == userId &&
+                  tn.IsEnabled &&
+                  tn.PortalConsentAccepted &&
+                  (t.Status == TenancyStatus.Active || t.Status == TenancyStatus.ExpiringSoon || t.Status == TenancyStatus.PendingInvitation)
+            select new { t.Id, t.PropertyId }
+        ).ToListAsync();
+
+        if (activeTenancies.Count == 0)
+            return false;
+
+        if (conv.PropertyId.HasValue && activeTenancies.All(t => t.PropertyId != conv.PropertyId.Value))
+            return false;
+
+        return true;
+    }
+
     public async Task JoinConversation(Guid conversationId)
     {
         var sub = Context.User?.FindFirstValue(ClaimTypes.NameIdentifier) ?? Context.User?.FindFirstValue("sub");
         if (!Guid.TryParse(sub, out var userId))
             throw new HubException("Unauthenticated.");
 
-        // SRS FR-COM-007: Enforce conversation membership authorisation
-        bool isMember = await _db.ConversationMembers.AsNoTracking()
-            .AnyAsync(m => m.ConversationId == conversationId && m.UserId == userId && !m.IsBlocked);
-
-        if (!isMember)
+        // SRS FR-COM-007 + Multi-Tenant Isolation: Enforce active membership & active tenancy/staff relationship
+        if (!await IsActiveConversationParticipantAsync(conversationId, userId))
             throw new HubException("Not authorised to join this conversation.");
 
         await Groups.AddToGroupAsync(Context.ConnectionId, $"conv:{conversationId}");
@@ -152,6 +496,9 @@ public class CommunicationsHub : Hub
     {
         var sub = Context.User?.FindFirstValue(ClaimTypes.NameIdentifier) ?? Context.User?.FindFirstValue("sub");
         if (!Guid.TryParse(sub, out var userId))
+            return;
+
+        if (!await IsActiveConversationParticipantAsync(conversationId, userId))
             return;
 
         var members = await _db.ConversationMembers.AsNoTracking()
@@ -325,6 +672,18 @@ public class CorrelationAndExceptionMiddleware
         context.Response.Headers["Referrer-Policy"] = "strict-origin-when-cross-origin";
         context.Response.Headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(self)";
         context.Response.Headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
+
+        context.Response.OnStarting(() =>
+        {
+            var contentType = context.Response.ContentType;
+            if (!string.IsNullOrWhiteSpace(contentType) &&
+                contentType.StartsWith("text/html", StringComparison.OrdinalIgnoreCase))
+            {
+                context.Response.Headers["Content-Security-Policy"] =
+                    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+            }
+            return Task.CompletedTask;
+        });
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
 
@@ -608,6 +967,6 @@ public class CorrelationAndExceptionMiddleware
         if (ex is System.Text.Json.JsonException)
             return $"The submitted data or upstream service response contained malformed JSON (Ref: {shortRef}).";
 
-        return $"The server encountered an unexpected error ({ex.GetType().Name}) while processing your request. Please check your entries and try again (Ref: {shortRef}).";
+        return $"The server encountered an unexpected error while processing your request. Please check your entries and try again (Ref: {shortRef}).";
     }
 }

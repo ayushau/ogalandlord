@@ -19,6 +19,7 @@ import { ActionButton } from '@shared-ui/ActionButton';
 import { ModalErrorAlert, parseApiErrorResponse } from '@shared-ui/StatusBanner';
 import { formatNaira } from '@shared-ui/tokens';
 import { API_BASE, apiFetch } from '../lib/api';
+import { getAccessToken } from '../lib/tokenStore';
 
 export interface TenantBillItem {
   id: string;
@@ -160,7 +161,7 @@ export const TenantUpcomingBillsModule: React.FC<TenantUpcomingBillsModuleProps>
 
     setUploadingReceipt(true);
     try {
-      const token = localStorage.getItem('ogl_access_token') || '';
+      const token = getAccessToken() || '';
       const fd = new FormData();
       fd.append('file', file);
       const qs = activeTenancyId ? `?tenancyId=${encodeURIComponent(activeTenancyId)}` : '';

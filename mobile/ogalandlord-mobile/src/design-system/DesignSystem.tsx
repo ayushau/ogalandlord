@@ -11,7 +11,8 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { COLORS, formatNaira } from '../theme/colors';
+import { Feather } from '@expo/vector-icons';
+import { COLORS, FLAT_GLOSS, formatNaira, useResponsiveLayout } from '../theme/colors';
 import {
   LANGUAGE_OPTIONS,
   SupportedLanguage,
@@ -24,10 +25,99 @@ import {
   stopSpeakingAloud,
 } from '../voice/voiceService';
 
+type FeatherIconName = React.ComponentProps<typeof Feather>['name'];
+
 /**
- * Official OgaLandLord House-Mark Logo (pure React Native primitives for 60fps rendering on all devices)
+ * Maps any Feather icon name OR legacy emoji/glyph to a single consistent
+ * Feather stroke icon so zero emojis appear in professional interface controls.
  */
-export const OgaHouseLogo: React.FC<{ size?: number }> = ({ size = 40 }) => {
+const ICON_ALIAS_MAP: Record<string, FeatherIconName> = {
+  '＋': 'plus',
+  '+': 'plus',
+  '🏠': 'home',
+  '🏘️': 'home',
+  '🏢': 'layers',
+  '🏗️': 'plus-square',
+  '👥': 'users',
+  '👔': 'user-check',
+  '📒': 'credit-card',
+  '💰': 'credit-card',
+  '💳': 'credit-card',
+  '🧾': 'file-text',
+  '📜': 'file-text',
+  '📄': 'file',
+  '📥': 'download',
+  '📤': 'upload',
+  '📎': 'paperclip',
+  '📷': 'camera',
+  '🖼️': 'image',
+  '🧰': 'briefcase',
+  '🔧': 'tool',
+  '🛠️': 'tool',
+  '⚙️': 'settings',
+  '🎙️': 'mic',
+  '🗣️': 'mic',
+  '🔊': 'volume-2',
+  '⏹': 'square',
+  '🔔': 'bell',
+  '📢': 'bell',
+  '💬': 'message-square',
+  '🤖': 'cpu',
+  '✨': 'zap',
+  '🔑': 'key',
+  '🔒': 'lock',
+  '🛡️': 'shield',
+  '🤝': 'shield',
+  '🌐': 'globe',
+  '📍': 'map-pin',
+  '🕒': 'clock',
+  '⏳': 'clock',
+  '⏰': 'clock',
+  '📅': 'calendar',
+  '📊': 'bar-chart-2',
+  '🔍': 'search',
+  '🚪': 'log-out',
+  '☰': 'menu',
+  '✕': 'x',
+  '✓': 'check',
+  '✅': 'check-circle',
+  '⚠': 'alert-triangle',
+  '⚠️': 'alert-triangle',
+  '❗': 'alert-circle',
+  '📡': 'wifi-off',
+  '↻': 'refresh-cw',
+  '→': 'arrow-right',
+  '←': 'arrow-left',
+  '▾': 'chevron-down',
+  '›': 'chevron-right',
+  '•': 'disc',
+};
+
+export const resolveFeatherIcon = (icon?: string): FeatherIconName | null => {
+  if (!icon) return null;
+  const trimmed = icon.trim();
+  if (!trimmed) return null;
+  if (ICON_ALIAS_MAP[trimmed]) return ICON_ALIAS_MAP[trimmed];
+  if (/^[a-z0-9-]+$/i.test(trimmed)) {
+    return trimmed as FeatherIconName;
+  }
+  return 'circle';
+};
+
+export const AppIcon: React.FC<{
+  name?: string;
+  size?: number;
+  color?: string;
+}> = ({ name, size = 16, color = COLORS.charcoal }) => {
+  const resolved = resolveFeatherIcon(name);
+  if (!resolved) return null;
+  return <Feather name={resolved} size={size} color={color} />;
+};
+
+/**
+ * Official OgaLandLord Geometric Brand Mark
+ */
+export const OgaHouseLogo: React.FC<{ size?: number }> = ({ size = 34 }) => {
   return (
     <View
       accessible
@@ -35,13 +125,10 @@ export const OgaHouseLogo: React.FC<{ size?: number }> = ({ size = 40 }) => {
       accessibilityLabel="OgaLandLord logo"
       style={[
         styles.logoContainer,
-        { width: size, height: size, borderRadius: Math.round(size * 0.3) },
+        { width: size, height: size, borderRadius: 6 },
       ]}
     >
-      <View style={styles.logoRoof} />
-      <View style={styles.logoBody}>
-        <View style={styles.logoDoor} />
-      </View>
+      <Feather name="home" size={Math.round(size * 0.52)} color={COLORS.white} />
     </View>
   );
 };
@@ -64,25 +151,22 @@ export const PrimaryButton: React.FC<{
       accessibilityState={{ disabled: isDisabled, busy: Boolean(loading) }}
       onPress={onPress}
       disabled={isDisabled}
-      activeOpacity={0.85}
+      activeOpacity={0.86}
       style={[
         styles.primaryBtn,
-        isDisabled && { opacity: 0.55 },
+        isDisabled && { opacity: 0.52 },
         style,
       ]}
     >
+      {Platform.OS !== 'web' ? (
+        <View pointerEvents="none" style={styles.glossTopHighlight} />
+      ) : null}
       {loading ? (
         <ActivityIndicator size="small" color={COLORS.white} />
       ) : (
         <View style={styles.btnInnerRow}>
-          {icon ? <Text style={{ fontSize: fs(15) }}>{icon}</Text> : null}
-          <Text
-            style={[styles.primaryBtnText, { fontSize: fs(13.5), flexShrink: 1 }]}
-            numberOfLines={1}
-            adjustsFontSizeToFit
-            minimumFontScale={0.8}
-            maxFontSizeMultiplier={1.1}
-          >
+          {icon ? <AppIcon name={icon} size={15} color={COLORS.white} /> : null}
+          <Text style={[styles.primaryBtnText, { fontSize: fs(13) }]}>
             {label}
           </Text>
         </View>
@@ -106,21 +190,42 @@ export const SecondaryButton: React.FC<{
       accessibilityLabel={label}
       onPress={onPress}
       disabled={disabled}
-      activeOpacity={0.85}
+      activeOpacity={0.86}
       style={[styles.secondaryBtn, disabled && { opacity: 0.5 }, style]}
     >
       <View style={styles.btnInnerRow}>
-        {icon ? <Text style={{ fontSize: fs(14.5) }}>{icon}</Text> : null}
-        <Text
-          style={[styles.secondaryBtnText, { fontSize: fs(13), flexShrink: 1 }]}
-          numberOfLines={1}
-          adjustsFontSizeToFit
-          minimumFontScale={0.8}
-          maxFontSizeMultiplier={1.1}
-        >
+        {icon ? <AppIcon name={icon} size={15} color={COLORS.deepGreen} /> : null}
+        <Text style={[styles.secondaryBtnText, { fontSize: fs(13) }]}>
           {label}
         </Text>
       </View>
+    </TouchableOpacity>
+  );
+};
+
+export const TertiaryButton: React.FC<{
+  label: string;
+  icon?: string;
+  onPress: () => void;
+  disabled?: boolean;
+  color?: string;
+  style?: any;
+}> = ({ label, icon, onPress, disabled, color = COLORS.deepGreen, style }) => {
+  const { fs } = usePreferences();
+  return (
+    <TouchableOpacity
+      accessible
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={onPress}
+      disabled={disabled}
+      activeOpacity={0.75}
+      style={[styles.tertiaryBtn, disabled && { opacity: 0.5 }, style]}
+    >
+      {icon ? <AppIcon name={icon} size={14} color={color} /> : null}
+      <Text style={[styles.tertiaryBtnText, { fontSize: fs(12.5), color }]}>
+        {label}
+      </Text>
     </TouchableOpacity>
   );
 };
@@ -131,9 +236,11 @@ export const DangerButton: React.FC<{
   onPress: () => void;
   loading?: boolean;
   disabled?: boolean;
+  solid?: boolean;
   style?: any;
-}> = ({ label, icon, onPress, loading, disabled, style }) => {
+}> = ({ label, icon, onPress, loading, disabled, solid = false, style }) => {
   const { fs } = usePreferences();
+  const fg = solid ? COLORS.white : COLORS.error;
   return (
     <TouchableOpacity
       accessible
@@ -141,21 +248,20 @@ export const DangerButton: React.FC<{
       accessibilityLabel={label}
       onPress={onPress}
       disabled={Boolean(disabled || loading)}
-      activeOpacity={0.85}
-      style={[styles.dangerBtn, (disabled || loading) && { opacity: 0.55 }, style]}
+      activeOpacity={0.86}
+      style={[
+        styles.dangerBtn,
+        solid && { backgroundColor: COLORS.error, borderColor: '#A93838' },
+        (disabled || loading) && { opacity: 0.55 },
+        style,
+      ]}
     >
       {loading ? (
-        <ActivityIndicator size="small" color={COLORS.error} />
+        <ActivityIndicator size="small" color={fg} />
       ) : (
         <View style={styles.btnInnerRow}>
-          {icon ? <Text style={{ fontSize: fs(14) }}>{icon}</Text> : null}
-          <Text
-            style={[styles.dangerBtnText, { fontSize: fs(12.5), flexShrink: 1 }]}
-            numberOfLines={1}
-            adjustsFontSizeToFit
-            minimumFontScale={0.8}
-            maxFontSizeMultiplier={1.1}
-          >
+          {icon ? <AppIcon name={icon} size={14} color={fg} /> : null}
+          <Text style={[styles.dangerBtnText, { fontSize: fs(12.5), color: fg }]}>
             {label}
           </Text>
         </View>
@@ -173,30 +279,212 @@ export const StatusBadge: React.FC<{
 }> = ({ label, tone = 'neutral', icon }) => {
   const { fs } = usePreferences();
   const palette = {
-    success: { bg: COLORS.successBg, border: COLORS.emerald, text: COLORS.deepGreen, defaultIcon: '✓' },
-    warning: { bg: COLORS.warningBg, border: COLORS.mutedGold, text: '#855800', defaultIcon: '⏳' },
-    danger: { bg: COLORS.errorBg, border: COLORS.error, text: '#9F2D2D', defaultIcon: '⚠' },
-    info: { bg: COLORS.infoBg, border: COLORS.info, text: '#1C538E', defaultIcon: '🔧' },
-    neutral: { bg: COLORS.warmIvory, border: COLORS.border, text: COLORS.slate, defaultIcon: '•' },
+    success: { bg: '#E9F6EE', border: '#B7E1C9', text: '#075B3D', icon: 'check' },
+    warning: { bg: '#FBF8F0', border: '#E6D7B8', text: '#8C5E12', icon: 'clock' },
+    danger: { bg: '#FDF2F2', border: '#EBC2C2', text: '#B83B3B', icon: 'alert-triangle' },
+    info: { bg: '#EEF5FC', border: '#BDD6F0', text: '#1E568F', icon: 'info' },
+    neutral: { bg: '#F3F6F4', border: '#D6DFDA', text: '#3B4842', icon: '' },
   }[tone];
+
+  // Strip leading emoji/symbol if caller embedded it inside label text
+  const cleanedLabel = label.replace(/^[\u2600-\u27BF\uD83C-\uDBFF\uDC00-\uDFFF✓⚠⏳⏰📄❗•]+\s*/, '');
+  const resolvedIcon = icon || palette.icon;
 
   return (
     <View
       accessible
-      accessibilityLabel={`Status: ${label}`}
+      accessibilityLabel={`Status: ${cleanedLabel}`}
       style={[
         styles.statusBadge,
         { backgroundColor: palette.bg, borderColor: palette.border },
       ]}
     >
-      <Text
-        style={[styles.statusBadgeText, { color: palette.text, fontSize: fs(10) }]}
-        numberOfLines={1}
-        ellipsizeMode="tail"
-        maxFontSizeMultiplier={1.08}
-      >
-        {icon ?? palette.defaultIcon} {label}
+      {resolvedIcon ? <AppIcon name={resolvedIcon} size={11} color={palette.text} /> : null}
+      <Text style={[styles.statusBadgeText, { color: palette.text, fontSize: fs(10.5) }]}>
+        {cleanedLabel}
       </Text>
+    </View>
+  );
+};
+
+/**
+ * Structured multi-row wrapping segmented navigation / filter bar.
+ * Guarantees zero clipped or hidden labels across 320px–1440px.
+ */
+export interface SegmentedTabItem<T extends string = string> {
+  key: T;
+  label: string;
+  count?: number | string;
+  tone?: 'default' | 'danger' | 'success';
+}
+
+export const SegmentedTabBar = <T extends string = string>({
+  items,
+  activeKey,
+  onSelect,
+  variant = 'container',
+}: {
+  items: SegmentedTabItem<T>[];
+  activeKey: T;
+  onSelect: (key: T) => void;
+  variant?: 'container' | 'chips';
+}) => {
+  const { fs } = usePreferences();
+  const { isUltraNarrow } = useResponsiveLayout();
+
+  if (variant === 'chips') {
+    return (
+      <View style={styles.filterWrapRow}>
+        {items.map((item) => {
+          const active = item.key === activeKey;
+          const isDanger = item.tone === 'danger' && !active;
+          return (
+            <TouchableOpacity
+              key={item.key}
+              accessible
+              accessibilityRole="tab"
+              accessibilityState={{ selected: active }}
+              onPress={() => onSelect(item.key)}
+              activeOpacity={0.85}
+              style={[
+                styles.filterChipRect,
+                active && styles.filterChipRectActive,
+                isUltraNarrow && { flexGrow: 1 },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.filterChipRectText,
+                  { fontSize: fs(12) },
+                  isDanger && { color: COLORS.error },
+                  active && { color: COLORS.white, fontWeight: '700' },
+                ]}
+              >
+                {item.label}
+                {item.count !== undefined ? ` (${item.count})` : ''}
+              </Text>
+            </TouchableOpacity>
+          );
+        })}
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.segmentedOuter}>
+      {items.map((item) => {
+        const active = item.key === activeKey;
+        const countColor = active
+          ? COLORS.white
+          : item.tone === 'danger'
+            ? COLORS.error
+            : COLORS.slate;
+        return (
+          <TouchableOpacity
+            key={item.key}
+            accessible
+            accessibilityRole="tab"
+            accessibilityState={{ selected: active }}
+            onPress={() => onSelect(item.key)}
+            activeOpacity={0.85}
+            style={[
+              styles.segmentedCell,
+              isUltraNarrow ? { minWidth: '47%' } : { minWidth: 96 },
+              active && styles.segmentedCellActive,
+            ]}
+          >
+            <Text
+              style={[
+                styles.segmentedCellLabel,
+                { fontSize: fs(12) },
+                item.tone === 'danger' && !active && { color: COLORS.error },
+                active && { color: COLORS.white, fontWeight: '700' },
+              ]}
+            >
+              {item.label}
+            </Text>
+            {item.count !== undefined ? (
+              <View
+                style={[
+                  styles.segmentedCountBadge,
+                  active ? styles.segmentedCountBadgeActive : null,
+                ]}
+              >
+                <Text
+                  style={{
+                    fontSize: fs(10.5),
+                    fontWeight: '700',
+                    color: countColor,
+                  }}
+                >
+                  {item.count}
+                </Text>
+              </View>
+            ) : null}
+          </TouchableOpacity>
+        );
+      })}
+    </View>
+  );
+};
+
+/**
+ * Professional informational / compliance callout banner (Section 6C)
+ */
+export const ComplianceCalloutBanner: React.FC<{
+  message: string;
+  icon?: string;
+}> = ({ message, icon = 'shield' }) => {
+  const { fs } = usePreferences();
+  return (
+    <View style={styles.complianceBanner}>
+      <View style={{ marginTop: 1 }}>
+        <AppIcon name={icon} size={16} color="#9A6B16" />
+      </View>
+      <Text style={[styles.complianceBannerText, { fontSize: fs(12) }]}>
+        {message}
+      </Text>
+    </View>
+  );
+};
+
+/**
+ * Full-width labelled rectangular search input with clear icon (Section 6G)
+ */
+export const SearchInputField: React.FC<{
+  label?: string;
+  value: string;
+  onChangeText: (v: string) => void;
+  placeholder?: string;
+}> = ({ label, value, onChangeText, placeholder = 'Search…' }) => {
+  const { fs } = usePreferences();
+  return (
+    <View style={{ gap: 5 }}>
+      {label ? (
+        <Text style={[styles.searchFieldLabel, { fontSize: fs(12) }]}>{label}</Text>
+      ) : null}
+      <View style={styles.searchFieldBox}>
+        <AppIcon name="search" size={16} color={COLORS.slate} />
+        <TextInput
+          value={value}
+          onChangeText={onChangeText}
+          placeholder={placeholder}
+          placeholderTextColor={COLORS.mutedText}
+          accessibilityLabel={label || placeholder}
+          style={[styles.searchFieldInput, { fontSize: fs(13.5) }]}
+        />
+        {value.length > 0 ? (
+          <TouchableOpacity
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel="Clear search"
+            onPress={() => onChangeText('')}
+            style={styles.searchClearBtn}
+          >
+            <AppIcon name="x" size={14} color={COLORS.slate} />
+          </TouchableOpacity>
+        ) : null}
+      </View>
     </View>
   );
 };
@@ -211,6 +499,9 @@ export const ActionTileCard: React.FC<{
   fullWidth?: boolean;
 }> = ({ icon, title, subtitle, badgeText, iconBg = COLORS.softMint, onPress, fullWidth }) => {
   const { fs } = usePreferences();
+  const { isUltraNarrow } = useResponsiveLayout();
+  const useSingleCol = Boolean(fullWidth || isUltraNarrow);
+
   return (
     <TouchableOpacity
       accessible
@@ -220,26 +511,26 @@ export const ActionTileCard: React.FC<{
       activeOpacity={0.86}
       style={[
         styles.actionTile,
-        fullWidth ? { width: '100%' } : { width: '48.2%' },
+        useSingleCol ? { width: '100%' } : { width: '48.4%', flexGrow: 1 },
       ]}
     >
       <View style={styles.actionTileTopRow}>
         <View style={[styles.actionTileIconWrap, { backgroundColor: iconBg }]}>
-          <Text style={{ fontSize: 22 }}>{icon}</Text>
+          <AppIcon name={icon} size={18} color={COLORS.forest} />
         </View>
         {badgeText ? (
-          <View style={styles.tileMiniPill}>
-            <Text style={[styles.tileMiniPillText, { fontSize: fs(9.5) }]} numberOfLines={1}>
+          <View style={styles.tileMiniBadge}>
+            <Text style={[styles.tileMiniBadgeText, { fontSize: fs(10) }]}>
               {badgeText}
             </Text>
           </View>
         ) : null}
       </View>
-      <Text style={[styles.actionTileTitle, { fontSize: fs(13) }]} numberOfLines={2}>
+      <Text style={[styles.actionTileTitle, { fontSize: fs(13.5) }]}>
         {title}
       </Text>
       {subtitle ? (
-        <Text style={[styles.actionTileSub, { fontSize: fs(11) }]} numberOfLines={2}>
+        <Text style={[styles.actionTileSub, { fontSize: fs(11.5) }]}>
           {subtitle}
         </Text>
       ) : null}
@@ -271,6 +562,8 @@ export const ReadAloudButton: React.FC<{
     if (!ok) setSpeaking(false);
   };
 
+  const fg = lightOnDark ? COLORS.white : COLORS.deepGreen;
+
   return (
     <TouchableOpacity
       accessible
@@ -283,15 +576,9 @@ export const ReadAloudButton: React.FC<{
         lightOnDark ? styles.readAloudLight : styles.readAloudSurface,
       ]}
     >
-      <Text
-        style={[
-          styles.readAloudText,
-          { fontSize: fs(10.5), color: lightOnDark ? COLORS.white : COLORS.deepGreen },
-        ]}
-        numberOfLines={1}
-        maxFontSizeMultiplier={1.08}
-      >
-        {speaking ? `⏹ ${t('stopListening')}` : `🔊 ${t('listenAloud')}`}
+      <AppIcon name={speaking ? 'square' : 'volume-2'} size={13} color={fg} />
+      <Text style={[styles.readAloudText, { fontSize: fs(11), color: fg }]}>
+        {speaking ? t('stopListening') : t('listenAloud')}
       </Text>
     </TouchableOpacity>
   );
@@ -312,24 +599,57 @@ export const VoiceMicBanner: React.FC<{
       activeOpacity={0.86}
       style={styles.voiceBanner}
     >
-      <View style={styles.voiceMicCircle}>
-        <Text style={{ fontSize: 20 }}>🎙️</Text>
+      <View style={styles.voiceMicBox}>
+        <AppIcon name="mic" size={18} color={COLORS.white} />
       </View>
       <View style={{ flex: 1, minWidth: 0 }}>
-        <Text
-          style={[styles.voiceBannerTitle, { fontSize: fs(13) }]}
-          numberOfLines={1}
-          adjustsFontSizeToFit
-          minimumFontScale={0.82}
-        >
+        <Text style={[styles.voiceBannerTitle, { fontSize: fs(13) }]}>
           {title}
         </Text>
-        <Text style={[styles.voiceBannerSub, { fontSize: fs(11.5) }]} numberOfLines={2}>
+        <Text style={[styles.voiceBannerSub, { fontSize: fs(11.5) }]}>
           {subtitle}
         </Text>
       </View>
-      <Text style={{ fontSize: fs(16), fontWeight: '800', color: COLORS.deepGreen }}>›</Text>
+      <AppIcon name="chevron-right" size={16} color={COLORS.deepGreen} />
     </TouchableOpacity>
+  );
+};
+
+export const MobileSubScreenHeader: React.FC<{
+  title: string;
+  subtitle?: string;
+  backLabel?: string;
+  onBack: () => void;
+  rightElement?: React.ReactNode;
+}> = ({ title, subtitle, backLabel = 'Back', onBack, rightElement }) => {
+  const { fs } = usePreferences();
+  return (
+    <View
+      style={{
+        padding: 12,
+        gap: 8,
+        ...FLAT_GLOSS.card,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: 8,
+        }}
+      >
+        <SecondaryButton icon="arrow-left" label={backLabel} onPress={onBack} />
+        {rightElement}
+      </View>
+      <View style={{ gap: 2 }}>
+        <Text style={{ fontSize: fs(17), fontWeight: '800', color: COLORS.forest }}>{title}</Text>
+        {subtitle ? (
+          <Text style={{ fontSize: fs(12), color: COLORS.slate, lineHeight: 18 }}>{subtitle}</Text>
+        ) : null}
+      </View>
+    </View>
   );
 };
 
@@ -382,96 +702,91 @@ export const VoiceAssistantModal: React.FC<{
     onSubmitUtterance(trimmed);
   };
 
+  if (!visible) return null;
+
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.sheetBackdrop}>
-        <View style={styles.sheetCard}>
-          <View style={styles.sheetHeader}>
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.sheetTitle, { fontSize: fs(17) }]}>
-                🎙️ Voice Helper ({roleLabel})
-              </Text>
-              <Text style={[styles.sheetSubtitle, { fontSize: fs(12) }]}>
-                Optional voice guidance — speak or tap a common request
-              </Text>
+    <View style={{ gap: 12 }}>
+      <MobileSubScreenHeader
+        title={`Voice Helper (${roleLabel})`}
+        subtitle="Optional voice guidance — speak or tap a common request"
+        onBack={onClose}
+      />
+      <View style={{ padding: 14, gap: 10, ...FLAT_GLOSS.card }}>
+        <View style={styles.voicePermissionBox}>
+          <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8 }}>
+            <View style={{ marginTop: 2 }}>
+              <AppIcon name="lock" size={14} color={COLORS.forest} />
             </View>
-            <TouchableOpacity onPress={onClose} style={styles.closeIconBtn} accessibilityLabel="Close voice helper">
-              <Text style={styles.closeIconText}>✕</Text>
-            </TouchableOpacity>
-          </View>
-
-          {/* Microphone Trigger & Permission Explanation */}
-          <View style={styles.voicePermissionBox}>
-            <Text style={[styles.voicePermissionText, { fontSize: fs(12) }]}>
-              🔒 <Text style={{ fontWeight: '800' }}>Microphone Privacy:</Text> OgaLandLord only listens when you tap Start Speaking. If speech recognition is unavailable or offline, you can type or tap any button below.
+            <Text style={[styles.voicePermissionText, { fontSize: fs(12), flex: 1 }]}>
+              <Text style={{ fontWeight: '700' }}>Microphone Privacy:</Text> OgaLandLord only listens when you tap Start Speaking. You can also type or tap any common request below.
             </Text>
-            {isLiveSpeechRecognitionSupported() ? (
-              <PrimaryButton
-                icon={listening ? '⏹' : '🎙️'}
-                label={listening ? 'Listening… Tap to Stop' : 'Start Speaking Now'}
-                onPress={handleToggleMic}
-                style={{ marginTop: 10 }}
-              />
-            ) : null}
           </View>
-
-          {voiceNote ? (
-            <View style={styles.warningNote}>
-              <Text style={[styles.warningNoteText, { fontSize: fs(12) }]}>{voiceNote}</Text>
-            </View>
-          ) : null}
-
-          {/* Spoken or Typed Request Box */}
-          <View style={{ gap: 8, marginTop: 8 }}>
-            <TextInput
-              value={transcript}
-              onChangeText={setTranscript}
-              returnKeyType="send"
-              onSubmitEditing={() => {
-                if (transcript.trim()) submitNow(transcript);
-              }}
-              onKeyPress={(e: any) => {
-                if (
-                  Platform.OS === 'web' &&
-                  e.nativeEvent?.key === 'Enter' &&
-                  !e.nativeEvent?.shiftKey &&
-                  transcript.trim()
-                ) {
-                  e.preventDefault?.();
-                  submitNow(transcript);
-                }
-              }}
-              placeholder="Or type / dictate your request here in plain English…"
-              placeholderTextColor={COLORS.mutedText}
-              style={[styles.inputBox, { fontSize: fs(14) }]}
+          {isLiveSpeechRecognitionSupported() ? (
+            <PrimaryButton
+              icon={listening ? 'square' : 'mic'}
+              label={listening ? 'Listening… Tap to Stop' : 'Start Speaking Now'}
+              onPress={handleToggleMic}
+              style={{ marginTop: 10 }}
             />
-            {transcript.trim().length > 0 ? (
-              <PrimaryButton
-                label="Run This Request →"
-                onPress={() => submitNow(transcript)}
-              />
-            ) : null}
-          </View>
+          ) : null}
+        </View>
 
-          <Text style={[styles.sectionMicroTitle, { fontSize: fs(11.5), marginTop: 12 }]}>
-            ONE-TAP COMMON REQUESTS
-          </Text>
-          <ScrollView style={{ maxHeight: 230 }} contentContainerStyle={{ gap: 8, paddingVertical: 6 }}>
-            {suggestedPrompts.map((p, idx) => (
-              <TouchableOpacity
-                key={idx}
-                onPress={() => submitNow(p)}
-                style={styles.promptOptionRow}
-                activeOpacity={0.82}
-              >
-                <Text style={[styles.promptOptionText, { fontSize: fs(13.5) }]}>🗣️ "{p}"</Text>
-                <Text style={{ color: COLORS.emerald, fontWeight: '800', fontSize: fs(15) }}>→</Text>
-              </TouchableOpacity>
-            ))}
-          </ScrollView>
+        {voiceNote ? (
+          <View style={styles.warningNote}>
+            <Text style={[styles.warningNoteText, { fontSize: fs(12) }]}>{voiceNote}</Text>
+          </View>
+        ) : null}
+
+        <View style={{ gap: 8 }}>
+          <TextInput
+            value={transcript}
+            onChangeText={setTranscript}
+            returnKeyType="send"
+            onSubmitEditing={() => {
+              if (transcript.trim()) submitNow(transcript);
+            }}
+            onKeyPress={(e: any) => {
+              if (
+                Platform.OS === 'web' &&
+                e.nativeEvent?.key === 'Enter' &&
+                !e.nativeEvent?.shiftKey &&
+                transcript.trim()
+              ) {
+                e.preventDefault?.();
+                submitNow(transcript);
+              }
+            }}
+            placeholder="Or type your request here in plain language…"
+            placeholderTextColor={COLORS.mutedText}
+            style={[styles.inputBox, { fontSize: fs(13.5) }]}
+          />
+          {transcript.trim().length > 0 ? (
+            <PrimaryButton
+              icon="arrow-right"
+              label="Run This Request"
+              onPress={() => submitNow(transcript)}
+            />
+          ) : null}
+        </View>
+
+        <Text style={[styles.sectionMicroTitle, { fontSize: fs(11), marginTop: 4 }]}>
+          COMMON REQUESTS
+        </Text>
+        <View style={{ gap: 6 }}>
+          {suggestedPrompts.map((p, idx) => (
+            <TouchableOpacity
+              key={idx}
+              onPress={() => submitNow(p)}
+              style={styles.promptOptionRow}
+              activeOpacity={0.82}
+            >
+              <Text style={[styles.promptOptionText, { fontSize: fs(13) }]}>"{p}"</Text>
+              <AppIcon name="arrow-right" size={15} color={COLORS.emerald} />
+            </TouchableOpacity>
+          ))}
         </View>
       </View>
-    </Modal>
+    </View>
   );
 };
 
@@ -481,77 +796,73 @@ export const LanguageAndAccessibilityModal: React.FC<{
 }> = ({ visible, onClose }) => {
   const { language, setLanguage, textScale, setTextScale, fs } = usePreferences();
 
+  if (!visible) return null;
+
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.sheetBackdrop}>
-        <View style={styles.sheetCard}>
-          <View style={styles.sheetHeader}>
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.sheetTitle, { fontSize: fs(17) }]}>
-                🌐 Language &amp; Reading Size
-              </Text>
-              <Text style={[styles.sheetSubtitle, { fontSize: fs(12) }]}>
-                Choose your preferred language and comfortable text size
-              </Text>
-            </View>
-            <TouchableOpacity onPress={onClose} style={styles.closeIconBtn}>
-              <Text style={styles.closeIconText}>✕</Text>
-            </TouchableOpacity>
-          </View>
+    <View style={{ gap: 12 }}>
+      <MobileSubScreenHeader
+        title="Language & Reading Size"
+        subtitle="Choose your preferred language and comfortable text size"
+        onBack={onClose}
+      />
+      <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+        <Text style={[styles.sectionMicroTitle, { fontSize: fs(11) }]}>TEXT READING SIZE</Text>
+        <View style={styles.twoColRow}>
+          <TouchableOpacity
+            onPress={() => setTextScale('standard')}
+            style={[
+              styles.choicePillCard,
+              textScale === 'standard' && styles.choicePillCardActive,
+            ]}
+          >
+            <Text style={[styles.choicePillTitle, { fontSize: fs(13) }]}>Standard (1.0×)</Text>
+            <Text style={[styles.choicePillSub, { fontSize: fs(11.5) }]}>Default text size</Text>
+          </TouchableOpacity>
 
-          <Text style={[styles.sectionMicroTitle, { fontSize: fs(11.5) }]}>TEXT READING SIZE</Text>
-          <View style={styles.twoColRow}>
-            <TouchableOpacity
-              onPress={() => setTextScale('standard')}
-              style={[
-                styles.choicePillCard,
-                textScale === 'standard' && styles.choicePillCardActive,
-              ]}
-            >
-              <Text style={[styles.choicePillTitle, { fontSize: fs(13.5) }]}>Standard (1.0×)</Text>
-              <Text style={[styles.choicePillSub, { fontSize: fs(11.5) }]}>Normal phone text</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              onPress={() => setTextScale('large')}
-              style={[
-                styles.choicePillCard,
-                textScale === 'large' && styles.choicePillCardActive,
-              ]}
-            >
-              <Text style={[styles.choicePillTitle, { fontSize: fs(14.5) }]}>Large Text (1.15×)</Text>
-              <Text style={[styles.choicePillSub, { fontSize: fs(11.5) }]}>Easier to read</Text>
-            </TouchableOpacity>
-          </View>
-
-          <Text style={[styles.sectionMicroTitle, { fontSize: fs(11.5), marginTop: 14 }]}>
-            PREFERRED NIGERIAN LANGUAGE
-          </Text>
-          <View style={{ gap: 8, marginTop: 6 }}>
-            {LANGUAGE_OPTIONS.map((opt) => {
-              const active = language === opt.code;
-              return (
-                <TouchableOpacity
-                  key={opt.code}
-                  onPress={() => setLanguage(opt.code as SupportedLanguage)}
-                  style={[styles.promptOptionRow, active && styles.choicePillCardActive]}
-                >
-                  <View>
-                    <Text style={[styles.choicePillTitle, { fontSize: fs(14) }]}>{opt.label}</Text>
-                    <Text style={[styles.choicePillSub, { fontSize: fs(11.5) }]}>{opt.nativeLabel}</Text>
-                  </View>
-                  <Text style={{ fontWeight: '800', color: COLORS.emerald, fontSize: fs(15) }}>
-                    {active ? '✓ Selected' : ''}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </View>
-
-          <PrimaryButton label="Done" onPress={onClose} style={{ marginTop: 14 }} />
+          <TouchableOpacity
+            onPress={() => setTextScale('large')}
+            style={[
+              styles.choicePillCard,
+              textScale === 'large' && styles.choicePillCardActive,
+            ]}
+          >
+            <Text style={[styles.choicePillTitle, { fontSize: fs(14) }]}>Large Text (1.15×)</Text>
+            <Text style={[styles.choicePillSub, { fontSize: fs(11.5) }]}>Larger reading size</Text>
+          </TouchableOpacity>
         </View>
+
+        <Text style={[styles.sectionMicroTitle, { fontSize: fs(11), marginTop: 4 }]}>
+          PREFERRED LANGUAGE
+        </Text>
+        <View style={{ gap: 6 }}>
+          {LANGUAGE_OPTIONS.map((opt) => {
+            const active = language === opt.code;
+            return (
+              <TouchableOpacity
+                key={opt.code}
+                onPress={() => setLanguage(opt.code as SupportedLanguage)}
+                style={[styles.promptOptionRow, active && styles.choicePillCardActive]}
+              >
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.choicePillTitle, { fontSize: fs(13.5) }]}>{opt.label}</Text>
+                  <Text style={[styles.choicePillSub, { fontSize: fs(11.5) }]}>{opt.nativeLabel}</Text>
+                </View>
+                {active ? (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                    <AppIcon name="check" size={15} color={COLORS.deepGreen} />
+                    <Text style={{ fontWeight: '700', color: COLORS.deepGreen, fontSize: fs(12) }}>
+                      Selected
+                    </Text>
+                  </View>
+                ) : null}
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+
+        <PrimaryButton label="Save & Return" onPress={onClose} style={{ marginTop: 4 }} />
       </View>
-    </Modal>
+    </View>
   );
 };
 
@@ -564,6 +875,7 @@ export const FormField: React.FC<{
   secureTextEntry?: boolean;
   multiline?: boolean;
   helperText?: string;
+  errorText?: string;
   autoCapitalize?: 'none' | 'sentences' | 'words' | 'characters';
   rightElement?: React.ReactNode;
 }> = ({
@@ -575,17 +887,29 @@ export const FormField: React.FC<{
   secureTextEntry,
   multiline,
   helperText,
+  errorText,
   autoCapitalize = 'sentences',
   rightElement,
 }) => {
   const { fs } = usePreferences();
+  const [focused, setFocused] = useState(false);
+
   return (
     <View style={{ gap: 5 }}>
-      <Text style={[styles.fieldLabel, { fontSize: fs(13) }]}>{label}</Text>
-      <View style={[styles.fieldInputWrap, multiline && { minHeight: 88, alignItems: 'flex-start' }]}>
+      <Text style={[styles.fieldLabel, { fontSize: fs(12.5) }]}>{label}</Text>
+      <View
+        style={[
+          styles.fieldInputWrap,
+          focused && { borderColor: COLORS.emerald, borderWidth: 1.5 },
+          Boolean(errorText) && { borderColor: COLORS.error },
+          multiline && { minHeight: 86, alignItems: 'flex-start' },
+        ]}
+      >
         <TextInput
           value={value}
           onChangeText={onChangeText}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
           placeholder={placeholder}
           placeholderTextColor={COLORS.mutedText}
           keyboardType={keyboardType}
@@ -595,13 +919,17 @@ export const FormField: React.FC<{
           accessibilityLabel={label}
           style={[
             styles.fieldInput,
-            { fontSize: fs(15) },
-            multiline && { minHeight: 74, textAlignVertical: 'top' },
+            { fontSize: fs(14) },
+            multiline && { minHeight: 72, textAlignVertical: 'top' },
           ]}
         />
         {rightElement}
       </View>
-      {helperText ? (
+      {errorText ? (
+        <Text style={[styles.fieldHelper, { fontSize: fs(11.5), color: COLORS.error }]}>
+          {errorText}
+        </Text>
+      ) : helperText ? (
         <Text style={[styles.fieldHelper, { fontSize: fs(11.5) }]}>{helperText}</Text>
       ) : null}
     </View>
@@ -621,105 +949,102 @@ export const PickerModalField: React.FC<{
   placeholder?: string;
   searchable?: boolean;
   onSelect: (nextValue: string) => void;
-}> = ({ label, value, options, placeholder = 'Tap to choose…', searchable = false, onSelect }) => {
+}> = ({ label, value, options, placeholder = 'Select an option…', searchable = false, onSelect }) => {
   const { fs } = usePreferences();
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
 
   const selectedObj = options.find((o) => o.value === value);
-  const filtered = searchable && search.trim()
-    ? options.filter(
-        (o) =>
-          o.label.toLowerCase().includes(search.trim().toLowerCase()) ||
-          (o.subtitle || '').toLowerCase().includes(search.trim().toLowerCase())
-      )
-    : options;
+  const filtered =
+    searchable && search.trim()
+      ? options.filter(
+          (o) =>
+            o.label.toLowerCase().includes(search.trim().toLowerCase()) ||
+            (o.subtitle || '').toLowerCase().includes(search.trim().toLowerCase())
+        )
+      : options;
 
   return (
     <View style={{ gap: 5 }}>
-      <Text style={[styles.fieldLabel, { fontSize: fs(13) }]}>{label}</Text>
+      <Text style={[styles.fieldLabel, { fontSize: fs(12.5) }]}>{label}</Text>
       <TouchableOpacity
         accessible
         accessibilityRole="button"
         accessibilityLabel={`${label}: ${selectedObj ? selectedObj.label : placeholder}`}
         onPress={() => {
           setSearch('');
-          setOpen(true);
+          setOpen((prev) => !prev);
         }}
-        activeOpacity={0.84}
-        style={styles.pickerTrigger}
+        activeOpacity={0.85}
+        style={[
+          styles.pickerTrigger,
+          open && { borderColor: COLORS.emerald, borderWidth: 1.5 },
+        ]}
       >
         <Text
           style={[
             styles.pickerTriggerText,
-            { fontSize: fs(14.5) },
-            !selectedObj && { color: COLORS.mutedText },
+            { fontSize: fs(13.5) },
+            !selectedObj && { color: COLORS.mutedText, fontWeight: '500' },
           ]}
-          numberOfLines={1}
         >
           {selectedObj ? selectedObj.label : placeholder}
         </Text>
-        <Text style={{ fontSize: fs(13), color: COLORS.deepGreen, fontWeight: '800' }}>▾</Text>
+        <AppIcon name={open ? 'chevron-up' : 'chevron-down'} size={16} color={COLORS.slate} />
       </TouchableOpacity>
 
-      <Modal visible={open} transparent animationType="slide" onRequestClose={() => setOpen(false)}>
-        <View style={styles.sheetBackdrop}>
-          <View style={styles.sheetCard}>
-            <View style={styles.sheetHeader}>
-              <Text style={[styles.sheetTitle, { fontSize: fs(16.5) }]}>{label}</Text>
-              <TouchableOpacity onPress={() => setOpen(false)} style={styles.closeIconBtn}>
-                <Text style={styles.closeIconText}>✕</Text>
-              </TouchableOpacity>
-            </View>
+      {open ? (
+        <View
+          style={{
+            padding: 10,
+            gap: 8,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: COLORS.emerald,
+            backgroundColor: COLORS.white,
+          }}
+        >
+          {searchable ? (
+            <SearchInputField
+              value={search}
+              onChangeText={setSearch}
+              placeholder="Filter options…"
+            />
+          ) : null}
 
-            {searchable ? (
-              <TextInput
-                value={search}
-                onChangeText={setSearch}
-                placeholder="Type to filter quickly…"
-                placeholderTextColor={COLORS.mutedText}
-                style={[styles.inputBox, { fontSize: fs(14), marginBottom: 8 }]}
-              />
-            ) : null}
-
-            <ScrollView style={{ maxHeight: 400 }} contentContainerStyle={{ gap: 6, paddingVertical: 4 }}>
-              {filtered.length === 0 ? (
-                <Text style={{ textAlign: 'center', padding: 18, color: COLORS.slate, fontSize: fs(13) }}>
-                  No matching options found.
-                </Text>
-              ) : (
-                filtered.map((opt) => {
-                  const active = opt.value === value;
-                  return (
-                    <TouchableOpacity
-                      key={opt.value}
-                      onPress={() => {
-                        onSelect(opt.value);
-                        setOpen(false);
-                      }}
-                      style={[styles.promptOptionRow, active && styles.choicePillCardActive]}
-                    >
-                      <View style={{ flex: 1 }}>
-                        <Text style={[styles.choicePillTitle, { fontSize: fs(14) }]}>{opt.label}</Text>
-                        {opt.subtitle ? (
-                          <Text style={[styles.choicePillSub, { fontSize: fs(11.5) }]}>
-                            {opt.subtitle}
-                          </Text>
-                        ) : null}
-                      </View>
-                      {active ? (
-                        <Text style={{ fontWeight: '800', color: COLORS.emerald, fontSize: fs(15) }}>
-                          ✓
+          <ScrollView nestedScrollEnabled style={{ maxHeight: 240 }} contentContainerStyle={{ gap: 5 }}>
+            {filtered.length === 0 ? (
+              <Text style={{ textAlign: 'center', padding: 12, color: COLORS.slate, fontSize: fs(12.5) }}>
+                No matching options found.
+              </Text>
+            ) : (
+              filtered.map((opt) => {
+                const active = opt.value === value;
+                return (
+                  <TouchableOpacity
+                    key={opt.value}
+                    onPress={() => {
+                      onSelect(opt.value);
+                      setOpen(false);
+                    }}
+                    style={[styles.promptOptionRow, active && styles.choicePillCardActive]}
+                  >
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={[styles.choicePillTitle, { fontSize: fs(13) }]}>{opt.label}</Text>
+                      {opt.subtitle ? (
+                        <Text style={[styles.choicePillSub, { fontSize: fs(11) }]}>
+                          {opt.subtitle}
                         </Text>
                       ) : null}
-                    </TouchableOpacity>
-                  );
-                })
-              )}
-            </ScrollView>
-          </View>
+                    </View>
+                    {active ? <AppIcon name="check" size={15} color={COLORS.emerald} /> : null}
+                  </TouchableOpacity>
+                );
+              })
+            )}
+          </ScrollView>
         </View>
-      </Modal>
+      ) : null}
     </View>
   );
 };
@@ -738,18 +1063,18 @@ export const StepProgressHeader: React.FC<{
             key={i}
             style={{
               flex: 1,
-              height: 7,
-              borderRadius: 999,
+              height: 5,
+              borderRadius: 3,
               backgroundColor: i < currentStep ? COLORS.emerald : '#D7E2DC',
             }}
           />
         ))}
-        <Text style={{ fontSize: fs(12), fontWeight: '800', color: COLORS.deepGreen, marginLeft: 4 }}>
+        <Text style={{ fontSize: fs(11.5), fontWeight: '700', color: COLORS.deepGreen, marginLeft: 4 }}>
           Step {currentStep} of {totalSteps}
         </Text>
       </View>
       {stepTitle ? (
-        <Text style={{ fontSize: fs(15), fontWeight: '800', color: COLORS.charcoal }}>
+        <Text style={{ fontSize: fs(15), fontWeight: '700', color: COLORS.charcoal }}>
           {stepTitle}
         </Text>
       ) : null}
@@ -767,11 +1092,11 @@ export const EmptyStateCard: React.FC<{
   const { fs } = usePreferences();
   return (
     <View style={styles.emptyCard}>
-      <View style={styles.emptyIconCircle}>
-        <Text style={{ fontSize: 28 }}>{icon}</Text>
+      <View style={styles.emptyIconBox}>
+        <AppIcon name={icon} size={22} color={COLORS.deepGreen} />
       </View>
-      <Text style={[styles.emptyCardTitle, { fontSize: fs(16) }]}>{title}</Text>
-      <Text style={[styles.emptyCardMsg, { fontSize: fs(13) }]}>{message}</Text>
+      <Text style={[styles.emptyCardTitle, { fontSize: fs(15) }]}>{title}</Text>
+      <Text style={[styles.emptyCardMsg, { fontSize: fs(12.5) }]}>{message}</Text>
       {actionLabel && onAction ? (
         <PrimaryButton label={actionLabel} onPress={onAction} style={{ marginTop: 8, width: '100%' }} />
       ) : null}
@@ -785,6 +1110,7 @@ export const OfflineOrErrorBanner: React.FC<{
   onRetry?: () => void;
 }> = ({ message, isCachedFallback, onRetry }) => {
   const { fs } = usePreferences();
+  const fg = isCachedFallback ? '#784F00' : '#9F2D2D';
   return (
     <View
       style={[
@@ -792,30 +1118,26 @@ export const OfflineOrErrorBanner: React.FC<{
         isCachedFallback ? styles.netBannerWarn : styles.netBannerErr,
       ]}
     >
-      <View style={{ flex: 1 }}>
-        <Text
-          style={{
-            fontSize: fs(12.5),
-            fontWeight: '800',
-            color: isCachedFallback ? '#784F00' : '#9F2D2D',
-          }}
-        >
-          {isCachedFallback ? '📡 Slow / Offline Connection' : '⚠ Connection Notice'}
+      <View style={{ marginTop: 2 }}>
+        <AppIcon
+          name={isCachedFallback ? 'wifi-off' : 'alert-triangle'}
+          size={16}
+          color={fg}
+        />
+      </View>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text style={{ fontSize: fs(12.5), fontWeight: '700', color: fg }}>
+          {isCachedFallback ? 'Offline / Cached View' : 'Connection Notice'}
         </Text>
-        <Text
-          style={{
-            fontSize: fs(12),
-            color: isCachedFallback ? '#784F00' : '#9F2D2D',
-            marginTop: 2,
-          }}
-        >
+        <Text style={{ fontSize: fs(12), color: fg, marginTop: 2 }}>
           {message}
         </Text>
       </View>
       {onRetry ? (
-        <TouchableOpacity onPress={onRetry} style={styles.retryPill}>
-          <Text style={{ fontSize: fs(12), fontWeight: '800', color: COLORS.forest }}>
-            ↻ Retry
+        <TouchableOpacity onPress={onRetry} style={styles.retryBtn}>
+          <AppIcon name="refresh-cw" size={13} color={COLORS.forest} />
+          <Text style={{ fontSize: fs(12), fontWeight: '700', color: COLORS.forest }}>
+            Retry
           </Text>
         </TouchableOpacity>
       ) : null}
@@ -836,27 +1158,28 @@ export const ConfirmActionModal: React.FC<{
   const { fs } = usePreferences();
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onCancel}>
-      <View style={[styles.sheetBackdrop, { justifyContent: 'center', padding: 20 }]}>
-        <View style={[styles.sheetCard, { borderRadius: 24 }]}>
-          <Text style={[styles.sheetTitle, { fontSize: fs(17) }]}>{title}</Text>
-          <Text style={[styles.sheetSubtitle, { fontSize: fs(13.5), marginTop: 8, lineHeight: 20 }]}>
+      <View style={[styles.sheetBackdrop, { justifyContent: 'center', padding: 18 }]}>
+        <View style={[styles.sheetCard, { borderRadius: 10 }]}>
+          <Text style={[styles.sheetTitle, { fontSize: fs(16.5) }]}>{title}</Text>
+          <Text style={[styles.sheetSubtitle, { fontSize: fs(13), marginTop: 8, lineHeight: 20 }]}>
             {message}
           </Text>
-          <View style={{ flexDirection: 'row', gap: 10, marginTop: 18 }}>
-            <SecondaryButton label="Cancel" onPress={onCancel} style={{ flex: 1 }} />
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 18 }}>
+            <SecondaryButton label="Cancel" onPress={onCancel} style={{ flex: 1, minWidth: 110 }} />
             {destructive ? (
               <DangerButton
+                solid
                 label={confirmLabel}
                 loading={loading}
                 onPress={onConfirm}
-                style={{ flex: 1 }}
+                style={{ flex: 1, minWidth: 120 }}
               />
             ) : (
               <PrimaryButton
                 label={confirmLabel}
                 loading={loading}
                 onPress={onConfirm}
-                style={{ flex: 1 }}
+                style={{ flex: 1, minWidth: 120 }}
               />
             )}
           </View>
@@ -883,23 +1206,25 @@ export const ImageLightboxModal: React.FC<{
   const cur = images[idx] || images[0];
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <View style={styles.lightboxBackdrop}>
-        <View style={styles.lightboxTop}>
-          <Text style={{ color: COLORS.white, fontWeight: '800', fontSize: fs(14) }}>
-            Photo {idx + 1} of {images.length}
-          </Text>
-          <TouchableOpacity onPress={onClose} style={styles.lightboxCloseBtn}>
-            <Text style={{ color: COLORS.white, fontWeight: '800', fontSize: 15 }}>✕ Close</Text>
-          </TouchableOpacity>
-        </View>
-
-        <View style={styles.lightboxCenter}>
-          <Image source={{ uri: cur.url }} style={styles.lightboxImg} resizeMode="contain" />
-          {cur.caption ? (
-            <Text style={[styles.lightboxCaption, { fontSize: fs(13.5) }]}>{cur.caption}</Text>
-          ) : null}
-        </View>
+    <View style={{ gap: 12 }}>
+      <MobileSubScreenHeader
+        title={`Photo Viewer (${idx + 1} of ${images.length})`}
+        subtitle={cur.caption || 'Inspection & listing photo'}
+        onBack={onClose}
+      />
+      <View
+        style={{
+          backgroundColor: '#0E241E',
+          borderRadius: 8,
+          padding: 12,
+          gap: 12,
+          alignItems: 'center',
+        }}
+      >
+        <Image source={{ uri: cur.url }} style={styles.lightboxImg} resizeMode="contain" />
+        {cur.caption ? (
+          <Text style={[styles.lightboxCaption, { fontSize: fs(13) }]}>{cur.caption}</Text>
+        ) : null}
 
         {images.length > 1 ? (
           <View style={styles.lightboxNavRow}>
@@ -907,25 +1232,24 @@ export const ImageLightboxModal: React.FC<{
               onPress={() => setIdx((p) => (p - 1 + images.length) % images.length)}
               style={styles.lightboxArrowBtn}
             >
-              <Text style={{ color: COLORS.white, fontWeight: '800', fontSize: fs(14) }}>← Previous</Text>
+              <AppIcon name="arrow-left" size={15} color={COLORS.white} />
+              <Text style={{ color: COLORS.white, fontWeight: '700', fontSize: fs(13) }}>Previous</Text>
             </TouchableOpacity>
             <TouchableOpacity
               onPress={() => setIdx((p) => (p + 1) % images.length)}
               style={styles.lightboxArrowBtn}
             >
-              <Text style={{ color: COLORS.white, fontWeight: '800', fontSize: fs(14) }}>Next →</Text>
+              <Text style={{ color: COLORS.white, fontWeight: '700', fontSize: fs(13) }}>Next</Text>
+              <AppIcon name="arrow-right" size={15} color={COLORS.white} />
             </TouchableOpacity>
           </View>
         ) : null}
       </View>
-    </Modal>
+    </View>
   );
 };
 
-/**
- * Clean Inline Charts for Landlord AI Assistant (`IncludeCharts` toggle — Donut/Proportional Ring & Bar Chart)
- */
-const CHART_COLORS = ['#16845B', '#123D32', '#D9A441', '#3977B8', '#0D9488', '#C94B4B'];
+const CHART_COLORS = ['#16845B', '#123D32', '#D9A441', '#2B6CB0', '#0D9488', '#C94B4B'];
 
 export const AiInlineChartCard: React.FC<{ chart: any }> = ({ chart }) => {
   const { fs } = usePreferences();
@@ -944,21 +1268,28 @@ export const AiInlineChartCard: React.FC<{ chart: any }> = ({ chart }) => {
   if (rawSeries.length === 0) return null;
   const total = rawSeries.reduce((acc, s) => acc + Math.max(0, s.value), 0) || 1;
   const maxVal = Math.max(...rawSeries.map((s) => Math.max(0, s.value)), 1);
-  const isDonut = String(chart?.type || chart?.chartType || '').toLowerCase().includes('donut') ||
+  const isDonut =
+    String(chart?.type || chart?.chartType || '').toLowerCase().includes('donut') ||
     String(chart?.type || '').toLowerCase().includes('pie');
-  const isCurrency = Boolean(chart?.isCurrency || String(chart?.unit || '').includes('₦') || String(chart?.title || '').toLowerCase().includes('rent'));
+  const isCurrency = Boolean(
+    chart?.isCurrency ||
+      String(chart?.unit || '').includes('₦') ||
+      String(chart?.title || '').toLowerCase().includes('rent')
+  );
 
   const fmtVal = (v: number) => (isCurrency || v >= 50000 ? formatNaira(v) : v.toLocaleString());
 
   return (
     <View style={styles.chartCard}>
-      <Text style={[styles.chartTitle, { fontSize: fs(13.5) }]}>
-        📊 {chart?.title || (isDonut ? 'Portfolio Breakdown' : 'Comparison Chart')}
-      </Text>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+        <AppIcon name="bar-chart-2" size={15} color={COLORS.forest} />
+        <Text style={[styles.chartTitle, { fontSize: fs(13) }]}>
+          {chart?.title || (isDonut ? 'Portfolio Breakdown' : 'Comparison Chart')}
+        </Text>
+      </View>
 
       {isDonut ? (
         <View style={{ gap: 10, marginTop: 8 }}>
-          {/* Segmented Proportional Bar + Donut Legend */}
           <View style={styles.segmentedBarTrack}>
             {rawSeries.map((s, i) => {
               const pct = Math.max(4, (Math.max(0, s.value) / total) * 100);
@@ -967,7 +1298,7 @@ export const AiInlineChartCard: React.FC<{ chart: any }> = ({ chart }) => {
                   key={i}
                   style={{
                     flex: pct,
-                    height: 16,
+                    height: 12,
                     backgroundColor: CHART_COLORS[i % CHART_COLORS.length],
                   }}
                 />
@@ -985,9 +1316,7 @@ export const AiInlineChartCard: React.FC<{ chart: any }> = ({ chart }) => {
                       { backgroundColor: CHART_COLORS[i % CHART_COLORS.length] },
                     ]}
                   />
-                  <Text style={[styles.chartLegendLabel, { fontSize: fs(12) }]} numberOfLines={1}>
-                    {s.label}
-                  </Text>
+                  <Text style={[styles.chartLegendLabel, { fontSize: fs(12) }]}>{s.label}</Text>
                   <Text style={[styles.chartLegendValue, { fontSize: fs(12) }]}>
                     {fmtVal(s.value)} ({pct}%)
                   </Text>
@@ -1002,11 +1331,11 @@ export const AiInlineChartCard: React.FC<{ chart: any }> = ({ chart }) => {
             const widthPct = Math.max(5, Math.round((Math.max(0, s.value) / maxVal) * 100));
             return (
               <View key={i} style={{ gap: 3 }}>
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-                  <Text style={{ fontSize: fs(12), fontWeight: '600', color: COLORS.charcoal }}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
+                  <Text style={{ fontSize: fs(12), fontWeight: '600', color: COLORS.charcoal, flex: 1 }}>
                     {s.label}
                   </Text>
-                  <Text style={{ fontSize: fs(12), fontWeight: '800', color: COLORS.forest }}>
+                  <Text style={{ fontSize: fs(12), fontWeight: '700', color: COLORS.forest }}>
                     {fmtVal(s.value)}
                   </Text>
                 </View>
@@ -1014,8 +1343,8 @@ export const AiInlineChartCard: React.FC<{ chart: any }> = ({ chart }) => {
                   <View
                     style={{
                       width: `${widthPct}%`,
-                      height: 10,
-                      borderRadius: 999,
+                      height: 8,
+                      borderRadius: 3,
                       backgroundColor: CHART_COLORS[i % CHART_COLORS.length],
                     }}
                   />
@@ -1031,81 +1360,73 @@ export const AiInlineChartCard: React.FC<{ chart: any }> = ({ chart }) => {
 
 const styles = StyleSheet.create({
   logoContainer: {
-    backgroundColor: COLORS.deepGreen,
+    backgroundColor: COLORS.emerald,
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1,
-    borderColor: 'rgba(217,242,228,0.28)',
+    borderColor: 'rgba(255,255,255,0.28)',
   },
-  logoRoof: {
-    width: 0,
-    height: 0,
-    borderLeftWidth: 11,
-    borderRightWidth: 11,
-    borderBottomWidth: 9,
-    borderLeftColor: 'transparent',
-    borderRightColor: 'transparent',
-    borderBottomColor: COLORS.mintAccent,
-    marginBottom: -1,
-  },
-  logoBody: {
-    width: 15,
-    height: 11,
-    backgroundColor: COLORS.white,
-    borderBottomLeftRadius: 2,
-    borderBottomRightRadius: 2,
-    alignItems: 'center',
-    justifyContent: 'flex-end',
-  },
-  logoDoor: {
-    width: 5,
-    height: 7,
-    backgroundColor: COLORS.mutedGold,
-    borderTopLeftRadius: 1.5,
-    borderTopRightRadius: 1.5,
+  glossTopHighlight: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    height: '46%',
+    backgroundColor: 'rgba(255,255,255,0.12)',
   },
   primaryBtn: {
-    minHeight: 48,
-    backgroundColor: COLORS.emerald,
-    borderRadius: 14,
-    paddingHorizontal: 13,
-    paddingVertical: 11,
+    minHeight: 40,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
     alignItems: 'center',
     justifyContent: 'center',
+    position: 'relative',
+    ...FLAT_GLOSS.primaryButton,
   },
   primaryBtnText: {
     color: COLORS.white,
-    fontWeight: '800',
+    fontWeight: '700',
+    textAlign: 'center',
+    flexShrink: 1,
   },
   secondaryBtn: {
-    minHeight: 46,
-    backgroundColor: COLORS.white,
-    borderWidth: 1.5,
-    borderColor: COLORS.inputBorder,
-    borderRadius: 14,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    minHeight: 40,
+    paddingHorizontal: 13,
+    paddingVertical: 9,
     alignItems: 'center',
     justifyContent: 'center',
+    ...FLAT_GLOSS.secondaryButton,
   },
   secondaryBtnText: {
-    color: COLORS.forest,
-    fontWeight: '800',
+    color: COLORS.deepGreen,
+    fontWeight: '700',
+    textAlign: 'center',
+    flexShrink: 1,
+  },
+  tertiaryBtn: {
+    minHeight: 34,
+    paddingHorizontal: 6,
+    paddingVertical: 5,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  tertiaryBtnText: {
+    fontWeight: '700',
+    flexShrink: 1,
   },
   dangerBtn: {
-    minHeight: 46,
-    backgroundColor: COLORS.errorBg,
-    borderWidth: 1.5,
-    borderColor: COLORS.error,
-    borderRadius: 14,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    minHeight: 40,
+    paddingHorizontal: 13,
+    paddingVertical: 9,
     alignItems: 'center',
     justifyContent: 'center',
+    ...FLAT_GLOSS.dangerButton,
   },
   dangerBtnText: {
-    color: COLORS.error,
-    fontWeight: '800',
+    fontWeight: '700',
+    textAlign: 'center',
+    flexShrink: 1,
   },
   btnInnerRow: {
     flexDirection: 'row',
@@ -1117,49 +1438,158 @@ const styles = StyleSheet.create({
   statusBadge: {
     paddingHorizontal: 8,
     paddingVertical: 3,
-    borderRadius: 999,
+    borderRadius: 4,
     borderWidth: 1,
     alignSelf: 'flex-start',
     maxWidth: '100%',
-    flexShrink: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
   },
   statusBadgeText: {
-    fontWeight: '800',
+    fontWeight: '700',
+    letterSpacing: 0.15,
+    flexShrink: 1,
   },
-  actionTile: {
-    minHeight: 96,
+  segmentedOuter: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 4,
     backgroundColor: COLORS.white,
-    borderRadius: 18,
-    borderWidth: 1.5,
+    borderWidth: 1,
     borderColor: COLORS.border,
-    padding: 13,
+    borderRadius: 8,
+    padding: 4,
+  },
+  segmentedCell: {
+    flexGrow: 1,
+    minHeight: 36,
+    borderRadius: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'space-between',
     gap: 6,
+  },
+  segmentedCellActive: {
+    backgroundColor: COLORS.forest,
+  },
+  segmentedCellLabel: {
+    color: COLORS.charcoal,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  segmentedCountBadge: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 4,
+    backgroundColor: '#EEF2EF',
+  },
+  segmentedCountBadgeActive: {
+    backgroundColor: COLORS.emerald,
+  },
+  filterWrapRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  filterChipRect: {
+    minHeight: 36,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 6,
+    backgroundColor: COLORS.white,
+    borderWidth: 1,
+    borderColor: '#D4DDD8',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  filterChipRectActive: {
+    backgroundColor: COLORS.deepGreen,
+    borderColor: '#054830',
+  },
+  filterChipRectText: {
+    color: COLORS.charcoal,
+    fontWeight: '600',
+  },
+  complianceBanner: {
+    backgroundColor: COLORS.warmSand,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#E6D7B8',
+    borderLeftWidth: 3,
+    borderLeftColor: COLORS.mutedGold,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 9,
+  },
+  complianceBannerText: {
+    flex: 1,
+    color: '#4E3B14',
+    fontWeight: '600',
+    lineHeight: 18,
+  },
+  searchFieldLabel: {
+    fontWeight: '600',
+    color: '#394640',
+  },
+  searchFieldBox: {
+    minHeight: 42,
+    paddingHorizontal: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    ...FLAT_GLOSS.input,
+  },
+  searchFieldInput: {
+    flex: 1,
+    minWidth: 0,
+    color: COLORS.charcoal,
+    paddingVertical: 8,
+  },
+  searchClearBtn: {
+    padding: 4,
+  },
+  actionTile: {
+    minHeight: 92,
+    padding: 12,
+    justifyContent: 'space-between',
+    gap: 6,
+    ...FLAT_GLOSS.card,
   },
   actionTileTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 6,
   },
   actionTileIconWrap: {
-    width: 44,
-    height: 44,
-    borderRadius: 13,
+    width: 36,
+    height: 36,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: 'rgba(18,61,50,0.1)',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  tileMiniPill: {
+  tileMiniBadge: {
     backgroundColor: COLORS.softMint,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: '#B7E1C9',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 4,
+    flexShrink: 1,
   },
-  tileMiniPillText: {
+  tileMiniBadgeText: {
     color: COLORS.deepGreen,
-    fontWeight: '800',
+    fontWeight: '700',
   },
   actionTileTitle: {
-    fontWeight: '800',
+    fontWeight: '700',
     color: COLORS.charcoal,
   },
   actionTileSub: {
@@ -1167,47 +1597,49 @@ const styles = StyleSheet.create({
     lineHeight: 16,
   },
   readAloudBtn: {
-    minHeight: 36,
+    minHeight: 32,
     paddingHorizontal: 9,
-    paddingVertical: 6,
-    borderRadius: 11,
+    paddingVertical: 5,
+    borderRadius: 6,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 5,
     flexShrink: 0,
   },
   readAloudLight: {
-    backgroundColor: 'rgba(255,255,255,0.16)',
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.24)',
   },
   readAloudSurface: {
-    backgroundColor: COLORS.softMint,
+    backgroundColor: COLORS.white,
     borderWidth: 1,
-    borderColor: COLORS.lightMint,
+    borderColor: '#C5D2CC',
   },
   readAloudText: {
-    fontWeight: '800',
+    fontWeight: '700',
   },
   voiceBanner: {
-    minHeight: 62,
-    backgroundColor: COLORS.lightMint,
-    borderWidth: 1.5,
-    borderColor: COLORS.emerald,
-    borderRadius: 18,
-    paddingHorizontal: 14,
-    paddingVertical: 11,
+    minHeight: 54,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
+    gap: 10,
+    ...FLAT_GLOSS.card,
+    backgroundColor: COLORS.softMint,
+    borderColor: '#BBE3CC',
   },
-  voiceMicCircle: {
-    width: 46,
-    height: 46,
-    borderRadius: 14,
-    backgroundColor: COLORS.emerald,
+  voiceMicBox: {
+    width: 38,
+    height: 38,
     alignItems: 'center',
     justifyContent: 'center',
+    ...FLAT_GLOSS.primaryButton,
   },
   voiceBannerTitle: {
-    fontWeight: '800',
+    fontWeight: '700',
     color: COLORS.deepGreen,
   },
   voiceBannerSub: {
@@ -1216,15 +1648,16 @@ const styles = StyleSheet.create({
   },
   sheetBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(18, 61, 50, 0.52)',
+    backgroundColor: 'rgba(18, 40, 33, 0.56)',
     justifyContent: 'flex-end',
   },
   sheetCard: {
     backgroundColor: COLORS.white,
-    borderTopLeftRadius: 26,
-    borderTopRightRadius: 26,
-    padding: 20,
-    paddingBottom: Platform.OS === 'ios' ? 32 : 22,
+    borderTopLeftRadius: 12,
+    borderTopRightRadius: 12,
+    padding: 18,
+    paddingBottom: Platform.OS === 'ios' ? 30 : 20,
+    maxHeight: '90%',
   },
   sheetHeader: {
     flexDirection: 'row',
@@ -1232,9 +1665,12 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 12,
     marginBottom: 12,
+    paddingBottom: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.divider,
   },
   sheetTitle: {
-    fontWeight: '800',
+    fontWeight: '700',
     color: COLORS.charcoal,
   },
   sheetSubtitle: {
@@ -1242,21 +1678,18 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   closeIconBtn: {
-    width: 44,
-    height: 44,
-    borderRadius: 14,
+    width: 36,
+    height: 36,
+    borderRadius: 6,
     backgroundColor: COLORS.warmIvory,
+    borderWidth: 1,
+    borderColor: COLORS.border,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  closeIconText: {
-    fontSize: 16,
-    fontWeight: '800',
-    color: COLORS.charcoal,
-  },
   voicePermissionBox: {
     backgroundColor: COLORS.warmIvory,
-    borderRadius: 14,
+    borderRadius: 6,
     padding: 12,
     borderWidth: 1,
     borderColor: COLORS.border,
@@ -1267,39 +1700,36 @@ const styles = StyleSheet.create({
   },
   warningNote: {
     backgroundColor: COLORS.warningBg,
-    borderRadius: 12,
+    borderRadius: 6,
     padding: 10,
     marginTop: 8,
     borderWidth: 1,
-    borderColor: COLORS.mutedGold,
+    borderColor: '#E6D7B8',
   },
   warningNoteText: {
     color: '#784F00',
     fontWeight: '600',
   },
   inputBox: {
-    minHeight: 50,
-    backgroundColor: COLORS.white,
-    borderWidth: 1.5,
-    borderColor: COLORS.inputBorder,
-    borderRadius: 14,
-    paddingHorizontal: 14,
-    paddingVertical: 11,
+    minHeight: 44,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     color: COLORS.charcoal,
+    ...FLAT_GLOSS.input,
   },
   sectionMicroTitle: {
-    fontWeight: '800',
+    fontWeight: '700',
     color: COLORS.slate,
     letterSpacing: 0.5,
   },
   promptOptionRow: {
-    minHeight: 50,
+    minHeight: 46,
     backgroundColor: COLORS.warmIvory,
-    borderRadius: 14,
+    borderRadius: 6,
     borderWidth: 1,
     borderColor: COLORS.border,
-    paddingHorizontal: 14,
-    paddingVertical: 11,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -1307,30 +1737,31 @@ const styles = StyleSheet.create({
   },
   promptOptionText: {
     flex: 1,
-    fontWeight: '700',
+    fontWeight: '600',
     color: COLORS.forest,
   },
   twoColRow: {
     flexDirection: 'row',
-    gap: 10,
+    flexWrap: 'wrap',
+    gap: 8,
     marginTop: 6,
   },
   choicePillCard: {
     flex: 1,
-    minHeight: 58,
+    minWidth: 130,
+    minHeight: 54,
     backgroundColor: COLORS.warmIvory,
-    borderRadius: 14,
-    borderWidth: 1.5,
+    borderRadius: 6,
+    borderWidth: 1,
     borderColor: COLORS.border,
-    padding: 12,
+    padding: 11,
   },
   choicePillCardActive: {
     backgroundColor: COLORS.softMint,
     borderColor: COLORS.emerald,
-    borderWidth: 1.5,
   },
   choicePillTitle: {
-    fontWeight: '800',
+    fontWeight: '700',
     color: COLORS.charcoal,
   },
   choicePillSub: {
@@ -1338,39 +1769,35 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   fieldLabel: {
-    fontWeight: '800',
+    fontWeight: '600',
     color: COLORS.charcoal,
   },
   fieldInputWrap: {
-    minHeight: 50,
-    backgroundColor: COLORS.white,
-    borderWidth: 1.5,
-    borderColor: COLORS.inputBorder,
-    borderRadius: 14,
-    paddingHorizontal: 13,
+    minHeight: 44,
+    paddingHorizontal: 12,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+    ...FLAT_GLOSS.input,
   },
   fieldInput: {
     flex: 1,
+    minWidth: 0,
     color: COLORS.charcoal,
-    paddingVertical: 11,
+    paddingVertical: 9,
   },
   fieldHelper: {
     color: COLORS.slate,
   },
   pickerTrigger: {
-    minHeight: 50,
-    backgroundColor: COLORS.white,
-    borderWidth: 1.5,
-    borderColor: COLORS.inputBorder,
-    borderRadius: 14,
-    paddingHorizontal: 14,
+    minHeight: 44,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
+    ...FLAT_GLOSS.input,
   },
   pickerTriggerText: {
     flex: 1,
@@ -1378,58 +1805,59 @@ const styles = StyleSheet.create({
     color: COLORS.charcoal,
   },
   emptyCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 20,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    padding: 22,
+    padding: 20,
     alignItems: 'center',
     gap: 6,
+    ...FLAT_GLOSS.card,
   },
-  emptyIconCircle: {
-    width: 58,
-    height: 58,
-    borderRadius: 18,
+  emptyIconBox: {
+    width: 44,
+    height: 44,
+    borderRadius: 8,
     backgroundColor: COLORS.softMint,
+    borderWidth: 1,
+    borderColor: '#BBE3CC',
     alignItems: 'center',
     justifyContent: 'center',
     marginBottom: 4,
   },
   emptyCardTitle: {
-    fontWeight: '800',
+    fontWeight: '700',
     color: COLORS.charcoal,
     textAlign: 'center',
   },
   emptyCardMsg: {
     color: COLORS.slate,
     textAlign: 'center',
-    lineHeight: 19,
+    lineHeight: 18,
   },
   netBanner: {
-    borderRadius: 16,
-    padding: 13,
-    borderWidth: 1.5,
+    borderRadius: 6,
+    padding: 12,
+    borderWidth: 1,
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
+    alignItems: 'flex-start',
+    gap: 9,
   },
   netBannerWarn: {
     backgroundColor: COLORS.warningBg,
-    borderColor: COLORS.mutedGold,
+    borderColor: '#E6D7B8',
   },
   netBannerErr: {
     backgroundColor: COLORS.errorBg,
-    borderColor: COLORS.error,
+    borderColor: '#EBC2C2',
   },
-  retryPill: {
-    minHeight: 42,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 12,
+  retryBtn: {
+    minHeight: 34,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 6,
     backgroundColor: COLORS.white,
     borderWidth: 1,
     borderColor: COLORS.border,
-    justifyContent: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
   },
   lightboxBackdrop: {
     flex: 1,
@@ -1444,11 +1872,13 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   lightboxCloseBtn: {
-    minHeight: 48,
-    paddingHorizontal: 14,
-    borderRadius: 14,
+    minHeight: 40,
+    paddingHorizontal: 12,
+    borderRadius: 6,
     backgroundColor: 'rgba(255,255,255,0.16)',
-    justifyContent: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
   lightboxCenter: {
     flex: 1,
@@ -1459,11 +1889,11 @@ const styles = StyleSheet.create({
   lightboxImg: {
     width: '100%',
     height: '78%',
-    borderRadius: 14,
+    borderRadius: 8,
   },
   lightboxCaption: {
     color: COLORS.white,
-    fontWeight: '700',
+    fontWeight: '600',
     textAlign: 'center',
   },
   lightboxNavRow: {
@@ -1474,27 +1904,29 @@ const styles = StyleSheet.create({
   },
   lightboxArrowBtn: {
     flex: 1,
-    minHeight: 50,
-    borderRadius: 14,
+    minHeight: 44,
+    borderRadius: 6,
     backgroundColor: 'rgba(255,255,255,0.16)',
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 6,
   },
   chartCard: {
     backgroundColor: COLORS.warmIvory,
-    borderRadius: 16,
+    borderRadius: 8,
     borderWidth: 1,
     borderColor: COLORS.border,
     padding: 12,
     marginTop: 8,
   },
   chartTitle: {
-    fontWeight: '800',
+    fontWeight: '700',
     color: COLORS.forest,
   },
   segmentedBarTrack: {
-    height: 16,
-    borderRadius: 999,
+    height: 12,
+    borderRadius: 4,
     overflow: 'hidden',
     flexDirection: 'row',
     backgroundColor: '#DCE4E0',
@@ -1505,9 +1937,9 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   chartDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
+    width: 9,
+    height: 9,
+    borderRadius: 2,
   },
   chartLegendLabel: {
     flex: 1,
@@ -1516,11 +1948,11 @@ const styles = StyleSheet.create({
   },
   chartLegendValue: {
     color: COLORS.forest,
-    fontWeight: '800',
+    fontWeight: '700',
   },
   barTrack: {
-    height: 10,
-    borderRadius: 999,
+    height: 8,
+    borderRadius: 3,
     backgroundColor: '#DCE4E0',
     overflow: 'hidden',
   },

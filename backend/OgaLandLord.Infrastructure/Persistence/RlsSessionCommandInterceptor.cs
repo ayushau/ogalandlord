@@ -5,8 +5,8 @@ using OgaLandLord.Application.Common;
 namespace OgaLandLord.Infrastructure.Persistence;
 
 /// <summary>
-/// Sets PostgreSQL transaction-scoped session variable `app.current_organisation_id` via `set_config(..., true)` (equivalent to SET LOCAL)
-/// for defence-in-depth multi-tenant Row-Level Security (SRS §7.4).
+/// Sets PostgreSQL transaction/connection-scoped session variables `app.current_organisation_id` and `app.is_platform_admin`
+/// strictly from server-verified organisation membership (`VerifiedOrganisationId`), never raw client headers.
 /// </summary>
 public class RlsSessionCommandInterceptor : DbTransactionInterceptor
 {
@@ -27,7 +27,9 @@ public class RlsSessionCommandInterceptor : DbTransactionInterceptor
         {
             using var cmd = connection.CreateCommand();
             cmd.Transaction = result;
-            string orgVal = _currentUser.ActiveOrganisationId?.ToString() ?? string.Empty;
+            // SECURITY: Only inject VerifiedOrganisationId (populated after DB membership check), never raw X-Organisation-Id header!
+            string orgVal = _currentUser.VerifiedOrganisationId?.ToString() ?? string.Empty;
+            string userVal = _currentUser.UserId?.ToString() ?? string.Empty;
             string adminFlag = _currentUser.IsPlatformAdmin ? "true" : "false";
 
             var pOrg = cmd.CreateParameter();
@@ -35,12 +37,17 @@ public class RlsSessionCommandInterceptor : DbTransactionInterceptor
             pOrg.Value = orgVal;
             cmd.Parameters.Add(pOrg);
 
+            var pUser = cmd.CreateParameter();
+            pUser.ParameterName = "userVal";
+            pUser.Value = userVal;
+            cmd.Parameters.Add(pUser);
+
             var pAdmin = cmd.CreateParameter();
             pAdmin.ParameterName = "adminFlag";
             pAdmin.Value = adminFlag;
             cmd.Parameters.Add(pAdmin);
 
-            cmd.CommandText = "SELECT set_config('app.current_organisation_id', @orgVal, true), set_config('app.is_platform_admin', @adminFlag, true);";
+            cmd.CommandText = "SELECT set_config('app.current_organisation_id', @orgVal, true), set_config('app.current_user_id', @userVal, true), set_config('app.is_platform_admin', @adminFlag, true);";
             await cmd.ExecuteNonQueryAsync(cancellationToken);
         }
 

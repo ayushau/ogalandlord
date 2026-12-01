@@ -86,6 +86,8 @@ public class OperationsAndCommsController : ControllerBase
                 PropertyName = p.Name,
                 u.UnitNumber,
                 TenantName = t.FullName,
+                TenantUserId = t.UserId,
+                m.SubmittedByUserId,
                 Category = m.Category.ToString(),
                 Priority = m.Priority.ToString(),
                 Status = m.Status.ToString(),
@@ -98,6 +100,7 @@ public class OperationsAndCommsController : ControllerBase
                 m.AssignedContractorOrStaffName,
                 m.AssignedContractorPhone,
                 m.ResolutionNotes,
+                m.ResolvedAtUtc,
                 m.TotalRecordedCost,
                 m.TenantConfirmed,
                 m.DisputeOrReopenReason,
@@ -109,6 +112,11 @@ public class OperationsAndCommsController : ControllerBase
             .Where(a => reqIds.Contains(a.MaintenanceRequestId))
             .ToListAsync(ct))
             .ToLookup(a => a.MaintenanceRequestId);
+        var updatesLookup = (await _db.MaintenanceUpdates.AsNoTracking()
+            .Where(u => reqIds.Contains(u.MaintenanceRequestId))
+            .OrderBy(u => u.CreatedAtUtc)
+            .ToListAsync(ct))
+            .ToLookup(u => u.MaintenanceRequestId);
 
         var list = new List<object>(rawList.Count);
         foreach (var m in rawList)
@@ -120,6 +128,25 @@ public class OperationsAndCommsController : ControllerBase
                 string signedUrl = await _storage.SignObjectReadUrlAsync(att.FileUrl, 120, ct);
                 photos.Add(new { att.Id, Url = signedUrl, att.Caption });
             }
+
+            // Repair costs are landlord-only: tenants (non-members of the owning organisation) never see them.
+            bool viewerIsOrgStaff = myOrgIds.Contains(m.OrganisationId);
+
+            var updates = updatesLookup[m.Id]
+                .Where(u => viewerIsOrgStaff || !MaintenanceCostPrivacy.IsCostOnlyUpdate(u.Note))
+                .Select(u => (object)new
+                {
+                    u.Id,
+                    FromStatus = u.FromStatus.ToString(),
+                    ToStatus = u.ToStatus.ToString(),
+                    Note = viewerIsOrgStaff ? u.Note : MaintenanceCostPrivacy.RedactNoteForTenant(u.Note),
+                    u.CreatedAtUtc
+                })
+                .ToList();
+
+            string initiatedBy = (m.SubmittedByUserId != Guid.Empty && m.TenantUserId != m.SubmittedByUserId)
+                ? "Landlord"
+                : "Tenant";
 
             list.Add(new
             {
@@ -133,6 +160,7 @@ public class OperationsAndCommsController : ControllerBase
                 m.PropertyName,
                 m.UnitNumber,
                 m.TenantName,
+                InitiatedBy = initiatedBy,
                 m.Category,
                 m.Priority,
                 m.Status,
@@ -144,11 +172,13 @@ public class OperationsAndCommsController : ControllerBase
                 m.AiUrgencyRationale,
                 m.AssignedContractorOrStaffName,
                 m.AssignedContractorPhone,
-                m.ResolutionNotes,
-                m.TotalRecordedCost,
+                ResolutionNotes = viewerIsOrgStaff ? m.ResolutionNotes : MaintenanceCostPrivacy.RedactNoteForTenant(m.ResolutionNotes),
+                m.ResolvedAtUtc,
+                TotalRecordedCost = viewerIsOrgStaff ? m.TotalRecordedCost : (decimal?)null,
                 m.TenantConfirmed,
                 m.DisputeOrReopenReason,
                 Photos = photos,
+                Updates = updates,
                 m.CreatedAtUtc
             });
         }
@@ -234,6 +264,7 @@ public class OperationsAndCommsController : ControllerBase
         }
     }
 
+    [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting(OgaLandLord.Api.Infrastructure.RateLimitingSetup.Uploads)]
     [HttpPost("maintenance/upload-photo")]
     [RequestSizeLimit(20_971_520)]
     public async Task<ActionResult<ApiEnvelope<object>>> UploadMaintenancePhoto(
@@ -294,6 +325,9 @@ public class OperationsAndCommsController : ControllerBase
         }, "Photo uploaded."));
     }
 
+    private static bool IsMaintenanceCompleted(MaintenanceStatus status) =>
+        status == MaintenanceStatus.Resolved || status == MaintenanceStatus.TenantConfirmation;
+
     [HttpPost("maintenance")]
     public async Task<ActionResult<ApiEnvelope<object>>> SubmitMaintenanceRequest([FromBody] CreateMaintenanceRequestDto req, CancellationToken ct)
     {
@@ -302,11 +336,14 @@ public class OperationsAndCommsController : ControllerBase
                       ?? throw new KeyNotFoundException("Tenancy not found.");
         var tenant = await _db.Tenants.AsNoTracking().FirstAsync(t => t.Id == tenancy.TenantId, ct);
 
-        bool isStaff = await _db.UserOrganisationMemberships.AnyAsync(m => m.OrganisationId == tenancy.OrganisationId && m.UserId == uid && m.IsActive, ct);
+        bool isStaff = await _db.UserOrganisationMemberships.AnyAsync(m => m.OrganisationId == tenancy.OrganisationId && m.UserId == uid && m.IsActive, ct)
+                       || await _db.Organisations.AnyAsync(o => o.Id == tenancy.OrganisationId && o.OwnerUserId == uid, ct);
         bool isTenant = await OgaLandLord.Application.Modules.Tenancies.TenancyDomainService
             .IsTenancyActivatedForTenantUserAsync(_db, tenancy.Id, uid, ct);
         if (!isTenant && !isStaff && !_currentUser.IsPlatformAdmin)
             throw new UnauthorizedAccessException("Maintenance requests are locked until you activate an active tenancy.");
+
+        bool initiatedByLandlord = isStaff && !isTenant;
 
         if (isTenant)
             await SubscriptionAccessGuard.RequireTenantFeatureAsync(_db, _currentUser, uid, SubscriptionFeatureCatalog.TenantMaintenanceRequests, ct);
@@ -347,6 +384,18 @@ public class OperationsAndCommsController : ControllerBase
         };
         _db.MaintenanceRequests.Add(ticket);
 
+        _db.MaintenanceUpdates.Add(new MaintenanceUpdate
+        {
+            OrganisationId = tenancy.OrganisationId,
+            MaintenanceRequestId = ticket.Id,
+            FromStatus = MaintenanceStatus.Submitted,
+            ToStatus = MaintenanceStatus.Submitted,
+            Note = initiatedByLandlord
+                ? "Repair work order initiated by Landlord / Management."
+                : "Repair request reported by Tenant.",
+            ActorUserId = uid
+        });
+
         if (req.PhotoUrls is not null)
         {
             await ValidateAttachmentReferencesAsync(uid, tenancy.OrganisationId, req.PhotoUrls, ct);
@@ -362,29 +411,62 @@ public class OperationsAndCommsController : ControllerBase
             }
         }
 
-        _audit.EnqueueAudit("Maintenance.Submitted", nameof(MaintenanceRequest), ticket.Id.ToString(), tenancy.OrganisationId, uid);
+        var prop = await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == tenancy.PropertyId, ct);
+        var unit = await _db.Units.AsNoTracking().FirstOrDefaultAsync(u => u.Id == tenancy.UnitId, ct);
+        string unitLabel = unit?.UnitNumber ?? "Apartment";
+        string propLabel = prop?.Name ?? "Property";
+
+        _audit.EnqueueAudit(
+            initiatedByLandlord ? "Maintenance.InitiatedByLandlord" : "Maintenance.Submitted",
+            nameof(MaintenanceRequest),
+            ticket.Id.ToString(),
+            tenancy.OrganisationId,
+            uid,
+            new { Detail = $"{ticket.TicketNumber}: {ticket.Title} ({propLabel} — {unitLabel})" });
         _audit.EnqueueOutboxEvent(EventRoutingKeys.MaintenanceRequestCreated, ticket.Id, tenancy.OrganisationId, uid);
         await _db.SaveChangesAsync(ct);
 
-        var orgOwnerId = await _db.Organisations.AsNoTracking()
-            .Where(o => o.Id == tenancy.OrganisationId)
-            .Select(o => (Guid?)o.OwnerUserId)
-            .FirstOrDefaultAsync(ct);
-        if (orgOwnerId.HasValue)
+        if (initiatedByLandlord)
         {
-            await _notifications.NotifyUserAsync(
-                orgOwnerId.Value, tenancy.OrganisationId,
-                "MaintenanceSubmitted",
-                $"Maintenance Ticket {ticket.TicketNumber}: {ticket.Title}",
-                $"{tenant.FullName} submitted maintenance request {ticket.TicketNumber} ({ticket.Priority}): {ticket.Description}",
-                "A new maintenance request was submitted.",
-                "/landlord", $"mnt-sub-{ticket.Id}", ct);
+            if (tenant.UserId.HasValue)
+            {
+                await _notifications.NotifyUserAsync(
+                    tenant.UserId.Value,
+                    tenancy.OrganisationId,
+                    "MaintenanceInitiatedByLandlord",
+                    $"Repair Initiated by Landlord — {ticket.TicketNumber}",
+                    $"Your landlord scheduled a repair ('{ticket.Title}') for {propLabel} ({unitLabel}): {ticket.Description}. You can track live repair progress in your Tenant Portal.",
+                    $"Your landlord initiated repair #{ticket.TicketNumber}: {ticket.Title}.",
+                    "/tenant?tab=maintenance",
+                    $"mnt-ll-init-{ticket.Id}",
+                    ct,
+                    sendEmail: true);
+            }
+        }
+        else
+        {
+            var orgOwnerId = await _db.Organisations.AsNoTracking()
+                .Where(o => o.Id == tenancy.OrganisationId)
+                .Select(o => (Guid?)o.OwnerUserId)
+                .FirstOrDefaultAsync(ct);
+            if (orgOwnerId.HasValue)
+            {
+                await _notifications.NotifyUserAsync(
+                    orgOwnerId.Value, tenancy.OrganisationId,
+                    "MaintenanceSubmitted",
+                    $"Maintenance Ticket {ticket.TicketNumber}: {ticket.Title}",
+                    $"{tenant.FullName} submitted maintenance request {ticket.TicketNumber} ({ticket.Priority}): {ticket.Description}",
+                    "A new maintenance request was submitted.",
+                    "/landlord?tab=maintenance", $"mnt-sub-{ticket.Id}", ct);
+            }
         }
 
-        return Ok(new ApiEnvelope<object>(true, ticket,
+        return Ok(new ApiEnvelope<object>(true, initiatedByLandlord ? ticket : MaintenanceCostPrivacy.ToTenantView(ticket),
             safetyCritical
                 ? "SAFETY-CRITICAL HAZARD DETECTED: Request escalated immediately for qualified professional attention!"
-                : "Maintenance request submitted."));
+                : initiatedByLandlord
+                    ? $"Repair #{ticket.TicketNumber} initiated and tenant notified."
+                    : "Maintenance request submitted."));
     }
 
     [HttpPost("maintenance/{id:guid}/assign")]
@@ -392,7 +474,10 @@ public class OperationsAndCommsController : ControllerBase
     {
         var ticket = await _db.MaintenanceRequests.FirstOrDefaultAsync(m => m.Id == id, ct)
                      ?? throw new KeyNotFoundException("Maintenance ticket not found.");
-        await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, ticket.OrganisationId, ct);
+        await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.MaintenanceStaff, ticket.OrganisationId, ticket.PropertyId, ct);
+
+        if (IsMaintenanceCompleted(ticket.Status))
+            throw new InvalidOperationException("This repair request is already marked as Completed. Only viewing details and editing the repair cost are permitted.");
 
         var prev = ticket.Status;
         ticket.Status = MaintenanceStatus.Assigned;
@@ -421,8 +506,36 @@ public class OperationsAndCommsController : ControllerBase
             ActorUserId = _currentUser.UserId!.Value
         });
 
+        _audit.EnqueueAudit(
+            "Maintenance.Assigned",
+            nameof(MaintenanceRequest),
+            ticket.Id.ToString(),
+            ticket.OrganisationId,
+            _currentUser.UserId,
+            new { Detail = $"Assigned {req.AssigneeName} ({req.TradeSpecialty}) to #{ticket.TicketNumber}" });
+
         await _db.SaveChangesAsync(ct);
-        return Ok(new ApiEnvelope<object>(true, ticket, "Contractor/staff assigned."));
+
+        var tenantUserId = await _db.Tenants.AsNoTracking()
+            .Where(t => t.Id == ticket.TenantId)
+            .Select(t => t.UserId)
+            .FirstOrDefaultAsync(ct);
+        if (tenantUserId.HasValue)
+        {
+            await _notifications.NotifyUserAsync(
+                tenantUserId.Value,
+                ticket.OrganisationId,
+                "MaintenanceAssigned",
+                $"Technician Assigned — {ticket.TicketNumber}",
+                $"Technician {req.AssigneeName} ({req.TradeSpecialty}{(string.IsNullOrWhiteSpace(req.ContactPhone) ? "" : $" · {req.ContactPhone}")}) has been assigned to repair '{ticket.Title}'.",
+                $"Technician {req.AssigneeName} assigned to #{ticket.TicketNumber}.",
+                "/tenant?tab=maintenance",
+                $"mnt-asg-{ticket.Id}-{DateTime.UtcNow.Ticks}",
+                ct,
+                sendEmail: true);
+        }
+
+        return Ok(new ApiEnvelope<object>(true, ticket, "Technician assigned and tenant notified."));
     }
 
     [HttpPost("maintenance/{id:guid}/in-progress")]
@@ -430,7 +543,11 @@ public class OperationsAndCommsController : ControllerBase
     {
         var ticket = await _db.MaintenanceRequests.FirstOrDefaultAsync(m => m.Id == id, ct)
                      ?? throw new KeyNotFoundException("Maintenance ticket not found.");
-        await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, ticket.OrganisationId, ct);
+        await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.MaintenanceStaff, ticket.OrganisationId, ticket.PropertyId, ct);
+
+        if (IsMaintenanceCompleted(ticket.Status))
+            throw new InvalidOperationException("This repair request is already marked as Completed. Only viewing details and editing the repair cost are permitted.");
+
         var prev = ticket.Status;
         ticket.Status = MaintenanceStatus.InProgress;
         _db.MaintenanceUpdates.Add(new MaintenanceUpdate
@@ -439,11 +556,40 @@ public class OperationsAndCommsController : ControllerBase
             MaintenanceRequestId = ticket.Id,
             FromStatus = prev,
             ToStatus = MaintenanceStatus.InProgress,
-            Note = "Work commenced on site.",
+            Note = "Repair work is now in progress.",
             ActorUserId = _currentUser.UserId!.Value
         });
+
+        _audit.EnqueueAudit(
+            "Maintenance.InProgress",
+            nameof(MaintenanceRequest),
+            ticket.Id.ToString(),
+            ticket.OrganisationId,
+            _currentUser.UserId,
+            new { Detail = $"Marked #{ticket.TicketNumber} ({ticket.Title}) as In Progress" });
+
         await _db.SaveChangesAsync(ct);
-        return Ok(new ApiEnvelope<object>(true, ticket, "Marked In Progress."));
+
+        var tenantUserId = await _db.Tenants.AsNoTracking()
+            .Where(t => t.Id == ticket.TenantId)
+            .Select(t => t.UserId)
+            .FirstOrDefaultAsync(ct);
+        if (tenantUserId.HasValue)
+        {
+            await _notifications.NotifyUserAsync(
+                tenantUserId.Value,
+                ticket.OrganisationId,
+                "MaintenanceInProgress",
+                $"Repair Work In Progress — {ticket.TicketNumber}",
+                $"Repair work is now in progress on '{ticket.Title}' ({ticket.TicketNumber}).",
+                $"Repair #{ticket.TicketNumber} is now in progress.",
+                "/tenant?tab=maintenance",
+                $"mnt-ip-{ticket.Id}-{DateTime.UtcNow.Ticks}",
+                ct,
+                sendEmail: true);
+        }
+
+        return Ok(new ApiEnvelope<object>(true, ticket, "Marked In Progress and tenant notified."));
     }
 
     [HttpPost("maintenance/{id:guid}/resolve")]
@@ -451,22 +597,37 @@ public class OperationsAndCommsController : ControllerBase
     {
         var ticket = await _db.MaintenanceRequests.FirstOrDefaultAsync(m => m.Id == id, ct)
                      ?? throw new KeyNotFoundException("Maintenance ticket not found.");
-        await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, ticket.OrganisationId, ct);
+        await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.MaintenanceStaff, ticket.OrganisationId, ticket.PropertyId, ct);
+
+        if (IsMaintenanceCompleted(ticket.Status))
+            throw new InvalidOperationException("This repair request is already marked as Completed. Use Edit Cost if you need to adjust the total amount spent.");
+
+        if (string.IsNullOrWhiteSpace(req.ResolutionNotes))
+            throw new InvalidOperationException("Please enter a completion note describing the repair work completed.");
+
+        decimal cost = decimal.Round(req.RepairCost ?? 0m, 2);
+        if (cost < 0m)
+            throw new InvalidOperationException("Total amount spent on repair cannot be negative.");
 
         var prev = ticket.Status;
         ticket.Status = MaintenanceStatus.Resolved;
-        ticket.ResolutionNotes = req.ResolutionNotes;
+        ticket.ResolutionNotes = req.ResolutionNotes.Trim();
         ticket.ResolvedAtUtc = DateTime.UtcNow;
+        ticket.TotalRecordedCost = cost;
 
-        if (req.RepairCost is > 0)
+        var existingCosts = await _db.MaintenanceCosts
+            .Where(c => c.MaintenanceRequestId == ticket.Id)
+            .ToListAsync(ct);
+        if (existingCosts.Count > 0)
+            _db.MaintenanceCosts.RemoveRange(existingCosts);
+
+        if (cost > 0m)
         {
-            var cost = decimal.Round(req.RepairCost.Value, 2);
-            ticket.TotalRecordedCost = decimal.Round(ticket.TotalRecordedCost + cost, 2);
             _db.MaintenanceCosts.Add(new MaintenanceCost
             {
                 OrganisationId = ticket.OrganisationId,
                 MaintenanceRequestId = ticket.Id,
-                Description = req.ResolutionNotes,
+                Description = ticket.ResolutionNotes,
                 Amount = cost,
                 VendorName = req.VendorName ?? ticket.AssignedContractorOrStaffName,
                 RecordedByUserId = _currentUser.UserId!.Value
@@ -479,9 +640,17 @@ public class OperationsAndCommsController : ControllerBase
             MaintenanceRequestId = ticket.Id,
             FromStatus = prev,
             ToStatus = MaintenanceStatus.Resolved,
-            Note = req.ResolutionNotes,
+            Note = $"{ticket.ResolutionNotes} (Total repair cost: ₦{cost:N0})",
             ActorUserId = _currentUser.UserId!.Value
         });
+
+        _audit.EnqueueAudit(
+            "Maintenance.Resolved",
+            nameof(MaintenanceRequest),
+            ticket.Id.ToString(),
+            ticket.OrganisationId,
+            _currentUser.UserId,
+            new { Detail = $"Completed #{ticket.TicketNumber} ({ticket.Title}) — Total spent: ₦{cost:N0}" });
 
         await _db.SaveChangesAsync(ct);
 
@@ -493,14 +662,81 @@ public class OperationsAndCommsController : ControllerBase
         {
             await _notifications.NotifyUserAsync(
                 tenantUserId.Value, ticket.OrganisationId,
-                "MaintenanceResolved",
-                $"Maintenance Ticket {ticket.TicketNumber} Resolved",
-                $"Your maintenance request '{ticket.Title}' has been marked Resolved: {req.ResolutionNotes}. Please confirm resolution in your Tenant Portal.",
-                "A maintenance ticket has been marked resolved.",
-                "/tenant", $"mnt-res-{ticket.Id}-{DateTime.UtcNow.Ticks}", ct);
+                "MaintenanceCompleted",
+                $"Repair Completed — {ticket.TicketNumber}",
+                $"Repair '{ticket.Title}' ({ticket.TicketNumber}) has been completed: {ticket.ResolutionNotes}.",
+                "Your apartment repair has been marked completed.",
+                "/tenant?tab=maintenance", $"mnt-res-{ticket.Id}-{DateTime.UtcNow.Ticks}", ct);
         }
 
-        return Ok(new ApiEnvelope<object>(true, ticket, "Maintenance marked resolved — awaiting tenant confirmation."));
+        return Ok(new ApiEnvelope<object>(true, ticket, "Repair marked as Completed."));
+    }
+
+    [HttpPut("maintenance/{id:guid}/cost")]
+    public async Task<ActionResult<ApiEnvelope<object>>> UpdateMaintenanceRepairCost(
+        Guid id,
+        [FromBody] UpdateMaintenanceCostRequestDto req,
+        CancellationToken ct)
+    {
+        var ticket = await _db.MaintenanceRequests.FirstOrDefaultAsync(m => m.Id == id, ct)
+                     ?? throw new KeyNotFoundException("Maintenance ticket not found.");
+        await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.MaintenanceStaff, ticket.OrganisationId, ticket.PropertyId, ct);
+
+        if (!IsMaintenanceCompleted(ticket.Status))
+            throw new InvalidOperationException("Total repair cost can only be edited after the repair has been marked as Completed.");
+
+        decimal updatedCost = decimal.Round(req.RepairCost, 2);
+        if (updatedCost < 0m)
+            throw new InvalidOperationException("Total amount spent on repair cannot be negative.");
+
+        decimal previousCost = ticket.TotalRecordedCost;
+        ticket.TotalRecordedCost = updatedCost;
+
+        var existingCosts = await _db.MaintenanceCosts
+            .Where(c => c.MaintenanceRequestId == ticket.Id)
+            .ToListAsync(ct);
+        if (existingCosts.Count > 0)
+            _db.MaintenanceCosts.RemoveRange(existingCosts);
+
+        if (updatedCost > 0m)
+        {
+            _db.MaintenanceCosts.Add(new MaintenanceCost
+            {
+                OrganisationId = ticket.OrganisationId,
+                MaintenanceRequestId = ticket.Id,
+                Description = string.IsNullOrWhiteSpace(req.Note)
+                    ? (ticket.ResolutionNotes ?? "Completed repair cost adjustment")
+                    : req.Note.Trim(),
+                Amount = updatedCost,
+                VendorName = ticket.AssignedContractorOrStaffName,
+                RecordedByUserId = _currentUser.UserId!.Value
+            });
+        }
+
+        _db.MaintenanceUpdates.Add(new MaintenanceUpdate
+        {
+            OrganisationId = ticket.OrganisationId,
+            MaintenanceRequestId = ticket.Id,
+            FromStatus = ticket.Status,
+            ToStatus = ticket.Status,
+            Note = $"Adjusted total repair cost from ₦{previousCost:N0} to ₦{updatedCost:N0}{(string.IsNullOrWhiteSpace(req.Note) ? "" : $" ({req.Note.Trim()})")}.",
+            ActorUserId = _currentUser.UserId!.Value
+        });
+
+        _audit.EnqueueAudit(
+            "Maintenance.CostUpdated",
+            nameof(MaintenanceRequest),
+            ticket.Id.ToString(),
+            ticket.OrganisationId,
+            _currentUser.UserId,
+            new { Detail = $"Adjusted repair cost on #{ticket.TicketNumber} from ₦{previousCost:N0} to ₦{updatedCost:N0}" });
+
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(
+            true,
+            new { ticket.Id, ticket.TicketNumber, ticket.TotalRecordedCost },
+            $"Updated total repair cost on #{ticket.TicketNumber} to ₦{updatedCost:N0}."));
     }
 
     [HttpPost("maintenance/{id:guid}/tenant-feedback")]
@@ -540,7 +776,7 @@ public class OperationsAndCommsController : ControllerBase
         });
 
         await _db.SaveChangesAsync(ct);
-        return Ok(new ApiEnvelope<object>(true, ticket, req.Confirmed ? "Resolution confirmed." : "Ticket reopened."));
+        return Ok(new ApiEnvelope<object>(true, MaintenanceCostPrivacy.ToTenantView(ticket), req.Confirmed ? "Resolution confirmed." : "Ticket reopened."));
     }
 
     // --- Real-Time SignalR Conversations & Messages ---
@@ -627,14 +863,27 @@ public class OperationsAndCommsController : ControllerBase
                 .Where(o => orgIds.Contains(o.Id))
                 .ToDictionaryAsync(o => o.Id, o => o.Name, ct);
 
-        var latestMessages = await _db.Messages.AsNoTracking()
-            .Include(m => m.Attachments)
-            .Where(m => convIds.Contains(m.ConversationId))
-            .OrderByDescending(m => m.CreatedAtUtc)
+        // Fetch ONLY the latest message summary per conversation in SQL rather than materialising the entire Messages history
+        var latestMsgPreviews = await _db.Conversations.AsNoTracking()
+            .Where(c => convIds.Contains(c.Id))
+            .Select(c => _db.Messages.AsNoTracking()
+                .Where(m => m.ConversationId == c.Id)
+                .OrderByDescending(m => m.CreatedAtUtc)
+                .Select(m => new
+                {
+                    m.ConversationId,
+                    m.SenderUserId,
+                    m.SenderName,
+                    m.Body,
+                    AttachmentCount = m.Attachments.Count,
+                    m.CreatedAtUtc
+                })
+                .FirstOrDefault())
             .ToListAsync(ct);
-        var latestMsgByConv = latestMessages
-            .GroupBy(m => m.ConversationId)
-            .ToDictionary(g => g.Key, g => g.First());
+
+        var latestMsgByConv = latestMsgPreviews
+            .Where(x => x is not null)
+            .ToDictionary(x => x!.ConversationId, x => x!);
 
         var enriched = convs.Select(c =>
         {
@@ -688,7 +937,7 @@ public class OperationsAndCommsController : ControllerBase
             {
                 string snippet = !string.IsNullOrWhiteSpace(lastMsg.Body)
                     ? lastMsg.Body
-                    : $"Shared {Math.Max(1, lastMsg.Attachments.Count)} file(s)";
+                    : $"Shared {Math.Max(1, lastMsg.AttachmentCount)} file(s)";
                 previewText = $"{lastMsg.SenderName}: {snippet}";
                 hasUnread = lastMsg.SenderUserId != uid &&
                             (!myMember?.LastReadAtUtc.HasValue == true ||
@@ -725,23 +974,56 @@ public class OperationsAndCommsController : ControllerBase
         var uid = _currentUser.UserId!.Value;
         Guid? resolvedOrgId = req.OrganisationId;
 
-        if (req.ListingId.HasValue && !resolvedOrgId.HasValue)
+        if (req.ListingId.HasValue)
         {
-            resolvedOrgId = await _db.PropertyListings.AsNoTracking()
+            var listingMeta = await _db.PropertyListings.AsNoTracking()
                 .Where(l => l.Id == req.ListingId.Value)
-                .Select(l => (Guid?)l.OrganisationId)
-                .FirstOrDefaultAsync(ct);
+                .Select(l => new { l.OrganisationId, l.Status })
+                .FirstOrDefaultAsync(ct)
+                ?? throw new KeyNotFoundException("Referenced marketplace listing was not found.");
+
+            resolvedOrgId ??= listingMeta.OrganisationId;
+            if (resolvedOrgId != listingMeta.OrganisationId)
+                throw new UnauthorizedAccessException("Listing does not belong to the specified organisation.");
+            if (req.ConversationType == ConversationType.MarketplaceEnquiry && listingMeta.Status != ListingStatus.Published && !_currentUser.IsPlatformAdmin)
+                throw new UnauthorizedAccessException("Marketplace enquiries are only permitted on published listings.");
         }
 
+        if (req.PropertyId.HasValue)
+        {
+            var propOrg = await _db.Properties.AsNoTracking()
+                .Where(p => p.Id == req.PropertyId.Value && !p.IsDeleted)
+                .Select(p => (Guid?)p.OrganisationId)
+                .FirstOrDefaultAsync(ct)
+                ?? throw new KeyNotFoundException("Referenced property was not found.");
+            resolvedOrgId ??= propOrg;
+            if (resolvedOrgId != propOrg)
+                throw new UnauthorizedAccessException("Property does not belong to the specified organisation.");
+        }
+
+        bool callerIsOrgStaff = false;
+        bool callerIsActiveOrgTenant = false;
         if (resolvedOrgId.HasValue && !_currentUser.IsPlatformAdmin)
         {
-            bool isOrgStaff = await _db.UserOrganisationMemberships.AsNoTracking()
-                .AnyAsync(m => m.OrganisationId == resolvedOrgId.Value && m.UserId == uid && m.IsActive, ct);
-            bool isOrgTenant = await _db.Tenants.AsNoTracking()
-                .AnyAsync(t => t.OrganisationId == resolvedOrgId.Value && t.UserId == uid, ct);
+            callerIsOrgStaff = await (
+                from m in _db.UserOrganisationMemberships.AsNoTracking()
+                join o in _db.Organisations.AsNoTracking() on m.OrganisationId equals o.Id
+                where m.OrganisationId == resolvedOrgId.Value && m.UserId == uid && m.IsActive && o.IsActive
+                select m.Id
+            ).AnyAsync(ct);
+
+            callerIsActiveOrgTenant = await (
+                from t in _db.Tenancies.AsNoTracking()
+                join tn in _db.Tenants.AsNoTracking() on t.TenantId equals tn.Id
+                where t.OrganisationId == resolvedOrgId.Value &&
+                      tn.UserId == uid && tn.IsEnabled && tn.PortalConsentAccepted &&
+                      (t.Status == TenancyStatus.Active || t.Status == TenancyStatus.ExpiringSoon || t.Status == TenancyStatus.PendingInvitation)
+                select t.Id
+            ).AnyAsync(ct);
+
             bool isListingEnquiry = req.ListingId.HasValue && req.ConversationType == ConversationType.MarketplaceEnquiry;
 
-            if (!isOrgStaff && !isOrgTenant && !isListingEnquiry)
+            if (!callerIsOrgStaff && !callerIsActiveOrgTenant && !isListingEnquiry)
                 throw new UnauthorizedAccessException("Not authorised to start a conversation in this organisation.");
         }
 
@@ -762,16 +1044,23 @@ public class OperationsAndCommsController : ControllerBase
                 .Where(o => o.Id == resolvedOrgId.Value)
                 .Select(o => (Guid?)o.OwnerUserId)
                 .FirstOrDefaultAsync(ct);
-            var allowedTenantUserIds = await _db.Tenants.AsNoTracking()
-                .Where(t => t.OrganisationId == resolvedOrgId.Value && t.UserId.HasValue)
-                .Select(t => t.UserId!.Value)
-                .ToListAsync(ct);
 
-            var permittedSet = allowedStaffIds.Concat(allowedTenantUserIds).ToHashSet();
+            var permittedSet = allowedStaffIds.ToHashSet();
             if (orgOwnerId.HasValue) permittedSet.Add(orgOwnerId.Value);
 
+            // External marketplace enquirers may ONLY message landlord/staff, never other private tenants!
+            if (callerIsOrgStaff || (callerIsActiveOrgTenant && req.ConversationType == ConversationType.PeerTenantChat))
+            {
+                var allowedTenantUserIds = await _db.Tenants.AsNoTracking()
+                    .Where(t => t.OrganisationId == resolvedOrgId.Value && t.UserId.HasValue && t.IsEnabled && t.PortalConsentAccepted)
+                    .Select(t => t.UserId!.Value)
+                    .ToListAsync(ct);
+                foreach (var tid in allowedTenantUserIds)
+                    permittedSet.Add(tid);
+            }
+
             if (requestedOthers.Any(mId => !permittedSet.Contains(mId)))
-                throw new UnauthorizedAccessException("One or more requested participants do not belong to this organisation.");
+                throw new UnauthorizedAccessException("One or more requested participants are not authorised for this conversation.");
         }
 
         var profile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == uid, ct);
@@ -1616,6 +1905,7 @@ public class OperationsAndCommsController : ControllerBase
         };
     }
 
+    [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting(OgaLandLord.Api.Infrastructure.RateLimitingSetup.Uploads)]
     [HttpPost("conversations/{id:guid}/upload-attachment")]
     [RequestSizeLimit(15_728_640)]
     public async Task<ActionResult<ApiEnvelope<object>>> UploadChatAttachment(
@@ -1872,6 +2162,11 @@ public class OperationsAndCommsController : ControllerBase
     public async Task<ActionResult<ApiEnvelope<object>>> GetMessages(Guid id, CancellationToken ct)
     {
         var uid = _currentUser.UserId!.Value;
+        var conv = await _db.Conversations.AsNoTracking().FirstOrDefaultAsync(c => c.Id == id, ct)
+                   ?? throw new KeyNotFoundException("Conversation not found.");
+
+        await EnsureActiveMemberAndTenancyForConversationAsync(conv, uid, ct);
+
         var member = await _db.ConversationMembers.FirstOrDefaultAsync(m => m.ConversationId == id && m.UserId == uid && !m.IsBlocked, ct)
                      ?? throw new UnauthorizedAccessException("Not a member of this conversation.");
 
@@ -1884,11 +2179,14 @@ public class OperationsAndCommsController : ControllerBase
             await _realtime.SendUserNotificationAsync(uid, new { EventType = "ChatReadSync", ConversationId = id }, ct);
         }
 
-        var messages = await _db.Messages.AsNoTracking()
+        var latestMessagesDesc = await _db.Messages.AsNoTracking()
             .Include(m => m.Attachments)
             .Where(m => m.ConversationId == id)
-            .OrderBy(m => m.CreatedAtUtc)
+            .OrderByDescending(m => m.CreatedAtUtc)
+            .Take(500)
             .ToListAsync(ct);
+        latestMessagesDesc.Reverse();
+        var messages = latestMessagesDesc;
 
         var mapped = new List<object>(messages.Count);
         foreach (var m in messages)
@@ -2023,8 +2321,19 @@ public class OperationsAndCommsController : ControllerBase
     [HttpPost("announcements")]
     public async Task<ActionResult<ApiEnvelope<object>>> CreateAnnouncement([FromBody] CreateAnnouncementRequest req, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, null, ct);
+        var orgId = access.OrganisationId;
         await SubscriptionAccessGuard.RequireLandlordFeatureAsync(_db, _currentUser, orgId, SubscriptionFeatureCatalog.EstateAnnouncements, ct);
+
+        var targetSet = (req.TargetIds ?? new List<Guid>()).Where(id => id != Guid.Empty).ToHashSet();
+        if (!access.CanAccessAllProperties)
+        {
+            if (req.TargetType == AnnouncementTargetType.AllTenants)
+                throw new UnauthorizedAccessException("Property-scoped staff must target specific assigned properties rather than all organisation tenants.");
+            if (req.TargetType == AnnouncementTargetType.SelectedProperties && targetSet.Any(pid => !access.CanAccessProperty(pid)))
+                throw new UnauthorizedAccessException("One or more target properties are outside your assigned property scope.");
+        }
+
         var ann = new Announcement
         {
             OrganisationId = orgId,
@@ -2039,11 +2348,28 @@ public class OperationsAndCommsController : ControllerBase
         _db.Announcements.Add(ann);
         await _db.SaveChangesAsync(ct);
 
-        var tenantRecipientIds = await _db.Tenants.AsNoTracking()
-            .Where(t => t.OrganisationId == orgId && t.UserId != null && t.PortalConsentAccepted)
-            .Select(t => t.UserId!.Value)
+        var activeTenancyRows = await (
+            from tnc in _db.Tenancies.AsNoTracking()
+            join tn in _db.Tenants.AsNoTracking() on tnc.TenantId equals tn.Id
+            where tnc.OrganisationId == orgId &&
+                  tn.UserId != null && tn.IsEnabled && tn.PortalConsentAccepted &&
+                  (tnc.Status == TenancyStatus.Active || tnc.Status == TenancyStatus.ExpiringSoon)
+            select new { UserId = tn.UserId!.Value, tnc.TenantId, tnc.PropertyId, tnc.UnitId }
+        ).ToListAsync(ct);
+
+        var tenantRecipientIds = activeTenancyRows
+            .Where(row => req.TargetType switch
+            {
+                AnnouncementTargetType.AllTenants => true,
+                AnnouncementTargetType.SelectedProperties => targetSet.Contains(row.PropertyId),
+                AnnouncementTargetType.SelectedUnits => targetSet.Contains(row.UnitId),
+                AnnouncementTargetType.IndividualTenants => targetSet.Contains(row.TenantId) || targetSet.Contains(row.UserId),
+                _ => false
+            })
+            .Select(row => row.UserId)
             .Distinct()
-            .ToListAsync(ct);
+            .ToList();
+
         foreach (var tUid in tenantRecipientIds)
         {
             await _notifications.NotifyUserAsync(
@@ -2205,6 +2531,90 @@ public class OperationsAndCommsController : ControllerBase
         return Ok(new ApiEnvelope<object>(true, pref, "Notification preferences saved."));
     }
 
+    private async Task<(Guid? VerifiedOrgId, bool SafeIsPublic)> AuthoriseUploadContextAsync(
+        Guid userId,
+        string? scope,
+        string? category,
+        bool requestedPublic,
+        long sizeBytes,
+        CancellationToken ct)
+    {
+        if (sizeBytes < 0 || sizeBytes > 50L * 1024 * 1024)
+            throw new InvalidOperationException("Upload file size must not exceed 50 MB.");
+
+        string normScope = (scope ?? string.Empty).Trim().ToLowerInvariant();
+        string normCategory = (category ?? string.Empty).Trim().ToLowerInvariant();
+
+        if (normScope == "system" || normCategory == "branding" || normCategory.StartsWith("branding/", StringComparison.Ordinal))
+        {
+            if (!_currentUser.IsPlatformAdmin)
+                throw new UnauthorizedAccessException("Access denied: System and platform branding uploads require Platform Administrator permissions.");
+            return (null, requestedPublic);
+        }
+
+        if (normScope == "personal")
+        {
+            return (null, false);
+        }
+
+        bool explicitOrgHeader = HttpContext?.Request?.Headers.ContainsKey("X-Organisation-Id") == true &&
+                                 Guid.TryParse(HttpContext.Request.Headers["X-Organisation-Id"].FirstOrDefault(), out _);
+
+        Guid? candidateOrgId = _currentUser.ActiveOrganisationId;
+        if (normScope == "organisation")
+        {
+            var verifiedOrg = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, candidateOrgId, ct);
+            await EnforceOrganisationStorageQuotaAsync(verifiedOrg, sizeBytes, ct);
+            return (verifiedOrg, false);
+        }
+
+        if (candidateOrgId.HasValue)
+        {
+            bool isMember = await (
+                from m in _db.UserOrganisationMemberships.AsNoTracking()
+                join o in _db.Organisations.AsNoTracking() on m.OrganisationId equals o.Id
+                where m.OrganisationId == candidateOrgId.Value && m.UserId == userId && m.IsActive && o.IsActive
+                select m.Id
+            ).AnyAsync(ct);
+
+            if (isMember)
+            {
+                _currentUser.SetVerifiedOrganisationId(candidateOrgId.Value);
+                await EnforceOrganisationStorageQuotaAsync(candidateOrgId.Value, sizeBytes, ct);
+                bool allowPublicListingMedia = requestedPublic && normCategory.Contains("listing", StringComparison.Ordinal);
+                return (candidateOrgId.Value, allowPublicListingMedia);
+            }
+
+            if (explicitOrgHeader && !_currentUser.IsPlatformAdmin)
+            {
+                throw new UnauthorizedAccessException("Access denied: You cannot upload files into an organisation you are not an active member of.");
+            }
+        }
+
+        return (null, false);
+    }
+
+    private async Task EnforceOrganisationStorageQuotaAsync(Guid orgId, long incomingBytes, CancellationToken ct)
+    {
+        if (_currentUser.IsPlatformAdmin)
+            return;
+
+        var ent = await SubscriptionAccessGuard.ResolveLandlordEntitlementAsync(_db, orgId, ct);
+        long quotaMb = ent?.Limits.StorageQuotaMb ?? 256;
+        string planName = ent?.PlanName ?? "Landlord Freemium";
+        long quotaBytes = Math.Max(50L, quotaMb) * 1024L * 1024L;
+        long currentUsedBytes = await _db.StoredFiles.AsNoTracking()
+            .Where(f => f.OrganisationId == orgId && f.Status != "Deleted" && f.Status != "ExpiredPendingUpload")
+            .SumAsync(f => (long?)f.SizeBytes, ct) ?? 0L;
+
+        if (currentUsedBytes + incomingBytes > quotaBytes)
+        {
+            throw new InvalidOperationException(
+                $"Organisation cloud storage quota ({quotaMb} MB on '{planName}') exceeded. Delete unused documents or upgrade your subscription package.");
+        }
+    }
+
+    [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting(OgaLandLord.Api.Infrastructure.RateLimitingSetup.Uploads)]
     [HttpPost("files/signed-upload")]
     public async Task<ActionResult<ApiEnvelope<object>>> CreateSignedUpload(
         [FromQuery] string fileName,
@@ -2215,19 +2625,23 @@ public class OperationsAndCommsController : ControllerBase
         [FromQuery] string? category = null,
         CancellationToken ct = default)
     {
+        var uid = _currentUser.UserId!.Value;
+        var (verifiedOrgId, safeIsPublic) = await AuthoriseUploadContextAsync(uid, scope, category, isPublic, sizeBytes, ct);
+
         var (record, url) = await _storage.CreateSignedUploadAsync(
-            _currentUser.UserId!.Value,
-            _currentUser.ActiveOrganisationId,
+            uid,
+            verifiedOrgId,
             fileName,
             contentType,
             sizeBytes,
-            isPublic,
-            scope,
+            safeIsPublic,
+            verifiedOrgId.HasValue ? scope : "personal",
             category,
             ct);
         return Ok(new ApiEnvelope<object>(true, new { File = record, SignedUploadUrl = url }));
     }
 
+    [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting(OgaLandLord.Api.Infrastructure.RateLimitingSetup.Uploads)]
     [HttpPost("files/upload")]
     [RequestSizeLimit(52_428_800)]
     public async Task<ActionResult<ApiEnvelope<object>>> UploadFileDirect(
@@ -2240,19 +2654,22 @@ public class OperationsAndCommsController : ControllerBase
         if (file is null || file.Length == 0)
             throw new InvalidOperationException("No file content provided.");
 
+        var uid = _currentUser.UserId!.Value;
+        var (verifiedOrgId, safeIsPublic) = await AuthoriseUploadContextAsync(uid, scope, category, isPublic, file.Length, ct);
+
         await using var stream = file.OpenReadStream();
         var stored = await _storage.UploadDirectAsync(
-            _currentUser.UserId!.Value,
-            _currentUser.ActiveOrganisationId,
+            uid,
+            verifiedOrgId,
             file.FileName,
             file.ContentType ?? "application/octet-stream",
             stream,
-            isPublic,
-            scope,
+            safeIsPublic,
+            verifiedOrgId.HasValue ? scope : "personal",
             category,
             ct);
 
-        string readUrl = await _storage.GenerateAuthorisedReadUrlAsync(stored, _currentUser.UserId.Value, ct);
+        string readUrl = await _storage.GenerateAuthorisedReadUrlAsync(stored, uid, ct);
         return Ok(new ApiEnvelope<object>(true, new { File = stored, ReadUrl = readUrl }, "File uploaded to Google Cloud Storage."));
     }
 

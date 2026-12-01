@@ -67,16 +67,24 @@ import {
   formatRoleLabel,
 } from '@shared-ui/humanise';
 import { API_BASE, apiFetch, HUB_URL } from '../lib/api';
-import { performPlatformCheckout } from '../lib/checkout';
+import { CheckoutInput, SupportedPaymentProvider, UnifiedCheckoutConfig } from '../lib/checkout';
+import {
+  HostedCheckoutConfirmDialog,
+  UnifiedPaymentCheckoutBar,
+} from '../components/UnifiedPaymentCheckoutBar';
 import { useAuth } from '../context/AuthContext';
 import { PropertyApartmentManager } from '../components/PropertyApartmentManager';
 import {
   LandlordReceivablesModule,
   LandlordReceivablesPayload,
 } from '../components/LandlordReceivablesModule';
+import { LandlordMaintenanceModule } from '../components/LandlordMaintenanceModule';
+import { LandlordAnalyticsModule } from '../components/LandlordAnalyticsModule';
+import { getAccessToken } from '../lib/tokenStore';
 
 type LandlordTab =
   | 'overview'
+  | 'analytics'
   | 'properties'
   | 'tenancies'
   | 'receivables'
@@ -89,6 +97,7 @@ type LandlordTab =
 
 const VALID_LANDLORD_TABS: LandlordTab[] = [
   'overview',
+  'analytics',
   'properties',
   'tenancies',
   'receivables',
@@ -103,7 +112,7 @@ const VALID_LANDLORD_TABS: LandlordTab[] = [
 type TenancySubView = 'ongoing' | 'expired' | 'all' | 'tenants';
 
 export const LandlordPortalPage: React.FC = () => {
-  const { user, activeOrgId, setActiveOrgId, logout } = useAuth();
+  const { user, loading, activeOrgId, setActiveOrgId, logout } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const initialQueryTab = searchParams.get('tab') as LandlordTab | null;
@@ -112,6 +121,7 @@ export const LandlordPortalPage: React.FC = () => {
       ? initialQueryTab
       : 'overview'
   );
+  const [analyticsLens, setAnalyticsLens] = useState<'all' | 'bills' | 'repairs' | 'portfolio'>('all');
   const [banner, setBanner] = useState<string | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
 
@@ -349,6 +359,14 @@ export const LandlordPortalPage: React.FC = () => {
     aiThreads.find((t) => t.id === activeAiThreadId) || aiThreads[0] || null;
   const aiHistory: LandlordAiTurn[] = currentAiThread?.messages || [];
 
+  const [subGatewayProvider, setSubGatewayProvider] =
+    useState<SupportedPaymentProvider>('Paystack');
+  const [subCheckoutCfg, setSubCheckoutCfg] = useState<UnifiedCheckoutConfig | null>(null);
+  const [pendingSubCheckout, setPendingSubCheckout] = useState<{
+    title: string;
+    input: CheckoutInput;
+  } | null>(null);
+
   const handleStartNewAiChat = () => {
     if (aiLoading) return;
     if (currentAiThread && currentAiThread.messages.length === 0) {
@@ -513,6 +531,7 @@ export const LandlordPortalPage: React.FC = () => {
   };
 
   useEffect(() => {
+    if (loading) return;
     if (!user) {
       navigate('/login');
       return;
@@ -522,7 +541,7 @@ export const LandlordPortalPage: React.FC = () => {
       return;
     }
     loadAll();
-  }, [user, activeOrgId]);
+  }, [user, loading, activeOrgId]);
 
   useEffect(() => {
     selectedConvIdRef.current = selectedConvId;
@@ -550,9 +569,10 @@ export const LandlordPortalPage: React.FC = () => {
   // Persistent Live Messaging Connection (User-level + Conversation-level SignalR + fallback poll)
   useEffect(() => {
     if (!user) return;
-    const token = localStorage.getItem('ogl_access_token') || '';
     const conn = new signalR.HubConnectionBuilder()
-      .withUrl(HUB_URL, { accessTokenFactory: () => token })
+      .withUrl(HUB_URL, {
+        accessTokenFactory: () => getAccessToken() || '',
+      })
       .withAutomaticReconnect()
       .build();
     chatConnRef.current = conn;
@@ -596,6 +616,11 @@ export const LandlordPortalPage: React.FC = () => {
       apiFetch<any[]>('/notifications')
         .then((list) => {
           if (Array.isArray(list)) setLlNotifications(list);
+        })
+        .catch(() => {});
+      apiFetch<any[]>('/maintenance')
+        .then((list) => {
+          if (Array.isArray(list)) setMaintenance(list);
         })
         .catch(() => {});
       loadLandlordReceivables();
@@ -911,7 +936,7 @@ export const LandlordPortalPage: React.FC = () => {
       fd.append('confirmChargesPaid', 'true');
       fd.append('agreementFile', roAgreementFile);
 
-      const token = localStorage.getItem('ogl_access_token') || '';
+      const token = getAccessToken() || '';
       const resp = await fetch(`${API_BASE}/tenancies/rent-out-with-agreement`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, ...getOrgHeader() } as Record<string, string>,
@@ -1019,7 +1044,7 @@ export const LandlordPortalPage: React.FC = () => {
       if (uploadAgrTitle.trim()) fd.append('title', uploadAgrTitle.trim());
       if (uploadAgrNotes.trim()) fd.append('notes', uploadAgrNotes.trim());
 
-      const token = localStorage.getItem('ogl_access_token') || '';
+      const token = getAccessToken() || '';
       const resp = await fetch(`${API_BASE}/agreements/upload`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, ...getOrgHeader() } as Record<string, string>,
@@ -1074,7 +1099,7 @@ export const LandlordPortalPage: React.FC = () => {
       if (uploadDocNotes.trim()) fd.append('notes', uploadDocNotes.trim());
       fd.append('isSharedWithTenant', String(uploadDocShareWithTenant));
 
-      const token = localStorage.getItem('ogl_access_token') || '';
+      const token = getAccessToken() || '';
       const resp = await fetch(`${API_BASE}/tenancies/${uploadDocTenancyId}/documents`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, ...getOrgHeader() } as Record<string, string>,
@@ -1112,7 +1137,7 @@ export const LandlordPortalPage: React.FC = () => {
         window.open(info.url, '_blank', 'noopener,noreferrer');
         return;
       }
-      const token = localStorage.getItem('ogl_access_token') || '';
+      const token = getAccessToken() || '';
       const res = await fetch(`${API_BASE}/tenancies/${tenancyId}/documents/${docId}/download`, {
         headers: { Authorization: `Bearer ${token}`, ...getOrgHeader() } as Record<string, string>,
       });
@@ -1158,7 +1183,7 @@ export const LandlordPortalPage: React.FC = () => {
         window.open(info.url, '_blank', 'noopener,noreferrer');
         return;
       }
-      const token = localStorage.getItem('ogl_access_token');
+      const token = getAccessToken();
       const res = await fetch(`${API_BASE}/agreements/${agreementId}/download`, {
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -1234,7 +1259,7 @@ export const LandlordPortalPage: React.FC = () => {
         includeCharts: aiIncludeCharts,
       });
 
-      const token = localStorage.getItem('ogl_access_token') || '';
+      const token = getAccessToken() || '';
       const streamResp = await fetch(`${API_BASE}/ai/chat/stream`, {
         method: 'POST',
         headers: {
@@ -1273,8 +1298,6 @@ export const LandlordPortalPage: React.FC = () => {
               if (!createdEntry) {
                 createdEntry = true;
                 setPendingAiQuestion(null);
-                setTypingEntryId(entryId);
-                setSseStreamingEntryId(entryId);
               }
               upsertTurnInThread((existing) => ({
                 id: entryId,
@@ -1292,9 +1315,6 @@ export const LandlordPortalPage: React.FC = () => {
             } else if (parsed.type === 'complete' && parsed.data) {
               const res = parsed.data;
               setPendingAiQuestion(null);
-              if (!createdEntry) {
-                setTypingEntryId(entryId);
-              }
               setSseStreamingEntryId(null);
               upsertTurnInThread((existing) => ({
                 id: entryId,
@@ -1333,7 +1353,6 @@ export const LandlordPortalPage: React.FC = () => {
           charts: Array.isArray(res.charts) ? res.charts : [],
           askedAt: nowTime,
         }));
-        setTypingEntryId(entryId);
       }
     } catch (err: any) {
       setBanner(err.message || 'Unable to reach Landlord AI Assistant.');
@@ -1355,9 +1374,10 @@ export const LandlordPortalPage: React.FC = () => {
 
   const tabTitles: Record<LandlordTab, string> = {
     overview: 'Portfolio Overview',
+    analytics: 'Portfolio Analytics',
     properties: 'Properties & Apartments',
     tenancies: selectedTenancyOverviewId ? 'Tenancy Overview & Documents' : 'Tenancies & Tenants',
-    receivables: 'Receivables — Tenant Service Bills (Next 10 Days & Overdue)',
+    receivables: 'Upcoming Receivables',
     maintenance: 'Apartment Maintenance Requests',
     messages: 'Tenant Messages',
     announcements: 'Notices & Announcements',
@@ -1373,9 +1393,10 @@ export const LandlordPortalPage: React.FC = () => {
 
   const landlordNavItems = [
     ['overview', Home, 'Overview', null],
+    ['analytics', BarChart3, 'Analytics', null],
     ['properties', Building2, 'Properties & Apartments', 'property_management'],
     ['tenancies', KeyRound, 'Tenancies & Tenants', 'rent_out_tenancy'],
-    ['receivables', Wallet, 'Receivables', 'rent_out_tenancy'],
+    ['receivables', Wallet, 'Upcoming Receivables', 'rent_out_tenancy'],
     ['maintenance', Wrench, 'Maintenance', 'maintenance_management'],
     ['messages', MessageSquare, 'Messages', 'tenant_messaging'],
     ['announcements', Megaphone, 'Announcements', 'estate_announcements'],
@@ -1433,9 +1454,9 @@ export const LandlordPortalPage: React.FC = () => {
                 if (id === 'messages') setLlMobileThreadOpen(false);
                 if (onAfterSelect) onAfterSelect();
               }}
-              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl font-medium transition-colors cursor-pointer ${
+              className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-[6px] font-medium transition-colors cursor-pointer ${
                 tab === id
-                  ? 'bg-[#16845B] text-white shadow-xs'
+                  ? 'ogl-gloss-primary text-white'
                   : 'text-emerald-100/80 hover:bg-white/10 hover:text-white'
               }`}
             >
@@ -1470,7 +1491,7 @@ export const LandlordPortalPage: React.FC = () => {
   return (
     <div className="min-h-screen w-full overflow-x-hidden flex flex-col lg:flex-row bg-[#F6F7F3]">
       {/* Desktop Brand Sidebar */}
-      <aside className="hidden lg:flex w-64 bg-[#123D32] text-white flex-col shrink-0 lg:sticky lg:top-0 lg:h-screen">
+      <aside className="hidden lg:flex w-64 ogl-exec-sidebar text-white flex-col shrink-0 lg:sticky lg:top-0 lg:h-screen">
         {renderLandlordSidebarContent()}
       </aside>
 
@@ -1481,7 +1502,7 @@ export const LandlordPortalPage: React.FC = () => {
             className="fixed inset-0 bg-black/50 backdrop-blur-2xs"
             onClick={() => setLlMobileMenuOpen(false)}
           />
-          <aside className="relative z-10 w-72 max-w-[84vw] h-full bg-[#123D32] text-white flex flex-col shadow-2xl">
+          <aside className="relative z-10 w-72 max-w-[86vw] h-full ogl-exec-sidebar text-white flex flex-col shadow-2xl">
             {renderLandlordSidebarContent(() => setLlMobileMenuOpen(false))}
           </aside>
         </div>
@@ -1489,21 +1510,21 @@ export const LandlordPortalPage: React.FC = () => {
 
       {/* Main Content */}
       <main className="flex-1 min-w-0 p-3.5 sm:p-6 lg:p-8 overflow-x-hidden space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#DCE3DF]">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
             <button
               type="button"
               aria-label="Open navigation menu"
               onClick={() => setLlMobileMenuOpen(true)}
-              className="lg:hidden p-2 rounded-xl bg-white border border-[#D8DFDC] text-[#123D32] hover:bg-[#EAF6EE] cursor-pointer shrink-0"
+              className="lg:hidden p-2 rounded-[6px] bg-white border border-[#C5D2CC] text-[#123D32] hover:bg-[#EAF6EE] cursor-pointer shrink-0 mt-0.5"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="min-w-0">
-              <h1 className="text-lg sm:text-2xl font-bold text-[#17211D] truncate">
+            <div className="min-w-0 flex-1">
+              <h1 className="text-lg sm:text-2xl font-bold text-[#17211D] leading-snug break-words">
                 {tabTitles[tab]}
               </h1>
-              <p className="text-xs text-[#65716B] truncate">
+              <p className="text-xs text-[#5B6862] leading-snug break-words mt-0.5">
                 {user?.organisations?.find(
                   (o) =>
                     o.organisationId === (activeOrgId || user?.organisations?.[0]?.organisationId)
@@ -1742,45 +1763,109 @@ export const LandlordPortalPage: React.FC = () => {
         })()}
 
         {/* ================================================================= */}
+        {/* TAB 1B: PORTFOLIO ANALYTICS (CHARTS, CARDS & PERIOD SELECTOR)     */}
+        {/* ================================================================= */}
+        {tab === 'analytics' && (
+          <LandlordAnalyticsModule
+            organisationId={activeOrgId}
+            initialLens={analyticsLens}
+            onNavigateTab={(targetTab) => setTab(targetTab)}
+            onAskAi={(q) => {
+              setTab('ai');
+              setTimeout(() => {
+                void askPortfolioAssistant(q);
+              }, 60);
+            }}
+          />
+        )}
+
+        {/* ================================================================= */}
         {/* TAB 1: PORTFOLIO OVERVIEW                                         */}
         {/* ================================================================= */}
         {tab === 'overview' && dashboard && (
           <div className="space-y-6">
-            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 tabular-nums">
-              <div className="bg-white rounded-2xl border border-[#E2E7E4] p-5">
-                <div className="text-xs text-[#65716B]">Properties Managed</div>
-                <div className="text-3xl font-extrabold text-[#17211D] mt-1">
-                  {dashboard.totalProperties}
+            <div className="ogl-estate-hero text-white rounded-2xl px-5 py-6 sm:py-7 flex flex-col sm:flex-row sm:items-end justify-between gap-4 overflow-hidden">
+              <div className="min-w-0">
+                <div className="text-sm sm:text-base font-extrabold text-white flex items-center gap-1.5">
+                  <BarChart3 className="w-4 h-4 text-[#6EE7B7]" />
+                  Executive Portfolio Analytics &amp; Period Insights
                 </div>
-                <div className="text-xs text-[#16845B] mt-1">
-                  {dashboard.totalUnits} total apartments
-                </div>
+                <p className="text-xs text-emerald-100/90 mt-1">
+                  Explore charts and breakdowns for Tenant Bills Payments (separate from rent), Repairs &amp; Costs, and Occupancy by period.
+                </p>
               </div>
-              <div className="bg-white rounded-2xl border border-[#E2E7E4] p-5">
-                <div className="text-xs text-[#65716B]">Occupied Apartments</div>
-                <div className="text-3xl font-extrabold text-[#17211D] mt-1">
-                  {dashboard.occupiedUnits}
-                </div>
-                <div className="text-xs text-[#65716B] mt-1">
-                  {dashboard.occupancyRatePercent}% occupied ({dashboard.vacantUnits} vacant)
-                </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <ActionButton
+                  variant="primary"
+                  size="xs"
+                  onClick={() => {
+                    setAnalyticsLens('all');
+                    setTab('analytics');
+                  }}
+                >
+                  <BarChart3 className="w-3.5 h-3.5" />
+                  <span>Open Analytics</span>
+                </ActionButton>
+                <ActionButton
+                  variant="outline"
+                  size="xs"
+                  onClick={() => {
+                    setAnalyticsLens('bills');
+                    setTab('analytics');
+                  }}
+                >
+                  <span>Analyse Tenant Bills</span>
+                </ActionButton>
+                <ActionButton
+                  variant="outline"
+                  size="xs"
+                  onClick={() => {
+                    setAnalyticsLens('repairs');
+                    setTab('analytics');
+                  }}
+                >
+                  <span>Analyse Repairs &amp; Costs</span>
+                </ActionButton>
               </div>
-              <div className="bg-white rounded-2xl border border-[#E2E7E4] p-5">
-                <div className="text-xs text-[#65716B]">Contracted Rent Roll</div>
-                <div className="text-2xl font-extrabold text-[#16845B] mt-1">
-                  {formatCompactNaira(dashboard.contractedAnnualRentRoll ?? 0)}
+            </div>
+
+            <div className="ogl-panel overflow-hidden tabular-nums">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#E6ECE8]">
+                <div className="p-5 min-w-0">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#5B6862]">Properties Managed</div>
+                  <div className="text-2xl sm:text-3xl font-extrabold text-[#17211D] mt-1">
+                    {dashboard.totalProperties}
+                  </div>
+                  <div className="text-xs text-[#075B3D] font-medium mt-1">
+                    {dashboard.totalUnits} total apartments
+                  </div>
                 </div>
-                <div className="text-xs text-[#65716B] mt-1">
-                  Settled off-platform prior to tenancy
+                <div className="p-5 min-w-0">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#5B6862]">Occupied Apartments</div>
+                  <div className="text-2xl sm:text-3xl font-extrabold text-[#17211D] mt-1">
+                    {dashboard.occupiedUnits}
+                  </div>
+                  <div className="text-xs text-[#5B6862] mt-1">
+                    {dashboard.occupancyRatePercent}% occupied ({dashboard.vacantUnits} vacant)
+                  </div>
                 </div>
-              </div>
-              <div className="bg-white rounded-2xl border border-[#E2E7E4] p-5">
-                <div className="text-xs text-[#65716B]">Open Maintenance &amp; Renewals</div>
-                <div className="text-2xl font-extrabold text-[#123D32] mt-1">
-                  {dashboard.openMaintenanceCount} Open Repair(s)
+                <div className="p-5 min-w-0 sm:border-t lg:border-t-0 border-[#E6ECE8] bg-[#FAFBF9]">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#075B3D]">Contracted Rent Roll</div>
+                  <div className="text-2xl font-extrabold text-[#123D32] mt-1 break-words">
+                    {formatCompactNaira(dashboard.contractedAnnualRentRoll ?? 0)}
+                  </div>
+                  <div className="text-xs text-[#5B6862] mt-1">
+                    Settled off-platform prior to tenancy
+                  </div>
                 </div>
-                <div className="text-xs text-[#65716B] mt-1">
-                  {dashboard.expiringTenanciesCount} tenancy(ies) expiring within 60 days
+                <div className="p-5 min-w-0 sm:border-t lg:border-t-0 border-[#E6ECE8]">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#5B6862]">Open Maintenance &amp; Renewals</div>
+                  <div className="text-2xl font-extrabold text-[#123D32] mt-1">
+                    {dashboard.openMaintenanceCount} Open Repair(s)
+                  </div>
+                  <div className="text-xs text-[#5B6862] mt-1">
+                    {dashboard.expiringTenanciesCount} tenancy(ies) expiring within 60 days
+                  </div>
                 </div>
               </div>
             </div>
@@ -2042,7 +2127,7 @@ export const LandlordPortalPage: React.FC = () => {
                     return (
                       <>
                         {/* Hero Summary Card */}
-                        <div className="bg-[#123D32] text-white rounded-3xl p-6 sm:p-7 grid md:grid-cols-12 gap-6 items-center">
+                        <div className="ogl-estate-hero text-white rounded-3xl p-6 sm:p-7 grid md:grid-cols-12 gap-6 items-center">
                           <div className="md:col-span-6 space-y-2">
                             <div className="flex flex-wrap items-center gap-2">
                               <span
@@ -3059,193 +3144,56 @@ export const LandlordPortalPage: React.FC = () => {
         {/* TAB 5: TENANT RECEIVABLES (NEXT 10 DAYS, OVERDUE & CONFIRMATION)  */}
         {/* ================================================================= */}
         {tab === 'receivables' && hasLandlordFeature('rent_out_tenancy') && (
-          <LandlordReceivablesModule
-            data={receivablesData}
-            loading={receivablesLoading}
-            onRefresh={async () => {
-              await Promise.all([loadLandlordReceivables(), loadActivityTrail(1)]);
-            }}
-            onBanner={(msg) => setBanner(msg)}
-            onOpenChatWithTenant={handleStartChatWithTenant}
-          />
+          <div className="space-y-4">
+            <div className="flex justify-end">
+              <ActionButton
+                variant="mint"
+                size="xs"
+                onClick={() => {
+                  setAnalyticsLens('bills');
+                  setTab('analytics');
+                }}
+              >
+                <BarChart3 className="w-3.5 h-3.5" />
+                <span>Analyse Tenant Bills Payments →</span>
+              </ActionButton>
+            </div>
+            <LandlordReceivablesModule
+              data={receivablesData}
+              loading={receivablesLoading}
+              onRefresh={async () => {
+                await Promise.all([loadLandlordReceivables(), loadActivityTrail(1)]);
+              }}
+              onBanner={(msg) => setBanner(msg)}
+              onOpenChatWithTenant={handleStartChatWithTenant}
+            />
+          </div>
         )}
 
         {/* ================================================================= */}
-        {/* TAB 6: TENANCY-LINKED MAINTENANCE WITH TENANT UPLOADED PHOTOS     */}
+        {/* TAB 6: REPAIR REQUESTS TABLE, DETAILS VIEW & LANDLORD WORK ORDERS */}
         {/* ================================================================= */}
-        {tab === 'maintenance' && (
+        {tab === 'maintenance' && hasLandlordFeature('maintenance_management') && (
           <div className="space-y-4">
-            {maintenance.length === 0 ? (
-              <div className="bg-white rounded-2xl border border-[#E2E7E4] p-12 text-center text-xs text-[#65716B]">
-                No maintenance requests submitted across your tenancies yet.
-              </div>
-            ) : (
-              maintenance.map((m) => (
-                <div
-                  key={m.id}
-                  className="bg-white rounded-2xl border border-[#E2E7E4] p-6 space-y-3"
-                >
-                  {m.isSafetyCriticalEscalated && (
-                    <div className="rounded-xl bg-red-50 border border-red-300 p-3 flex items-center gap-2 text-xs font-bold text-[#991B1B]">
-                      <AlertTriangle className="w-4 h-4 shrink-0" /> {m.aiUrgencyRationale}
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap justify-between gap-2">
-                    <div>
-                      <span className="text-xs font-semibold text-[#65716B]">
-                        Ref #{m.ticketNumber}
-                      </span>
-                      <h4 className="font-bold text-base text-[#17211D]">{m.title}</h4>
-                      <p className="text-xs text-[#65716B] mt-0.5">
-                        <strong>Tied Tenancy:</strong> {m.tenantName} — {m.propertyName} (
-                        {m.unitNumber})
-                        {m.tenancyStartUtc && m.tenancyEndUtc && (
-                          <>
-                            {' '}
-                            · Term: {new Date(m.tenancyStartUtc).toLocaleDateString()} –{' '}
-                            {new Date(m.tenancyEndUtc).toLocaleDateString()}
-                          </>
-                        )}
-                      </p>
-                      {m.aiSuggestedTrade && (
-                        <p className="text-xs text-[#123D32] mt-0.5">
-                          Recommended Technician: <strong>{m.aiSuggestedTrade}</strong>
-                        </p>
-                      )}
-                    </div>
-                    <span className="px-3 py-1 rounded-full bg-[#E9F6EE] text-[#123D32] text-xs font-bold h-fit">
-                      {formatMaintenanceStatus(m.status)}
-                    </span>
-                  </div>
-
-                  <p className="text-xs text-[#4A5550] leading-relaxed">{m.description}</p>
-
-                  {/* Tenant Uploaded Defect Photos */}
-                  {m.photos?.length > 0 && (
-                    <div className="space-y-1.5 pt-1">
-                      <div className="text-[11px] font-bold text-[#65716B] uppercase">
-                        Attached Photos from Tenant ({m.photos.length})
-                      </div>
-                      <div className="flex flex-wrap gap-2.5">
-                        {m.photos.map((ph: any) => (
-                          <a
-                            key={ph.id}
-                            href={ph.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="block w-24 h-24 rounded-xl overflow-hidden border border-[#E2E7E4] hover:ring-2 hover:ring-[#16845B]"
-                          >
-                            <img
-                              src={ph.url}
-                              alt={m.title}
-                              className="w-full h-full object-cover"
-                            />
-                          </a>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap gap-2 pt-2">
-                    <ActionButton
-                      variant="outline"
-                      size="xs"
-                      onClick={() => {
-                        requestStyledPrompt({
-                          title: 'Assign Technician or Contractor',
-                          description: `Assign a technician to ticket #${m.ticketNumber} (${m.title}).`,
-                          badgeLabel: 'Maintenance Dispatch',
-                          tone: 'emerald',
-                          confirmText: 'Assign Technician',
-                          fields: [
-                            {
-                              key: 'contractor',
-                              label: 'Technician / Company Name',
-                              defaultValue:
-                                m.assignedContractorOrStaffName || 'Kunle Technical Services',
-                              placeholder: 'e.g. Kunle Technical Services',
-                            },
-                            {
-                              key: 'phone',
-                              label: 'Contractor Phone Number',
-                              defaultValue: m.assignedContractorPhone || '+2348090001111',
-                              placeholder: '+2348090001111',
-                            },
-                          ],
-                          onSubmit: async ({ contractor, phone }) => {
-                            await apiFetch(`/maintenance/${m.id}/assign`, {
-                              method: 'POST',
-                              body: JSON.stringify({
-                                assigneeName: contractor,
-                                tradeSpecialty: m.aiSuggestedTrade || 'Technician',
-                                contactPhone: phone || '+2348090001111',
-                              }),
-                            });
-                            setBanner(`Assigned ${contractor} to repair ticket #${m.ticketNumber}.`);
-                            await loadAll();
-                          },
-                        });
-                      }}
-                    >
-                      Assign Technician
-                    </ActionButton>
-                    <ActionButton
-                      variant="outline"
-                      size="xs"
-                      onClick={async () => {
-                        await apiFetch(`/maintenance/${m.id}/in-progress`, { method: 'POST' });
-                        await loadAll();
-                      }}
-                    >
-                      Mark Work Started
-                    </ActionButton>
-                    <ActionButton
-                      variant="primary"
-                      size="xs"
-                      onClick={() => {
-                        requestStyledPrompt({
-                          title: 'Mark Repair Completed',
-                          description:
-                            'Record the resolution summary and repair cost so your tenant can confirm completion.',
-                          badgeLabel: 'Repair Resolution',
-                          tone: 'emerald',
-                          confirmText: 'Complete Repair',
-                          fields: [
-                            {
-                              key: 'notes',
-                              label: 'Summary of repair completed',
-                              defaultValue: 'Issue repaired and tested.',
-                              placeholder: 'Describe work completed',
-                              type: 'textarea',
-                            },
-                            {
-                              key: 'cost',
-                              label: 'Repair Cost (₦)',
-                              defaultValue: '25000',
-                              type: 'number',
-                            },
-                          ],
-                          onSubmit: async ({ notes, cost }) => {
-                            await apiFetch(`/maintenance/${m.id}/resolve`, {
-                              method: 'POST',
-                              body: JSON.stringify({
-                                resolutionNotes: notes,
-                                repairCost: Number(cost || '0'),
-                              }),
-                            });
-                            setBanner(`Marked ticket #${m.ticketNumber} as completed.`);
-                            await loadAll();
-                          },
-                        });
-                      }}
-                    >
-                      Mark Repair Completed
-                    </ActionButton>
-                  </div>
-                </div>
-              ))
-            )}
+            <div className="flex justify-end">
+              <ActionButton
+                variant="mint"
+                size="xs"
+                onClick={() => {
+                  setAnalyticsLens('repairs');
+                  setTab('analytics');
+                }}
+              >
+                <BarChart3 className="w-3.5 h-3.5" />
+                <span>Analyse Repairs &amp; Costs →</span>
+              </ActionButton>
+            </div>
+            <LandlordMaintenanceModule
+              maintenance={maintenance}
+              ongoingTenancies={ongoingTenancies}
+              onRefresh={loadAll}
+              onBanner={(msg) => setBanner(msg)}
+            />
           </div>
         )}
 
@@ -3584,7 +3532,7 @@ export const LandlordPortalPage: React.FC = () => {
                           }
                           emitLandlordTyping(selectedConvId, false);
                           try {
-                            const token = localStorage.getItem('ogl_access_token') || '';
+                            const token = getAccessToken() || '';
                             const uploadedAtts =
                               filesToSend.length > 0
                                 ? await uploadStagedChatAttachments(
@@ -3914,6 +3862,16 @@ export const LandlordPortalPage: React.FC = () => {
                       <div className="grid sm:grid-cols-2 gap-3 text-left pt-2 max-w-2xl mx-auto">
                         {[
                           {
+                            tag: 'Tenant Bills Payments',
+                            prompt:
+                              'How much in service and utility bills have my tenants paid in the last 6 months?',
+                          },
+                          {
+                            tag: 'Repairs & Costs',
+                            prompt:
+                              'Analyse my repair requests, turnaround time, and total repair costs',
+                          },
+                          {
                             tag: 'Vacant Apartments',
                             prompt: 'How many of my apartments are available for rent right now?',
                           },
@@ -3922,28 +3880,18 @@ export const LandlordPortalPage: React.FC = () => {
                             prompt:
                               'How do my rents, occupancy, and service charges compare with similar landlords?',
                           },
-                          {
-                            tag: 'Leases & Renewals',
-                            prompt:
-                              'Show my active and expired tenancies and any leases ending within 60 days',
-                          },
-                          {
-                            tag: 'Rent & Repairs',
-                            prompt:
-                              'Summarise my yearly rent, unpaid balances, and open repair requests',
-                          },
                         ].map((card) => (
                           <button
                             key={card.prompt}
                             type="button"
                             disabled={aiLoading}
                             onClick={() => askPortfolioAssistant(card.prompt)}
-                            className="p-4 rounded-2xl border border-[#E2E7E4] hover:border-[#16845B] hover:bg-[#FAFBF9] transition-all cursor-pointer text-left space-y-1"
+                            className="p-4 rounded-[8px] border border-[#E2E7E4] hover:border-[#16845B] hover:bg-[#FAFBF9] transition-all cursor-pointer text-left space-y-1 min-w-0"
                           >
                             <div className="text-[10.5px] font-extrabold uppercase tracking-wider text-[#16845B]">
                               {card.tag}
                             </div>
-                            <div className="text-xs font-semibold text-[#17211D] leading-snug">
+                            <div className="text-xs font-semibold text-[#17211D] leading-snug whitespace-normal break-words">
                               {card.prompt}
                             </div>
                           </button>
@@ -3953,59 +3901,31 @@ export const LandlordPortalPage: React.FC = () => {
                   )}
 
                   {aiHistory.map((entry) => {
-                    const isTyping =
-                      typingEntryId === entry.id || sseStreamingEntryId === entry.id;
-
                     return (
                       <div key={entry.id} className="space-y-5">
                         {/* User Prompt Pill */}
                         <div className="flex justify-end">
-                          <div className="max-w-[82%] rounded-3xl bg-[#F0F3F1] text-[#17211D] px-5 py-3 text-xs sm:text-sm font-medium leading-relaxed">
+                          <div className="max-w-[85%] rounded-[8px] bg-[#123D32] text-white px-4 py-2.5 text-xs sm:text-sm font-medium leading-relaxed break-words">
                             {entry.question}
                           </div>
                         </div>
 
                         {/* Assistant Open-Canvas Turn */}
-                        <div className="flex items-start gap-3.5">
-                          <div className="w-8 h-8 rounded-full bg-[#123D32] text-[#6EE7B7] flex items-center justify-center shrink-0 mt-0.5">
+                        <div className="flex items-start gap-3.5 min-w-0">
+                          <div className="w-8 h-8 rounded-[6px] bg-[#123D32] text-[#6EE7B7] flex items-center justify-center shrink-0 mt-0.5">
                             <Bot className="w-4 h-4" />
                           </div>
                           <div className="flex-1 min-w-0 space-y-3">
-                            {isTyping && (
-                              <div className="flex items-center justify-end text-[10.5px]">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setSseStreamingEntryId(null);
-                                    setTypingEntryId(null);
-                                  }}
-                                  className="text-[10.5px] font-bold text-[#16845B] hover:underline cursor-pointer"
-                                >
-                                  Skip streaming
-                                </button>
-                              </div>
-                            )}
-
                             <ChatGptMarkdownStream
                               content={(entry.reply || '').replace(
                                 /\*\*Deterministic(?:\s+Direct)?\s+Answer:\*\*\s*/gi,
                                 ''
                               )}
-                              animate={isTyping}
-                              forceCursor={sseStreamingEntryId === entry.id}
-                              onProgress={() =>
-                                llChatEndRef.current?.scrollIntoView({
-                                  behavior: 'smooth',
-                                  block: 'end',
-                                })
-                              }
-                              onComplete={() => {
-                                setTypingEntryId((curr) => (curr === entry.id ? null : curr));
-                              }}
+                              animate={false}
+                              forceCursor={false}
                             />
 
-                            {!isTyping &&
-                              Array.isArray(entry.charts) &&
+                            {Array.isArray(entry.charts) &&
                               entry.charts.length > 0 && (
                                 <div className="grid md:grid-cols-2 gap-4 pt-2 tabular-nums">
                                   {entry.charts.map((chart) => {
@@ -4130,26 +4050,29 @@ export const LandlordPortalPage: React.FC = () => {
                                 </div>
                               )}
 
-                            {!isTyping &&
-                              Array.isArray(entry.followUpPrompts) &&
+                            {Array.isArray(entry.followUpPrompts) &&
                               entry.followUpPrompts.length > 0 && (
-                                <div className="pt-2 space-y-2">
+                                <div className="pt-2 space-y-2 min-w-0 max-w-full">
                                   <div className="text-[10.5px] font-extrabold uppercase tracking-wider text-[#65716B] flex items-center gap-1">
                                     <Sparkles className="w-3 h-3 text-[#16845B]" /> Suggested
-                                    questions
+                                    follow-up questions
                                   </div>
-                                  <div className="flex flex-wrap gap-1.5">
-                                    {entry.followUpPrompts.map((fp) => (
-                                      <button
-                                        key={fp}
-                                        type="button"
-                                        disabled={aiLoading}
-                                        onClick={() => askPortfolioAssistant(fp)}
-                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#F6F7F3] hover:bg-[#EAF6EE] text-[#17211D] hover:text-[#123D32] border border-[#E2E7E4] hover:border-[#16845B] text-xs font-medium cursor-pointer transition-colors text-left disabled:opacity-50"
-                                      >
-                                        <span>{fp}</span>
-                                      </button>
-                                    ))}
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full min-w-0">
+                                    {entry.followUpPrompts.map((rawFp) => {
+                                      const fp = String(rawFp || '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').trim();
+                                      return (
+                                        <button
+                                          key={fp}
+                                          type="button"
+                                          disabled={aiLoading}
+                                          onClick={() => askPortfolioAssistant(fp)}
+                                          className="flex items-start gap-2 w-full max-w-full min-w-0 px-3 py-2 rounded-[6px] bg-[#EEF8F2] hover:bg-[#D9F2E4] text-[#075B3D] border border-[#BFE6D0] hover:border-[#16845B] text-xs font-semibold cursor-pointer transition-colors text-left whitespace-normal break-words leading-snug disabled:opacity-50"
+                                        >
+                                          <span className="shrink-0 mt-0.5">↳</span>
+                                          <span className="flex-1 min-w-0 whitespace-normal break-words">{fp}</span>
+                                        </button>
+                                      );
+                                    })}
                                   </div>
                                 </div>
                               )}
@@ -4160,20 +4083,14 @@ export const LandlordPortalPage: React.FC = () => {
                   })}
 
                   {aiLoading && pendingAiQuestion && (
-                    <div className="space-y-5">
+                    <div className="space-y-4">
                       <div className="flex justify-end">
-                        <div className="max-w-[82%] rounded-3xl bg-[#F0F3F1] text-[#17211D] px-5 py-3 text-xs sm:text-sm font-medium">
+                        <div className="max-w-[85%] rounded-[8px] bg-[#123D32] text-white px-4 py-2.5 text-xs sm:text-sm font-medium break-words">
                           {pendingAiQuestion}
                         </div>
                       </div>
-                      <div className="flex items-center gap-3.5">
-                        <div className="w-8 h-8 rounded-full bg-[#123D32] text-[#6EE7B7] flex items-center justify-center shrink-0">
-                          <Bot className="w-4 h-4 animate-pulse" />
-                        </div>
-                        <div className="text-xs font-semibold text-[#65716B] flex items-center gap-2">
-                          <span className="w-2 h-2 rounded-full bg-[#16845B] animate-ping" />
-                          {aiStatusMessage}
-                        </div>
+                      <div className="text-xs font-medium text-[#5B6862]">
+                        {aiStatusMessage}
                       </div>
                     </div>
                   )}
@@ -4535,6 +4452,13 @@ export const LandlordPortalPage: React.FC = () => {
                     limits and full AI &amp; team features across Web and Mobile.
                   </p>
                 </div>
+
+                <UnifiedPaymentCheckoutBar
+                  selectedProvider={subGatewayProvider}
+                  onSelectProvider={setSubGatewayProvider}
+                  onConfigLoaded={setSubCheckoutCfg}
+                />
+
                 <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-4">
                   {availablePlans.map((p) => {
                     const isCurrent =
@@ -4542,6 +4466,11 @@ export const LandlordPortalPage: React.FC = () => {
                       subscriptionInfo?.subscription?.subscriptionPlanId === p.id;
                     const catalog = myEntitlements?.featureCatalog?.landlord || [];
                     const enabledSet = new Set<string>(p.enabledFeatures || []);
+                    const selectedProvInfo = subCheckoutCfg?.providers?.[subGatewayProvider];
+                    const paidBlocked =
+                      !(p.isFreemium || p.annualPrice === 0) &&
+                      selectedProvInfo != null &&
+                      !selectedProvInfo.canProceed;
                     return (
                       <div
                         key={p.id}
@@ -4612,7 +4541,8 @@ export const LandlordPortalPage: React.FC = () => {
                         <ActionButton
                           variant={isCurrent ? 'outline' : 'primary'}
                           size="sm"
-                          loadingText="Activating Package…"
+                          disabled={paidBlocked}
+                          loadingText="Preparing Checkout…"
                           onClick={async () => {
                             if (p.isFreemium || p.annualPrice === 0) {
                               await apiFetch(`/subscriptions/activate-freemium?planId=${p.id}`, {
@@ -4624,32 +4554,40 @@ export const LandlordPortalPage: React.FC = () => {
                             }
                             const orgId =
                               activeOrgId || user?.organisations?.[0]?.organisationId;
-                            const out = await performPlatformCheckout({
-                              purpose: 'LandlordSubscription',
-                              amount: p.annualPrice,
-                              provider: 'Paystack',
-                              organisationId: orgId,
-                              subscriptionPlanId: p.id,
+                            setPendingSubCheckout({
+                              title: `${p.name} — Annual SaaS Subscription (${formatNaira(p.annualPrice)}/yr)`,
+                              input: {
+                                purpose: 'LandlordSubscription',
+                                amount: p.annualPrice,
+                                provider: subGatewayProvider,
+                                organisationId: orgId,
+                                subscriptionPlanId: p.id,
+                              },
                             });
-                            if (out.redirectedToLiveGateway) return;
-                            setBanner(
-                              `Annual package '${p.name}' (${formatNaira(p.annualPrice)}/yr) activated.`
-                            );
-                            await loadAll();
                           }}
                         >
-                          {isCurrent
+                          {paidBlocked
+                            ? `${subGatewayProvider} Unconfigured`
+                            : isCurrent
                             ? p.isFreemium
                               ? 'Active Freemium'
-                              : 'Renew Annual Plan'
+                              : `Renew via ${subGatewayProvider}`
                             : p.isFreemium
                             ? 'Switch to Freemium'
-                            : `Upgrade to ${p.name}`}
+                            : `Upgrade via ${subGatewayProvider}`}
                         </ActionButton>
                       </div>
                     );
                   })}
                 </div>
+
+                <HostedCheckoutConfirmDialog
+                  open={pendingSubCheckout !== null}
+                  itemTitle={pendingSubCheckout?.title || ''}
+                  input={pendingSubCheckout?.input || null}
+                  onClose={() => setPendingSubCheckout(null)}
+                  onError={(msg) => setBanner(msg)}
+                />
               </div>
             )}
           </div>

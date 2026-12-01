@@ -1,0 +1,127 @@
+name: Deploy to Google Cloud (Cloud Run)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target GitHub environment (staging or production)"
+        required: true
+        default: "production"
+        type: choice
+        options:
+          - staging
+          - production
+      run_smoke_loadtest:
+        description: "Run a short k6 smoke check after deploy"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-gcp-${{ github.event.inputs.environment || 'production' }}
+  cancel-in-progress: false
+
+env:
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID || 'oga-landlord-515908' }}
+  REGION: ${{ vars.GCP_REGION || 'africa-south1' }}
+  REPO: ogalandlord
+
+jobs:
+  deploy:
+    name: Build, Migrate & Deploy
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || 'production' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+
+      - name: Build and push container images
+        env:
+          TAG: ${{ github.sha }}
+          REGISTRY: ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.REPO }}
+        run: |
+          docker build -f infrastructure/docker/Dockerfile.api -t "${REGISTRY}/api:${TAG}" backend
+          docker build -f infrastructure/docker/Dockerfile.workers -t "${REGISTRY}/workers:${TAG}" backend
+          docker build -f infrastructure/docker/Dockerfile.web \
+            --build-arg VITE_API_BASE_URL="${{ vars.VITE_API_BASE_URL || 'https://api.ogalandlord.ng/api/v1' }}" \
+            --build-arg VITE_HUB_URL="${{ vars.VITE_HUB_URL || 'https://api.ogalandlord.ng/hubs/communications' }}" \
+            -t "${REGISTRY}/web:${TAG}" frontend
+          docker build -f infrastructure/docker/Dockerfile.admin \
+            --build-arg VITE_API_BASE_URL="${{ vars.VITE_API_BASE_URL || 'https://api.ogalandlord.ng/api/v1' }}" \
+            -t "${REGISTRY}/admin:${TAG}" frontend
+
+          docker push "${REGISTRY}/api:${TAG}"
+          docker push "${REGISTRY}/workers:${TAG}"
+          docker push "${REGISTRY}/web:${TAG}"
+          docker push "${REGISTRY}/admin:${TAG}"
+
+      - name: Run database migrations & seed job (ogalandlord-db-init)
+        env:
+          TAG: ${{ github.sha }}
+          REGISTRY: ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.REPO }}
+        run: |
+          gcloud run jobs update ogalandlord-db-init \
+            --region="${REGION}" \
+            --image="${REGISTRY}/api:${TAG}" \
+            --quiet
+          gcloud run jobs execute ogalandlord-db-init \
+            --region="${REGION}" \
+            --wait
+
+      - name: Deploy Cloud Run services
+        env:
+          TAG: ${{ github.sha }}
+          REGISTRY: ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.REPO }}
+        run: |
+          gcloud run deploy ogalandlord-api \
+            --region="${REGION}" \
+            --image="${REGISTRY}/api:${TAG}" \
+            --quiet
+
+          gcloud run deploy ogalandlord-workers \
+            --region="${REGION}" \
+            --image="${REGISTRY}/workers:${TAG}" \
+            --quiet
+
+          gcloud run deploy ogalandlord-web \
+            --region="${REGION}" \
+            --image="${REGISTRY}/web:${TAG}" \
+            --quiet
+
+          gcloud run deploy ogalandlord-admin \
+            --region="${REGION}" \
+            --image="${REGISTRY}/admin:${TAG}" \
+            --quiet
+
+      - name: Verify API readiness
+        run: |
+          API_URL="${{ vars.VITE_API_BASE_URL || 'https://api.ogalandlord.ng/api/v1' }}"
+          curl --fail --silent --show-error "${API_URL}/health/ready" | head -c 500
+
+      - name: Optional k6 smoke check
+        if: ${{ github.event.inputs.run_smoke_loadtest == 'true' }}
+        run: |
+          docker run --rm -i -v "${PWD}/infrastructure/loadtest:/scripts:ro" grafana/k6:latest \
+            run -e BASE_URL="${{ vars.VITE_API_BASE_URL || 'https://api.ogalandlord.ng/api/v1' }}" \
+                -e PEAK_USERS=50 \
+                /scripts/k6-5000-concurrent-users.js

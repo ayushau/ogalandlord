@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Platform,
   ScrollView,
   StyleSheet,
@@ -14,7 +13,7 @@ import {
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 import * as signalR from '@microsoft/signalr';
-import { COLORS, formatChatTime } from '../../theme/colors';
+import { COLORS, FLAT_GLOSS, formatChatTime } from '../../theme/colors';
 import {
   ACCESS_TOKEN_KEY,
   getHubUrl,
@@ -34,6 +33,7 @@ import {
 import { usePreferences } from '../../i18n/translations';
 import {
   EmptyStateCard,
+  MobileSubScreenHeader,
   PickerModalField,
   PrimaryButton,
   SecondaryButton,
@@ -179,7 +179,9 @@ export const MessagingAndCommunityView: React.FC<{
         const token = await getSecureItem(ACCESS_TOKEN_KEY);
         if (!token || !mounted) return;
         const conn = new signalR.HubConnectionBuilder()
-          .withUrl(getHubUrl(), { accessTokenFactory: () => token })
+          .withUrl(getHubUrl(), {
+            accessTokenFactory: async () => (await getSecureItem(ACCESS_TOKEN_KEY)) || token,
+          })
           .withAutomaticReconnect()
           .configureLogging(signalR.LogLevel.None)
           .build();
@@ -856,6 +858,43 @@ export const MessagingAndCommunityView: React.FC<{
     return true;
   });
 
+  if (prefOpen) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title="Notification Preferences"
+          subtitle="Configure in-app, email, and mobile push notification alerts"
+          backLabel="Back to Chats"
+          onBack={() => setPrefOpen(false)}
+        />
+        <View style={{ padding: 14, gap: 10, ...FLAT_GLOSS.card }}>
+          {[
+            ['In-App Bell Alerts', inAppEnabled, setInAppEnabled],
+            ['Email Alerts (30-min unanswered chat rule)', emailEnabled, setEmailEnabled],
+            ['Mobile Push Notifications', pushEnabled, setPushEnabled],
+          ].map(([lbl, val, setter]: any) => (
+            <View key={lbl} style={styles.prefRow}>
+              <Text style={{ flex: 1, fontSize: fs(13.5), fontWeight: '700', color: COLORS.charcoal }}>
+                {lbl}
+              </Text>
+              <Switch
+                value={val}
+                onValueChange={setter}
+                trackColor={{ false: '#CBD5D0', true: COLORS.emerald }}
+              />
+            </View>
+          ))}
+          <PrimaryButton
+            label="Save Preferences"
+            loading={savingPrefs}
+            onPress={handleSavePrefs}
+            style={{ marginTop: 8 }}
+          />
+        </View>
+      </View>
+    );
+  }
+
   return (
     <View style={styles.waMasterShell}>
       {/* WhatsApp Dark Forest-Teal Master Header */}
@@ -1154,44 +1193,6 @@ export const MessagingAndCommunityView: React.FC<{
           })
         )}
       </View>
-
-      {/* Notification Preferences Modal */}
-      <Modal
-        visible={prefOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setPrefOpen(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <Text style={[styles.heading, { fontSize: fs(17), marginBottom: 12 }]}>
-              🔔 Notification Preferences
-            </Text>
-            {[
-              ['In-App Bell Alerts', inAppEnabled, setInAppEnabled],
-              ['Email Alerts (30-min unanswered chat rule)', emailEnabled, setEmailEnabled],
-              ['Mobile Push Notifications', pushEnabled, setPushEnabled],
-            ].map(([lbl, val, setter]: any) => (
-              <View key={lbl} style={styles.prefRow}>
-                <Text style={{ flex: 1, fontSize: fs(13.5), fontWeight: '700', color: COLORS.charcoal }}>
-                  {lbl}
-                </Text>
-                <Switch
-                  value={val}
-                  onValueChange={setter}
-                  trackColor={{ false: '#CBD5D0', true: COLORS.emerald }}
-                />
-              </View>
-            ))}
-            <PrimaryButton
-              label="Save Preferences"
-              loading={savingPrefs}
-              onPress={handleSavePrefs}
-              style={{ marginTop: 12 }}
-            />
-          </View>
-        </View>
-      </Modal>
     </View>
   );
 };
@@ -1214,14 +1215,13 @@ const styles = StyleSheet.create({
     letterSpacing: 0.5,
   },
   waMasterShell: {
-    backgroundColor: COLORS.white,
-    borderRadius: 20,
-    borderWidth: 1,
-    borderColor: '#D1D7DB',
+    ...FLAT_GLOSS.card,
     overflow: 'hidden',
   },
   waMasterHeader: {
-    backgroundColor: '#123D32',
+    ...FLAT_GLOSS.darkHero,
+    borderRadius: 0,
+    borderWidth: 0,
     paddingHorizontal: 14,
     paddingTop: 12,
     paddingBottom: 12,
@@ -1232,7 +1232,9 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   waMasterActionPill: {
+    ...FLAT_GLOSS.primaryButton,
     backgroundColor: '#00A884',
+    borderColor: '#008F6F',
     paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: 999,
@@ -1276,11 +1278,10 @@ const styles = StyleSheet.create({
   waFilterChip: {
     paddingHorizontal: 11,
     paddingVertical: 6,
-    borderRadius: 999,
-    backgroundColor: '#F0F2F5',
+    ...FLAT_GLOSS.pill,
   },
   waFilterChipActive: {
-    backgroundColor: '#E7FCE3',
+    ...FLAT_GLOSS.pillActive,
   },
   waFilterChipText: {
     fontSize: 12,
@@ -1482,14 +1483,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingTop: 7,
     paddingBottom: 5,
-    shadowColor: '#0B141A',
-    shadowOpacity: 0.08,
-    shadowRadius: 1.5,
-    shadowOffset: { width: 0, height: 1 },
-    elevation: 1,
+    borderWidth: 1,
+    borderColor: 'rgba(18, 61, 50, 0.12)',
+    elevation: 0,
+    shadowOpacity: 0,
   },
   waBubbleMine: {
     backgroundColor: '#D9FDD3',
+    borderColor: '#A7E8B5',
   },
   waBubbleMineTail: {
     borderTopRightRadius: 2,
@@ -1536,14 +1537,9 @@ const styles = StyleSheet.create({
     minHeight: 46,
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: COLORS.white,
-    borderRadius: 24,
     paddingHorizontal: 6,
-    shadowColor: '#0B141A',
-    shadowOpacity: 0.07,
-    shadowRadius: 2,
-    shadowOffset: { width: 0, height: 1 },
-    elevation: 1,
+    ...FLAT_GLOSS.input,
+    borderRadius: 24,
   },
   waInlineIconBtn: {
     width: 36,
@@ -1563,15 +1559,12 @@ const styles = StyleSheet.create({
     width: 46,
     height: 46,
     flexShrink: 0,
-    borderRadius: 23,
-    backgroundColor: '#00A884',
     alignItems: 'center',
     justifyContent: 'center',
-    shadowColor: '#0B141A',
-    shadowOpacity: 0.14,
-    shadowRadius: 2,
-    shadowOffset: { width: 0, height: 1 },
-    elevation: 2,
+    ...FLAT_GLOSS.primaryButton,
+    borderRadius: 23,
+    backgroundColor: '#00A884',
+    borderColor: '#008F6F',
   },
   waCircleSendIcon: {
     color: COLORS.white,

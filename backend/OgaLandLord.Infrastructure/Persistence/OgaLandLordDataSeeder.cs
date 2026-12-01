@@ -26,7 +26,10 @@ public static class OgaLandLordDataSeeder
         OgaLandLordDbContext db,
         IPasswordHasher hasher,
         DeterministicValuationEngine valuationEngine,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool seedDemoPersonas = true,
+        string? bootstrapAdminEmail = null,
+        string? bootstrapAdminPassword = null)
     {
         bool isPostgres = db.Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
 
@@ -60,7 +63,7 @@ public static class OgaLandLordDataSeeder
             ", ct);
         }
 
-        await db.Database.EnsureCreatedAsync(ct);
+        await MigrationRunner.MigrateWithBaselineAsync(db, ct);
 
         if (isPostgres)
         {
@@ -364,6 +367,41 @@ public static class OgaLandLordDataSeeder
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""TenantPricePerCreditNgn"" numeric(18,2) NOT NULL DEFAULT 50.00;
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""TenantMinCreditPurchase"" numeric(18,2) NOT NULL DEFAULT 10.00;
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""TenantAiProfitMarginPercent"" numeric(18,2) NOT NULL DEFAULT 500.00;
+                ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""PaystackTestPublicKey"" text NULL;
+                ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""PaystackTestSecretKey"" text NULL;
+                ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""FlutterwaveTestPublicKey"" text NULL;
+                ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""FlutterwaveTestSecretKey"" text NULL;
+                ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""FlutterwaveTestWebhookHash"" text NULL;
+                ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""AllowTestPaymentEntitlements"" boolean NOT NULL DEFAULT true;
+
+                ALTER TABLE finance.""Payments"" ADD COLUMN IF NOT EXISTS ""IdempotencyKey"" text NULL;
+                ALTER TABLE finance.""Payments"" ADD COLUMN IF NOT EXISTS ""ApplicationMode"" text NOT NULL DEFAULT 'TEST';
+                ALTER TABLE finance.""Payments"" ADD COLUMN IF NOT EXISTS ""ActualProviderMode"" text NOT NULL DEFAULT 'TEST';
+                ALTER TABLE finance.""Payments"" ADD COLUMN IF NOT EXISTS ""IsFallbackToTest"" boolean NOT NULL DEFAULT false;
+                ALTER TABLE finance.""Payments"" ADD COLUMN IF NOT EXISTS ""FallbackReason"" text NULL;
+                ALTER TABLE finance.""Payments"" ADD COLUMN IF NOT EXISTS ""FulfilmentStatus"" text NOT NULL DEFAULT 'Pending';
+                ALTER TABLE finance.""Payments"" ADD COLUMN IF NOT EXISTS ""FulfilledAtUtc"" timestamp with time zone NULL;
+                ALTER TABLE finance.""Payments"" ADD COLUMN IF NOT EXISTS ""ClientPlatform"" text NOT NULL DEFAULT 'Web';
+                ALTER TABLE finance.""Payments"" ADD COLUMN IF NOT EXISTS ""CheckoutUrl"" text NULL;
+                ALTER TABLE finance.""Payments"" ADD COLUMN IF NOT EXISTS ""FailureReason"" text NULL;
+                CREATE INDEX IF NOT EXISTS ""IX_Payments_PayerUserId_IdempotencyKey"" ON finance.""Payments""(""PayerUserId"", ""IdempotencyKey"") WHERE ""IdempotencyKey"" IS NOT NULL;
+
+                ALTER TABLE finance.""PaymentReconciliations"" ADD COLUMN IF NOT EXISTS ""ActualProviderMode"" text NOT NULL DEFAULT 'TEST';
+
+                ALTER TABLE organisation.""OrganisationSubscriptions"" ADD COLUMN IF NOT EXISTS ""IsTestEntitlement"" boolean NOT NULL DEFAULT false;
+                ALTER TABLE organisation.""OrganisationSubscriptions"" ADD COLUMN IF NOT EXISTS ""SourcePaymentId"" uuid NULL;
+
+                ALTER TABLE subscription.""SubscriptionPurchases"" ADD COLUMN IF NOT EXISTS ""ApplicationMode"" text NOT NULL DEFAULT 'TEST';
+                ALTER TABLE subscription.""SubscriptionPurchases"" ADD COLUMN IF NOT EXISTS ""ActualProviderMode"" text NOT NULL DEFAULT 'TEST';
+                ALTER TABLE subscription.""SubscriptionPurchases"" ADD COLUMN IF NOT EXISTS ""FallbackReason"" text NULL;
+
+                ALTER TABLE ai.""TenantAiCreditWallets"" ADD COLUMN IF NOT EXISTS ""LiveBalanceCredits"" numeric(18,4) NOT NULL DEFAULT 0;
+                ALTER TABLE ai.""TenantAiCreditWallets"" ADD COLUMN IF NOT EXISTS ""TestBalanceCredits"" numeric(18,4) NOT NULL DEFAULT 0;
+                ALTER TABLE ai.""TenantAiCreditWallets"" ADD COLUMN IF NOT EXISTS ""TotalLiveAmountSpentNgn"" numeric(18,2) NOT NULL DEFAULT 0;
+
+                ALTER TABLE ai.""TenantAiCreditPurchases"" ADD COLUMN IF NOT EXISTS ""ApplicationMode"" text NOT NULL DEFAULT 'TEST';
+                ALTER TABLE ai.""TenantAiCreditPurchases"" ADD COLUMN IF NOT EXISTS ""ActualProviderMode"" text NOT NULL DEFAULT 'TEST';
+                ALTER TABLE ai.""TenantAiCreditPurchases"" ADD COLUMN IF NOT EXISTS ""IsTestEntitlement"" boolean NOT NULL DEFAULT false;
                 ALTER TABLE property.""Units"" ADD COLUMN IF NOT EXISTS ""AgencyFeeAmount"" numeric(18,2) NOT NULL DEFAULT 0;
                 ALTER TABLE property.""Units"" ADD COLUMN IF NOT EXISTS ""IsEnabled"" boolean NOT NULL DEFAULT true;
                 ALTER TABLE property.""Units"" ADD COLUMN IF NOT EXISTS ""IsMarkedVacant"" boolean NOT NULL DEFAULT false;
@@ -477,6 +515,71 @@ public static class OgaLandLordDataSeeder
                 ALTER TABLE tenancy.""TenantInvitations"" ADD COLUMN IF NOT EXISTS ""IsDeactivated"" boolean NOT NULL DEFAULT false;
                 ALTER TABLE tenancy.""TenantInvitations"" ADD COLUMN IF NOT EXISTS ""DeactivatedAtUtc"" timestamp with time zone NULL;
                 ALTER TABLE tenancy.""TenantInvitations"" ADD COLUMN IF NOT EXISTS ""DeactivatedByUserId"" uuid NULL;
+
+                ALTER TABLE identity.""Users"" ADD COLUMN IF NOT EXISTS ""VerificationFailedAttempts"" integer NOT NULL DEFAULT 0;
+
+                DELETE FROM finance.""TenancyBills"" a
+                USING finance.""TenancyBills"" b
+                WHERE a.""Id"" > b.""Id""
+                  AND a.""UnitBillId"" IS NOT NULL
+                  AND a.""TenancyId"" = b.""TenancyId""
+                  AND a.""UnitBillId"" = b.""UnitBillId""
+                  AND a.""DueDateUtc"" = b.""DueDateUtc""
+                  AND a.""Status"" = 'Unpaid'
+                  AND b.""Status"" = 'Unpaid';
+
+                CREATE INDEX IF NOT EXISTS ""IX_UserSessions_UserId_IsRevoked_ExpiresAtUtc""
+                    ON identity.""UserSessions"" (""UserId"", ""IsRevoked"", ""ExpiresAtUtc"");
+                CREATE INDEX IF NOT EXISTS ""IX_UserRoleAssignments_UserId""
+                    ON identity.""UserRoleAssignments"" (""UserId"");
+                CREATE INDEX IF NOT EXISTS ""IX_UserOrgMemberships_UserId_IsActive_OrgId""
+                    ON identity.""UserOrganisationMemberships"" (""UserId"", ""IsActive"", ""OrganisationId"");
+                CREATE INDEX IF NOT EXISTS ""IX_OrganisationStaff_TokenHash""
+                    ON organisation.""OrganisationStaff"" (""TokenHash"");
+                CREATE INDEX IF NOT EXISTS ""IX_Units_OrganisationId_IsDeleted""
+                    ON property.""Units"" (""OrganisationId"", ""IsDeleted"");
+                CREATE INDEX IF NOT EXISTS ""IX_PropertyImages_OrgId_UnitId_SortOrder""
+                    ON property.""PropertyImages"" (""OrganisationId"", ""UnitId"", ""SortOrder"");
+                CREATE UNIQUE INDEX IF NOT EXISTS ""UX_TenancyBills_Tenancy_UnitBill_DueDate""
+                    ON finance.""TenancyBills"" (""TenancyId"", ""UnitBillId"", ""DueDateUtc"")
+                    WHERE ""UnitBillId"" IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS ""IX_Conversations_OrgId_LastMessageAtUtc""
+                    ON communication.""Conversations"" (""OrganisationId"", ""LastMessageAtUtc"" DESC);
+                CREATE INDEX IF NOT EXISTS ""IX_ConversationMembers_UserId_IsBlocked_ConvId""
+                    ON communication.""ConversationMembers"" (""UserId"", ""IsBlocked"", ""ConversationId"");
+                CREATE INDEX IF NOT EXISTS ""IX_Messages_ConversationId_CreatedAtUtc""
+                    ON communication.""Messages"" (""ConversationId"", ""CreatedAtUtc"" DESC);
+                CREATE INDEX IF NOT EXISTS ""IX_Announcements_OrganisationId_CreatedAtUtc""
+                    ON communication.""Announcements"" (""OrganisationId"", ""CreatedAtUtc"" DESC);
+                CREATE INDEX IF NOT EXISTS ""IX_Notifications_UserId_DeduplicationKey""
+                    ON notification.""Notifications"" (""UserId"", ""DeduplicationKey"")
+                    WHERE ""DeduplicationKey"" IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS ""IX_AuditLogs_OrganisationId_CreatedAtUtc""
+                    ON audit.""AuditLogs"" (""OrganisationId"", ""CreatedAtUtc"" DESC);
+                CREATE INDEX IF NOT EXISTS ""IX_AuditLogs_Action_EntityId""
+                    ON audit.""AuditLogs"" (""Action"", ""EntityId"");
+                CREATE INDEX IF NOT EXISTS ""IX_StoredFiles_ObjectKey""
+                    ON storage.""Files"" (""ObjectKey"");
+                CREATE INDEX IF NOT EXISTS ""IX_StoredFiles_Org_Uploader_Status""
+                    ON storage.""Files"" (""OrganisationId"", ""UploadedByUserId"", ""Status"");
+                CREATE INDEX IF NOT EXISTS ""IX_StoredFiles_Status_CreatedAtUtc""
+                    ON storage.""Files"" (""Status"", ""CreatedAtUtc"")
+                    WHERE ""Status"" = 'PendingUpload';
+                CREATE INDEX IF NOT EXISTS ""IX_OutboxMessages_Pending_CreatedAtUtc""
+                    ON audit.""OutboxMessages"" (""CreatedAtUtc"")
+                    WHERE ""ProcessedAtUtc"" IS NULL AND ""Attempts"" < 5;
+
+                CREATE OR REPLACE FUNCTION organisation.rls_enforces_verified_org(record_org_id uuid)
+                RETURNS boolean
+                LANGUAGE sql
+                STABLE
+                AS $rls$
+                    SELECT
+                        COALESCE(current_setting('app.is_platform_admin', true), 'false') = 'true'
+                        OR COALESCE(current_setting('app.current_organisation_id', true), '') = ''
+                        OR record_org_id IS NULL
+                        OR record_org_id::text = current_setting('app.current_organisation_id', true);
+                $rls$;
             ", ct);
         }
 
@@ -501,6 +604,60 @@ public static class OgaLandLordDataSeeder
                 Description = $"OgaLandLord {roleVal} role",
                 IsPlatformScoped = roleVal is SystemRole.PlatformAdministrator or SystemRole.SupportAdministrator
             });
+        }
+
+        if (!seedDemoPersonas)
+        {
+            // Production clean-slate bootstrap: NEVER seed demo personas or default "password" credentials!
+            if (!string.IsNullOrWhiteSpace(bootstrapAdminEmail) &&
+                !string.IsNullOrWhiteSpace(bootstrapAdminPassword) &&
+                bootstrapAdminPassword.Trim().Length >= 12)
+            {
+                var bootstrapAdmin = new User
+                {
+                    Email = bootstrapAdminEmail.Trim().ToLowerInvariant(),
+                    PhoneNumber = "+2348000000001",
+                    PasswordHash = hasher.HashPassword(bootstrapAdminPassword.Trim()),
+                    EmailVerified = true,
+                    PhoneVerified = true,
+                    MfaEnabled = false
+                };
+                db.Users.Add(bootstrapAdmin);
+                db.UserProfiles.Add(new UserProfile
+                {
+                    UserId = bootstrapAdmin.Id,
+                    FirstName = "Platform",
+                    LastName = "Administrator",
+                    ResidentialState = "Lagos",
+                    ResidentialCity = "Lagos",
+                    PrivacyAcceptedAtUtc = DateTime.UtcNow
+                });
+                db.UserRoleAssignments.Add(new UserRoleAssignment
+                {
+                    UserId = bootstrapAdmin.Id,
+                    Role = SystemRole.PlatformAdministrator
+                });
+            }
+
+            db.ValuationRules.Add(new ValuationRule
+            {
+                RuleSetName = "Nigeria Default v2.0",
+                AlgorithmVersion = "OGL-VAL-2.0.0",
+                LowDeviationThresholdPercent = -15.00m,
+                ModerateUpperThresholdPercent = 15.00m,
+                HighUpperThresholdPercent = 30.00m,
+                MinimumComparableSampleCount = 3,
+                HighConfidenceMinSampleCount = 5,
+                MaxListingFreshnessDays = 120,
+                IsActive = true
+            });
+            db.ValuationModels.Add(new ValuationModel());
+            db.AIModels.Add(new AIModel());
+            await db.SaveChangesAsync(ct);
+
+            await EnsureAnnualSubscriptionPlansAsync(db, ct);
+            await PublicRentalConnectorsSeeder.EnsureSeededAsync(db, ct);
+            return;
         }
 
         // 2. Seed Users (Platform Admin, Landlord, Property Manager, Existing Tenant, Prospective Tenant)

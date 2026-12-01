@@ -1,0 +1,27 @@
+# Copy to terraform.tfvars (gitignored) and fill in your environment values.
+
+project_id        = "oga-landlord-515908"
+region            = "africa-south1"
+environment       = "prod"
+github_repository = "your-org/OgaLandLord"
+
+# Domains (point DNS A records to output `load_balancer_ip`)
+api_domain   = "api.ogalandlord.ng"
+app_domain   = "app.ogalandlord.ng"
+admin_domain = "admin.ogalandlord.ng"
+
+# External RabbitMQ (e.g. CloudAMQP) — credentials go into Secret Manager
+rabbitmq_host = "your-instance.rmq.cloudamqp.com"
+
+# Sizing for 5,000 concurrent users
+api_min_instances  = 3
+api_max_instances  = 6
+db_max_pool_size   = 50
+sql_max_connections = 400
+redis_tier         = "STANDARD_HA"
+
+# Optional: import secrets that already exist in Secret Manager
+existing_secret_ids = []
+
+# Optional: OTLP endpoint (e.g. an OpenTelemetry Collector -> Cloud Monitoring / Grafana)
+otel_exporter_otlp_endpoint = ""

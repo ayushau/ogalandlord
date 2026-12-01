@@ -104,11 +104,20 @@ public class OutboxPublisherBackgroundService : BackgroundService
                     using var scope = _scopeFactory.CreateScope();
                     var db = scope.ServiceProvider.GetRequiredService<OgaLandLordDbContext>();
 
-                    var pending = await db.OutboxMessages
-                        .Where(m => m.ProcessedAtUtc == null && m.Attempts < 5)
-                        .OrderBy(m => m.CreatedAtUtc)
-                        .Take(25)
-                        .ToListAsync(stoppingToken);
+                    bool isRelational = db.Database.IsRelational();
+                    await using var tx = isRelational
+                        ? await db.Database.BeginTransactionAsync(stoppingToken)
+                        : null;
+
+                    var pending = isRelational
+                        ? await db.OutboxMessages
+                            .FromSqlRaw(@"SELECT * FROM audit.""OutboxMessages"" WHERE ""ProcessedAtUtc"" IS NULL AND ""Attempts"" < 5 ORDER BY ""CreatedAtUtc"" LIMIT 25 FOR UPDATE SKIP LOCKED")
+                            .ToListAsync(stoppingToken)
+                        : await db.OutboxMessages
+                            .Where(m => m.ProcessedAtUtc == null && m.Attempts < 5)
+                            .OrderBy(m => m.CreatedAtUtc)
+                            .Take(25)
+                            .ToListAsync(stoppingToken);
 
                     foreach (var msg in pending)
                     {
@@ -144,6 +153,9 @@ public class OutboxPublisherBackgroundService : BackgroundService
 
                     if (pending.Count > 0)
                         await db.SaveChangesAsync(stoppingToken);
+
+                    if (tx is not null)
+                        await tx.CommitAsync(stoppingToken);
                 }
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)

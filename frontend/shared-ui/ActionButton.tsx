@@ -4,7 +4,7 @@ export interface ActionButtonProps extends React.ButtonHTMLAttributes<HTMLButton
   onClick?: (e: React.MouseEvent<HTMLButtonElement>) => void | Promise<any>;
   loading?: boolean;
   loadingText?: string;
-  variant?: 'primary' | 'forest' | 'outline' | 'danger' | 'mint';
+  variant?: 'primary' | 'forest' | 'outline' | 'tertiary' | 'danger' | 'mint';
   size?: 'xs' | 'sm' | 'md';
 }
 
@@ -24,17 +24,19 @@ export const ActionButton: React.FC<ActionButtonProps> = ({
   const isBusy = loading || internalBusy;
 
   const variantClasses: Record<string, string> = {
-    primary: 'bg-[#16845B] hover:bg-[#116B49] text-white border border-transparent shadow-xs',
-    forest: 'bg-[#123D32] hover:bg-[#0D2E25] text-white border border-transparent shadow-xs',
-    outline: 'bg-white hover:bg-[#F6F7F3] text-[#17211D] border border-[#D8DFDC]',
-    danger: 'bg-white hover:bg-red-50 text-[#C94B4B] border border-red-200',
-    mint: 'bg-[#E9F6EE] hover:bg-[#D9F2E4] text-[#123D32] border border-[#D9F2E4]',
+    primary: 'ogl-gloss-primary text-white border border-[#054830]',
+    forest: 'ogl-gloss-forest text-white border border-[#0D2E25]',
+    outline:
+      'bg-white hover:bg-[#F6F7F3] text-[#075B3D] border border-[#8AB5A2] shadow-[0_1px_1px_rgba(18,61,50,0.04)]',
+    tertiary: 'bg-transparent hover:bg-[#E9F6EE]/60 text-[#075B3D] border border-transparent',
+    danger: 'bg-white hover:bg-[#FDF2F2] text-[#C94B4B] border border-[#E5B8B8]',
+    mint: 'bg-[#E9F6EE] hover:bg-[#D9F2E4] text-[#075B3D] border border-[#B7E1C9]',
   };
 
   const sizeClasses: Record<string, string> = {
-    xs: 'px-2.5 py-1 text-[11px] rounded-lg gap-1',
-    sm: 'px-3.5 py-2 text-xs rounded-xl gap-1.5',
-    md: 'px-5 py-2.5 text-sm rounded-xl gap-2',
+    xs: 'min-h-[32px] px-2.5 py-1 text-[11.5px] rounded-[6px] gap-1',
+    sm: 'min-h-[38px] px-3.5 py-1.5 text-xs rounded-[6px] gap-1.5',
+    md: 'min-h-[42px] px-4.5 py-2 text-sm rounded-[6px] gap-2',
   };
 
   const handleClick = async (e: React.MouseEvent<HTMLButtonElement>) => {
@@ -89,7 +91,9 @@ export const ActionButton: React.FC<ActionButtonProps> = ({
           />
         </svg>
       )}
-      <span>{isBusy && loadingText ? loadingText : children}</span>
+      <span className="inline-flex items-center justify-center gap-1.5 leading-snug">
+        {isBusy && loadingText ? loadingText : children}
+      </span>
     </button>
   );
 };

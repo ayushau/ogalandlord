@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using OgaLandLord.Domain.Common;
 
 namespace OgaLandLord.Domain.Modules.Organisations;
@@ -51,6 +52,7 @@ public class OrganisationStaffInvitation : OrgScopedEntity
     public string Email { get; set; } = string.Empty;
     public string? FullName { get; set; }
     public SystemRole Role { get; set; }
+    [JsonIgnore]
     public string TokenHash { get; set; } = string.Empty;
     public bool CanAccessAllProperties { get; set; }
     public string? AssignedPropertyIdsJson { get; set; }

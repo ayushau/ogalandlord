@@ -1,7 +1,12 @@
 import { formatErrorMessage, parseApiErrorResponse } from '@shared-ui/StatusBanner';
+import { getAccessToken, setAccessToken, takeLegacyRefreshToken } from './tokenStore';
 
-export const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5088/api/v1';
-export const HUB_URL = import.meta.env.VITE_HUB_URL || 'http://localhost:5088/hubs/communications';
+// Dev: same-origin through the Vite proxy so the SameSite=Strict refresh cookie is first-party.
+// Production builds must set VITE_API_BASE_URL (e.g. https://api.ogalandlord.ng/api/v1 — same site as app.ogalandlord.ng).
+export const API_BASE =
+  import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? '/api/v1' : 'http://localhost:5088/api/v1');
+export const HUB_URL =
+  import.meta.env.VITE_HUB_URL || (import.meta.env.DEV ? '/hubs/communications' : 'http://localhost:5088/hubs/communications');
 
 export interface OrganisationMembership {
   organisationId: string;
@@ -27,29 +32,31 @@ export interface UserSummary {
 
 let activeRefreshPromise: Promise<string | null> | null = null;
 
-async function tryRotateRefreshToken(): Promise<string | null> {
-  const refreshToken = localStorage.getItem('ogl_refresh_token');
-  if (!refreshToken) return null;
+/** Header that tells the API to use the HttpOnly refresh-token cookie for this browser client. */
+export const AUTH_TRANSPORT_HEADERS = { 'X-Auth-Transport': 'cookie' } as const;
 
+/**
+ * Obtains a new access token using the HttpOnly refresh cookie (single-flight). Also used on page load
+ * to restore the session, since the access token lives only in memory.
+ */
+export async function tryRotateRefreshToken(): Promise<string | null> {
   if (activeRefreshPromise) return activeRefreshPromise;
 
   activeRefreshPromise = (async () => {
     try {
+      const legacyRefreshToken = takeLegacyRefreshToken();
       const res = await fetch(`${API_BASE}/auth/refresh`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refreshToken }),
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', ...AUTH_TRANSPORT_HEADERS },
+        body: JSON.stringify(legacyRefreshToken ? { refreshToken: legacyRefreshToken } : {}),
       });
       const json = await res.json().catch(() => null);
       if (!res.ok || !json?.success || !json?.data?.accessToken) {
-        localStorage.removeItem('ogl_access_token');
-        localStorage.removeItem('ogl_refresh_token');
+        setAccessToken(null);
         return null;
       }
-      localStorage.setItem('ogl_access_token', json.data.accessToken);
-      if (json.data.refreshToken) {
-        localStorage.setItem('ogl_refresh_token', json.data.refreshToken);
-      }
+      setAccessToken(json.data.accessToken);
       return json.data.accessToken as string;
     } catch {
       return null;
@@ -61,16 +68,26 @@ async function tryRotateRefreshToken(): Promise<string | null> {
   return activeRefreshPromise;
 }
 
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Delay before retrying a throttled read: honour Retry-After (max 8 s) plus jitter. */
+function retryDelayMs(res: Response, attempt: number): number {
+  const header = Number(res.headers.get('Retry-After'));
+  const baseSeconds = Number.isFinite(header) && header > 0 ? header : 1 + attempt;
+  return Math.min(baseSeconds, 8) * 1000 + Math.floor(Math.random() * 400);
+}
+
 export async function apiFetch<T = any>(
   endpoint: string,
   options: RequestInit = {}
 ): Promise<T> {
   const executeRequest = async (overrideToken?: string | null) => {
-    const token = overrideToken ?? localStorage.getItem('ogl_access_token');
+    const token = overrideToken ?? getAccessToken();
     const activeOrgId = localStorage.getItem('ogl_active_org_id');
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
+      ...AUTH_TRANSPORT_HEADERS,
       ...(options.headers as Record<string, string>),
     };
 
@@ -79,6 +96,8 @@ export async function apiFetch<T = any>(
 
     return fetch(`${API_BASE}${endpoint}`, {
       ...options,
+      // Needed so login/logout can set/clear the HttpOnly refresh cookie (path-scoped to /api/v1/auth).
+      credentials: 'include',
       headers,
     });
   };
@@ -90,12 +109,20 @@ export async function apiFetch<T = any>(
       res.status === 401 &&
       !endpoint.startsWith('/auth/login') &&
       !endpoint.startsWith('/auth/refresh') &&
-      localStorage.getItem('ogl_refresh_token')
+      !endpoint.startsWith('/auth/register')
     ) {
       const newAccessToken = await tryRotateRefreshToken();
       if (newAccessToken) {
         res = await executeRequest(newAccessToken);
       }
+    }
+
+    // Throttled (429): safe idempotent reads back off for the server-advised Retry-After
+    // (capped, with jitter) and retry up to twice. Writes are never auto-retried.
+    const method = (options.method || 'GET').toUpperCase();
+    for (let attempt = 0; res.status === 429 && (method === 'GET' || method === 'HEAD') && attempt < 2; attempt++) {
+      await sleep(retryDelayMs(res, attempt));
+      res = await executeRequest();
     }
   } catch (networkErr) {
     throw new Error(formatErrorMessage(networkErr));

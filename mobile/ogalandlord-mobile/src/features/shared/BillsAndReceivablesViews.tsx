@@ -3,7 +3,6 @@ import {
   ActivityIndicator,
   Animated,
   Easing,
-  Modal,
   ScrollView,
   StyleSheet,
   Text,
@@ -13,7 +12,7 @@ import {
 } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
-import { COLORS, formatNaira, formatShortDate } from '../../theme/colors';
+import { COLORS, FLAT_GLOSS, formatNaira, formatShortDate, useResponsiveLayout } from '../../theme/colors';
 import {
   appendMobileFileToFormData,
   mobileApiFetch,
@@ -23,11 +22,19 @@ import {
 import { openExternalUrlSafely } from '../../components/CommonUI';
 import { usePreferences } from '../../i18n/translations';
 import {
+  AppIcon,
+  DangerButton,
   EmptyStateCard,
+  FormField,
+  MobileSubScreenHeader,
+  PickerModalField,
   PrimaryButton,
   ReadAloudButton,
+  SearchInputField,
   SecondaryButton,
+  SegmentedTabBar,
   StatusBadge,
+  TertiaryButton,
 } from '../../design-system/DesignSystem';
 
 export interface MobileBillDto {
@@ -858,10 +865,21 @@ const MOBILE_BILL_PRESETS = [
 
 export const LandlordReceivablesMobileView: React.FC<{
   organisationId: string | null;
+  tenancies?: any[];
+  embeddedInPaymentsView?: boolean;
+  openScheduleSignal?: number;
   onOpenChatWithTenant: (tenancyId: string) => void;
-}> = ({ organisationId, onOpenChatWithTenant }) => {
+}> = ({
+  organisationId,
+  tenancies = [],
+  embeddedInPaymentsView = false,
+  openScheduleSignal = 0,
+  onOpenChatWithTenant,
+}) => {
   const { fs } = usePreferences();
+  const { isUltraNarrow } = useResponsiveLayout();
   const [data, setData] = useState<MobileLandlordReceivablesData | null>(null);
+  const [fallbackTenancies, setFallbackTenancies] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [filter, setFilter] = useState<'actionable' | 'overdue' | 'pending' | 'all'>('actionable');
   const [search, setSearch] = useState('');
@@ -912,9 +930,39 @@ export const LandlordReceivablesMobileView: React.FC<{
 
   useEffect(() => {
     loadReceivables();
+    if (organisationId && tenancies.length === 0) {
+      mobileApiFetch<any[]>('/tenancies', { organisationId })
+        .then((list) => setFallbackTenancies(Array.isArray(list) ? list : []))
+        .catch(() => {});
+    }
   }, [organisationId]);
 
   const groups = data?.tenantGroups || [];
+
+  const availableTenancyOptions = useMemo(() => {
+    if (groups.length > 0) {
+      return groups.map((g) => ({
+        value: g.tenancyId,
+        label: `${g.tenantName} — ${g.propertyName} (${g.unitNumber})`,
+      }));
+    }
+    const source = tenancies.length > 0 ? tenancies : fallbackTenancies;
+    return source
+      .filter((t: any) => t.isOngoing !== false)
+      .map((t: any) => ({
+        value: t.id,
+        label: `${t.tenantName || 'Tenant'} — ${t.propertyName || 'Property'} (${t.unitNumber || 'Unit'})`,
+      }));
+  }, [groups, tenancies, fallbackTenancies]);
+
+  useEffect(() => {
+    if (openScheduleSignal > 0) {
+      if (!schedTenancyId && availableTenancyOptions[0]) {
+        setSchedTenancyId(availableTenancyOptions[0].value);
+      }
+      setScheduleOpen(true);
+    }
+  }, [openScheduleSignal]);
 
   const filteredGroups = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -1033,33 +1081,244 @@ export const LandlordReceivablesMobileView: React.FC<{
     }
   };
 
+  if (confirmTarget) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title={
+            confirmTarget.status === 'PendingConfirmation'
+              ? 'Confirm Tenant Payment'
+              : 'Mark Bill as Paid'
+          }
+          subtitle={`${confirmTarget.tenantName} (${confirmTarget.unitNumber}) — ${confirmTarget.title} (${formatNaira(confirmTarget.amount || 0)})`}
+          backLabel="Back to Receivables"
+          onBack={() => setConfirmTarget(null)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <FormField
+            label="Confirmation Note (Optional)"
+            value={confirmNote}
+            onChangeText={setConfirmNote}
+            placeholder="Optional confirmation note for tenant"
+          />
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <SecondaryButton
+              label="Cancel"
+              onPress={() => setConfirmTarget(null)}
+              style={{ flex: 1 }}
+            />
+            <PrimaryButton
+              icon="check"
+              label="Confirm Paid"
+              loading={confirmBusy}
+              onPress={handleConfirmOrInitiatePaid}
+              style={{ flex: 1 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
+  if (disputeTarget) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title="Dispute Payment & Send Comment"
+          subtitle={`Comment will be sent to ${disputeTarget.tenantName} via Direct Chat and Email.`}
+          backLabel="Back to Receivables"
+          onBack={() => setDisputeTarget(null)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <FormField
+            label="Dispute Reason"
+            value={disputeComment}
+            onChangeText={setDisputeComment}
+            placeholder="Write clear dispute reason (e.g. unclear receipt or short transfer amount)…"
+            multiline
+          />
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <SecondaryButton
+              label="Cancel"
+              onPress={() => setDisputeTarget(null)}
+              style={{ flex: 1 }}
+            />
+            <DangerButton
+              solid
+              icon="message-square"
+              label="Send Dispute"
+              loading={disputeBusy}
+              disabled={!disputeComment.trim()}
+              onPress={handleSendDispute}
+              style={{ flex: 1 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
+  if (scheduleOpen) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title="Add / Schedule Service Bill"
+          subtitle="Schedule a recurring or one-off service bill for a running tenant"
+          backLabel="Back to Receivables"
+          onBack={() => setScheduleOpen(false)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          {availableTenancyOptions.length === 0 ? (
+            <View style={{ gap: 12 }}>
+              <Text style={{ fontSize: fs(13), color: COLORS.slate, lineHeight: 19 }}>
+                No active ongoing tenancies were found in this portfolio yet. Allocate a tenant to an apartment first, then schedule recurring or one-off service bills here.
+              </Text>
+              <SecondaryButton label="Back" onPress={() => setScheduleOpen(false)} />
+            </View>
+          ) : (
+            <>
+              <PickerModalField
+                label="Tenant & Apartment"
+                value={schedTenancyId}
+                options={availableTenancyOptions}
+                searchable
+                onSelect={setSchedTenancyId}
+              />
+
+              <View style={{ gap: 5 }}>
+                <Text style={{ fontSize: fs(12), fontWeight: '600', color: COLORS.charcoal }}>
+                  Common Presets
+                </Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  {MOBILE_BILL_PRESETS.map((p) => (
+                    <TouchableOpacity
+                      key={p.title}
+                      onPress={() => {
+                        setSchedTitle(p.title);
+                        setSchedCategory(p.category);
+                      }}
+                      style={[
+                        styles.miniActionPill,
+                        schedTitle === p.title && {
+                          backgroundColor: COLORS.softMint,
+                          borderColor: COLORS.emerald,
+                        },
+                      ]}
+                    >
+                      <Text style={{ fontSize: fs(11.5), fontWeight: '600', color: COLORS.forest }}>
+                        {p.title}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </View>
+
+              <FormField
+                label="Service Bill Title"
+                value={schedTitle}
+                onChangeText={setSchedTitle}
+                placeholder="e.g. Estate Security & Gate Levy"
+              />
+
+              <View style={{ flexDirection: isUltraNarrow ? 'column' : 'row', gap: 8 }}>
+                <View style={{ flex: isUltraNarrow ? undefined : 1 }}>
+                  <FormField
+                    label="Amount (₦)"
+                    value={schedAmount}
+                    onChangeText={setSchedAmount}
+                    keyboardType="numeric"
+                    placeholder="45000"
+                  />
+                </View>
+                <View style={{ flex: isUltraNarrow ? undefined : 1 }}>
+                  <FormField
+                    label="Due Date (YYYY-MM-DD)"
+                    value={schedDueDate}
+                    onChangeText={setSchedDueDate}
+                    placeholder="2026-12-05"
+                  />
+                </View>
+              </View>
+
+              <View style={{ gap: 5 }}>
+                <Text style={{ fontSize: fs(12), fontWeight: '600', color: COLORS.charcoal }}>
+                  Billing Cycle
+                </Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  {['Monthly', 'Quarterly', 'Annual', 'OneOff'].map((cy) => (
+                    <TouchableOpacity
+                      key={cy}
+                      onPress={() => setSchedCycle(cy)}
+                      style={[
+                        styles.miniActionPill,
+                        { minWidth: isUltraNarrow ? '46%' : 74, alignItems: 'center', flexGrow: 1 },
+                        schedCycle === cy && {
+                          backgroundColor: COLORS.forest,
+                          borderColor: COLORS.forest,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: fs(11.5),
+                          fontWeight: '700',
+                          color: schedCycle === cy ? COLORS.white : COLORS.charcoal,
+                        }}
+                      >
+                        {cy}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </View>
+
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
+                <SecondaryButton
+                  label="Cancel"
+                  onPress={() => setScheduleOpen(false)}
+                  style={{ flex: 1, minWidth: 110 }}
+                />
+                <PrimaryButton
+                  icon="plus"
+                  label="Save Bill"
+                  loading={schedBusy}
+                  onPress={handleCreateServiceBill}
+                  style={{ flex: 1, minWidth: 120 }}
+                />
+              </View>
+            </>
+          )}
+        </View>
+      </View>
+    );
+  }
+
   return (
     <View style={{ gap: 14 }}>
-      {/* Header Row */}
-      <View style={styles.rowBetween}>
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text
-            style={[styles.screenTitle, { fontSize: fs(17.5) }]}
-            numberOfLines={1}
-            adjustsFontSizeToFit
-          >
-            Receivables (≤ 10 Days)
-          </Text>
-          <Text style={{ fontSize: fs(12), color: COLORS.slate }} numberOfLines={2}>
-            Service bills grouped per tenant · Confirm receipts or mark Paid
-          </Text>
-        </View>
-        {groups.length > 0 ? (
-          <SecondaryButton
-            icon="＋"
+      {/* Standalone Header Row (shown when opened directly from More -> Receivables) */}
+      {!embeddedInPaymentsView ? (
+        <View style={{ gap: 10 }}>
+          <View style={{ minWidth: 0 }}>
+            <Text style={[styles.screenTitle, { fontSize: fs(17.5) }]}>
+              Upcoming Receivables
+            </Text>
+            <Text style={{ fontSize: fs(12), color: COLORS.slate, marginTop: 2 }}>
+              Service bills grouped per tenant · Confirm receipts or mark Paid.
+            </Text>
+          </View>
+          <PrimaryButton
+            icon="plus"
             label="Add Bill"
             onPress={() => {
-              setSchedTenancyId(groups[0]?.tenancyId || '');
+              if (!schedTenancyId && availableTenancyOptions[0]) {
+                setSchedTenancyId(availableTenancyOptions[0].value);
+              }
               setScheduleOpen(true);
             }}
+            style={{ alignSelf: isUltraNarrow ? 'stretch' : 'flex-start' }}
           />
-        ) : null}
-      </View>
+        </View>
+      ) : null}
 
       {feedback ? (
         <View
@@ -1079,127 +1338,125 @@ export const LandlordReceivablesMobileView: React.FC<{
             {feedback.text}
           </Text>
           <TouchableOpacity onPress={() => setFeedback(null)} style={{ padding: 4 }}>
-            <Text style={{ fontWeight: '900', color: COLORS.charcoal }}>✕</Text>
+            <AppIcon name="x" size={15} color={COLORS.charcoal} />
           </TouchableOpacity>
         </View>
       ) : null}
 
-      {/* 2x2 Summary KPI Grid */}
-      <View style={styles.kpiGrid2x2}>
-        <View style={styles.kpiBox}>
-          <Text style={styles.kpiMicroLabel} numberOfLines={1}>
-            DUE ≤ 10D &amp; OVERDUE
+      {/* E. Receivables Section & Unified Hairline Financial Summary Panel */}
+      <View style={styles.ledgerPanel}>
+        <View style={styles.ledgerPanelHeader}>
+          <Text style={{ fontSize: fs(14), fontWeight: '700', color: COLORS.charcoal }}>
+            Receivables (≤ 10 Days)
           </Text>
-          <Text
-            style={[styles.kpiBigVal, { fontSize: fs(16), color: COLORS.forest }]}
-            numberOfLines={1}
-            adjustsFontSizeToFit
-          >
-            {formatNaira(data?.totalReceivableNext10DaysOrOverdue ?? 0)}
+          <Text style={{ fontSize: fs(11.5), color: COLORS.slate, marginTop: 2 }}>
+            Service bills grouped per tenant · Confirm receipts or mark Paid.
           </Text>
         </View>
 
-        <View
-          style={[
-            styles.kpiBox,
-            (data?.overdueCount ?? 0) > 0 && {
-              backgroundColor: '#FFF5F5',
-              borderColor: '#FECACA',
-            },
-          ]}
-        >
-          <Text style={[styles.kpiMicroLabel, { color: COLORS.error }]} numberOfLines={1}>
-            OVERDUE BILLS
-          </Text>
-          <Text
-            style={[styles.kpiBigVal, { fontSize: fs(16), color: COLORS.error }]}
-            numberOfLines={1}
-            adjustsFontSizeToFit
+        <View style={styles.ledgerMetricsGrid}>
+          <View
+            style={[
+              styles.ledgerMetricCell,
+              isUltraNarrow ? styles.ledgerMetricFull : styles.ledgerMetricHalf,
+              !isUltraNarrow && styles.ledgerBorderRight,
+              styles.ledgerBorderBottom,
+            ]}
           >
-            {data?.overdueCount ?? 0} ({formatNaira(data?.overdueAmount ?? 0)})
-          </Text>
-        </View>
+            <Text style={styles.kpiMicroLabel}>DUE ≤ 10D &amp; OVERDUE</Text>
+            <Text style={[styles.kpiBigVal, { fontSize: fs(16), color: COLORS.forest }]}>
+              {formatNaira(data?.totalReceivableNext10DaysOrOverdue ?? 0)}
+            </Text>
+          </View>
 
-        <View
-          style={[
-            styles.kpiBox,
-            (data?.pendingConfirmationCount ?? 0) > 0 && {
-              backgroundColor: COLORS.softMint,
-              borderColor: COLORS.emerald,
-            },
-          ]}
-        >
-          <Text style={[styles.kpiMicroLabel, { color: COLORS.deepGreen }]} numberOfLines={1}>
-            RECEIPTS TO CONFIRM
-          </Text>
-          <Text
-            style={[styles.kpiBigVal, { fontSize: fs(16), color: COLORS.deepGreen }]}
-            numberOfLines={1}
-            adjustsFontSizeToFit
+          <View
+            style={[
+              styles.ledgerMetricCell,
+              isUltraNarrow ? styles.ledgerMetricFull : styles.ledgerMetricHalf,
+              styles.ledgerBorderBottom,
+              (data?.overdueCount ?? 0) > 0 && { backgroundColor: '#FFF9F9' },
+            ]}
           >
-            {data?.pendingConfirmationCount ?? 0} Pending
-          </Text>
-        </View>
+            <Text style={[styles.kpiMicroLabel, { color: COLORS.error }]}>OVERDUE BILLS</Text>
+            <Text style={[styles.kpiBigVal, { fontSize: fs(15), color: COLORS.error }]}>
+              {data?.overdueCount ?? 0} · {formatNaira(data?.overdueAmount ?? 0)}
+            </Text>
+          </View>
 
-        <View style={styles.kpiBox}>
-          <Text style={styles.kpiMicroLabel} numberOfLines={1}>
-            DUE IN 10 DAYS
-          </Text>
-          <Text
-            style={[styles.kpiBigVal, { fontSize: fs(16), color: COLORS.charcoal }]}
-            numberOfLines={1}
-            adjustsFontSizeToFit
+          <View
+            style={[
+              styles.ledgerMetricCell,
+              isUltraNarrow ? styles.ledgerMetricFull : styles.ledgerMetricHalf,
+              !isUltraNarrow && styles.ledgerBorderRight,
+              isUltraNarrow && styles.ledgerBorderBottom,
+              (data?.pendingConfirmationCount ?? 0) > 0 && { backgroundColor: '#F3FAF6' },
+            ]}
           >
-            {data?.dueWithin10DaysCount ?? 0} Upcoming
-          </Text>
+            <Text style={[styles.kpiMicroLabel, { color: COLORS.deepGreen }]}>
+              RECEIPTS TO CONFIRM
+            </Text>
+            <Text style={[styles.kpiBigVal, { fontSize: fs(15), color: COLORS.deepGreen }]}>
+              {data?.pendingConfirmationCount ?? 0} Pending
+            </Text>
+          </View>
+
+          <View
+            style={[
+              styles.ledgerMetricCell,
+              isUltraNarrow ? styles.ledgerMetricFull : styles.ledgerMetricHalf,
+            ]}
+          >
+            <Text style={styles.kpiMicroLabel}>DUE IN 10 DAYS</Text>
+            <Text style={[styles.kpiBigVal, { fontSize: fs(15), color: COLORS.charcoal }]}>
+              {data?.dueWithin10DaysCount ?? 0} Upcoming
+            </Text>
+          </View>
         </View>
       </View>
 
-      {/* Filter Pills */}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
-        {[
-          ['actionable', 'Due ≤ 10d & Review'],
-          ['overdue', `Overdue (${data?.overdueCount ?? 0})`],
-          ['pending', `To Confirm (${data?.pendingConfirmationCount ?? 0})`],
-          ['all', `All Tenants (${groups.length})`],
-        ].map(([k, lbl]) => {
-          const active = filter === k;
-          return (
-            <TouchableOpacity
-              key={k}
-              onPress={() => setFilter(k as any)}
-              style={[styles.filterPill, active && styles.filterPillActive]}
-            >
-              <Text
-                style={[
-                  styles.filterPillText,
-                  { fontSize: fs(12) },
-                  active && { color: COLORS.white, fontWeight: '900' },
-                ]}
-                numberOfLines={1}
-              >
-                {lbl}
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
-      </ScrollView>
+      {/* F. Receivables Filters (Multi-row Wrapping Rectangular Controls — "To Confirm" Never Clipped) */}
+      <View style={{ gap: 5 }}>
+        <Text style={{ fontSize: fs(11.5), fontWeight: '600', color: COLORS.slate }}>
+          Filter Tenant Receivables
+        </Text>
+        <SegmentedTabBar
+          variant="chips"
+          activeKey={filter}
+          onSelect={(next) => setFilter(next)}
+          items={[
+            { key: 'actionable', label: 'Due ≤ 10d & Review' },
+            {
+              key: 'overdue',
+              label: 'Overdue',
+              count: data?.overdueCount ?? 0,
+              tone: (data?.overdueCount ?? 0) > 0 ? 'danger' : 'default',
+            },
+            {
+              key: 'pending',
+              label: 'To Confirm',
+              count: data?.pendingConfirmationCount ?? 0,
+            },
+            { key: 'all', label: 'All Tenants', count: groups.length },
+          ]}
+        />
+      </View>
 
-      <TextInput
+      {/* G. Full-Width Labelled Search Input */}
+      <SearchInputField
+        label="Search Tenant or Apartment"
         value={search}
         onChangeText={setSearch}
-        placeholder="Search tenant name or apartment…"
-        placeholderTextColor={COLORS.slate}
-        style={[styles.textInput, { fontSize: fs(13) }]}
+        placeholder="Search by tenant name, property or unit…"
       />
 
+      {/* H. Tenant Financial Records */}
       {loading ? (
         <ActivityIndicator size="large" color={COLORS.emerald} style={{ marginVertical: 16 }} />
       ) : filteredGroups.length === 0 ? (
         <EmptyStateCard
-          icon="✓"
+          icon="check"
           title="No Tenant Bills in This Filter"
-          message='Tap "All Tenants" above to view every running tenant’s complete bill history or schedule a new bill.'
+          message='Select "All Tenants" above to inspect complete tenant bill histories, or tap "Add Bill" to schedule a service charge.'
         />
       ) : (
         filteredGroups.map((group) => {
@@ -1211,17 +1468,16 @@ export const LandlordReceivablesMobileView: React.FC<{
               key={group.tenancyId}
               style={[
                 styles.tenantGroupCard,
-                group.overdueCount > 0 && { borderColor: '#FCA5A5', borderWidth: 2 },
+                group.overdueCount > 0 && { borderColor: '#E5B8B8' },
                 group.overdueCount === 0 &&
                   group.pendingConfirmationCount > 0 && {
-                    borderColor: COLORS.emerald,
-                    borderWidth: 2,
+                    borderColor: '#9ED7BA',
                   },
               ]}
             >
               {/* Tenant Group Header */}
               <View style={styles.tenantGroupHeader}>
-                <View style={styles.rowBetweenStart}>
+                <View style={[styles.rowBetweenStart, { flexWrap: 'wrap' }]}>
                   <View style={styles.avatarCircle}>
                     <Text style={styles.avatarText}>
                       {(group.tenantName || 'T')
@@ -1231,71 +1487,68 @@ export const LandlordReceivablesMobileView: React.FC<{
                         .join('')}
                     </Text>
                   </View>
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text
-                      style={{ fontSize: fs(15.5), fontWeight: '900', color: COLORS.charcoal }}
-                      numberOfLines={1}
-                    >
+                  <View style={{ flex: 1, minWidth: 160 }}>
+                    <Text style={{ fontSize: fs(14.5), fontWeight: '700', color: COLORS.charcoal }}>
                       {group.tenantName}
                     </Text>
-                    <Text
-                      style={{ fontSize: fs(12), fontWeight: '700', color: COLORS.deepGreen }}
-                      numberOfLines={1}
-                    >
+                    <Text style={{ fontSize: fs(12), fontWeight: '600', color: COLORS.deepGreen }}>
                       {group.propertyName} — {group.unitNumber}
                     </Text>
-                    <Text style={{ fontSize: fs(11.5), color: COLORS.slate }} numberOfLines={1}>
-                      Due ≤ 10d / Overdue: {formatNaira(group.dueIn10DaysOrOverdueTotal)}
-                    </Text>
+                  </View>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    {group.overdueCount > 0 ? (
+                      <StatusBadge label={`${group.overdueCount} Overdue`} tone="danger" />
+                    ) : null}
+                    {group.pendingConfirmationCount > 0 ? (
+                      <StatusBadge
+                        label={`${group.pendingConfirmationCount} Receipt Ready`}
+                        tone="success"
+                      />
+                    ) : null}
                   </View>
                 </View>
 
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
-                  {group.overdueCount > 0 ? (
-                    <StatusBadge label={`⚠ ${group.overdueCount} Overdue`} tone="danger" />
-                  ) : null}
-                  {group.pendingConfirmationCount > 0 ? (
-                    <StatusBadge
-                      label={`📄 ${group.pendingConfirmationCount} Receipt(s)`}
-                      tone="success"
+                <View style={styles.tenantGroupMetaBar}>
+                  <Text style={{ fontSize: fs(11.5), color: COLORS.slate, fontWeight: '600' }}>
+                    Due ≤ 10d / Overdue:{' '}
+                    <Text style={{ color: COLORS.charcoal, fontWeight: '700' }}>
+                      {formatNaira(group.dueIn10DaysOrOverdueTotal)}
+                    </Text>
+                  </Text>
+
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
+                    <TertiaryButton
+                      label={
+                        showAll
+                          ? `Showing All (${group.totalBillsCount})`
+                          : `View All Bills (${group.totalBillsCount})`
+                      }
+                      onPress={() =>
+                        setShowAllByTenancy((prev) => ({
+                          ...prev,
+                          [group.tenancyId]: !prev[group.tenancyId],
+                        }))
+                      }
                     />
-                  ) : null}
-
-                  <TouchableOpacity
-                    onPress={() =>
-                      setShowAllByTenancy((prev) => ({
-                        ...prev,
-                        [group.tenancyId]: !prev[group.tenancyId],
-                      }))
-                    }
-                    style={styles.miniActionPill}
-                  >
-                    <Text style={{ fontSize: fs(11.5), fontWeight: '800', color: COLORS.forest }}>
-                      {showAll
-                        ? `Showing All (${group.totalBillsCount})`
-                        : `View All Bills (${group.totalBillsCount})`}
-                    </Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    onPress={() => onOpenChatWithTenant(group.tenancyId)}
-                    style={styles.miniActionPill}
-                  >
-                    <Text style={{ fontSize: fs(11.5), fontWeight: '800', color: COLORS.forest }}>
-                      💬 Chat
-                    </Text>
-                  </TouchableOpacity>
+                    <TertiaryButton
+                      icon="message-square"
+                      label="Chat"
+                      onPress={() => onOpenChatWithTenant(group.tenancyId)}
+                    />
+                  </View>
                 </View>
               </View>
 
-              {/* Bills inside Tenant Group */}
-              <View style={{ padding: 12, gap: 10 }}>
+              {/* Bills inside Tenant Group (Hairline-Divided Rows, Zero Nested Bubble Clutter) */}
+              <View>
                 {bills.length === 0 ? (
-                  <Text style={{ fontSize: fs(12.5), color: COLORS.slate, textAlign: 'center' }}>
-                    No bills due in ≤ 10 days for {group.tenantName}. Tap “View All Bills” to inspect paid or future bills.
-                  </Text>
+                  <View style={{ padding: 14 }}>
+                    <Text style={{ fontSize: fs(12.5), color: COLORS.slate }}>
+                      No bills due in ≤ 10 days for {group.tenantName}. Select “View All Bills” to inspect paid or future bills.
+                    </Text>
+                  </View>
                 ) : (
-                  bills.map((bill) => {
+                  bills.map((bill, bIdx) => {
                     const isPaid = bill.status === 'Paid';
                     const isPending = bill.status === 'PendingConfirmation';
                     const isDisputed = bill.status === 'Disputed';
@@ -1305,103 +1558,98 @@ export const LandlordReceivablesMobileView: React.FC<{
                         key={bill.id}
                         style={[
                           styles.innerBillItem,
-                          isPending && { backgroundColor: '#F2FBF6', borderColor: COLORS.emerald },
-                          bill.isOverdue && !isPaid && { backgroundColor: '#FFF8F8', borderColor: '#FCA5A5' },
+                          bIdx > 0 && { borderTopWidth: 1, borderTopColor: COLORS.divider },
+                          isPending && { backgroundColor: '#F7FCF9' },
+                          bill.isOverdue && !isPaid && { backgroundColor: '#FFFDFD' },
                         ]}
                       >
-                        <View style={styles.rowBetween}>
-                          <View style={{ flex: 1, minWidth: 0, paddingRight: 6 }}>
+                        <View style={[styles.rowBetween, { alignItems: 'flex-start', flexWrap: 'wrap' }]}>
+                          <View style={{ flex: 1, minWidth: 150, gap: 4 }}>
                             {isPaid ? (
                               <StatusBadge
                                 label={
                                   bill.paidInitiatedByLandlord
-                                    ? '✓ Paid (By Landlord)'
-                                    : '✓ Confirmed Paid'
+                                    ? 'Paid (By Landlord)'
+                                    : 'Confirmed Paid'
                                 }
                                 tone="success"
                               />
                             ) : isPending ? (
-                              <StatusBadge label="📄 Receipt Uploaded — Review" tone="info" />
+                              <StatusBadge label="Receipt Uploaded · Review" tone="info" />
                             ) : isDisputed ? (
-                              <StatusBadge label="❗ Disputed" tone="danger" />
+                              <StatusBadge label="Disputed" tone="danger" />
                             ) : bill.isOverdue ? (
                               <StatusBadge
-                                label={`⚠ OVERDUE (${bill.daysOverdue}d late)`}
+                                label={`Overdue · ${bill.daysOverdue}d Late`}
                                 tone="danger"
                               />
                             ) : (
                               <StatusBadge
                                 label={
                                   bill.daysUntilDue <= 0
-                                    ? '⏰ Due Today'
-                                    : `⏰ Due in ${bill.daysUntilDue}d`
+                                    ? 'Due Today'
+                                    : `Due in ${bill.daysUntilDue}d`
                                 }
                                 tone="warning"
                               />
                             )}
+                            <Text style={{ fontSize: fs(13.5), fontWeight: '700', color: COLORS.charcoal }}>
+                              {bill.title}
+                            </Text>
+                            <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
+                              Due {formatShortDate(bill.dueDateUtc)} · {bill.billingCycle}
+                              {bill.tenantPaymentNote ? ` · Note: "${bill.tenantPaymentNote}"` : ''}
+                            </Text>
                           </View>
 
                           <Text
-                            style={{ fontSize: fs(15.5), fontWeight: '900', color: COLORS.forest }}
-                            numberOfLines={1}
-                            adjustsFontSizeToFit
+                            style={{
+                              fontSize: fs(15),
+                              fontWeight: '800',
+                              color: bill.isOverdue && !isPaid ? COLORS.error : COLORS.forest,
+                            }}
                           >
                             {formatNaira(bill.amount)}
                           </Text>
                         </View>
 
-                        <Text style={{ fontSize: fs(14), fontWeight: '900', color: COLORS.charcoal }}>
-                          {bill.title}
-                        </Text>
-                        <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
-                          Due {formatShortDate(bill.dueDateUtc)} · {bill.billingCycle}
-                          {bill.tenantPaymentNote ? ` · Note: "${bill.tenantPaymentNote}"` : ''}
-                        </Text>
-
                         {bill.disputeComment ? (
-                          <Text style={{ fontSize: fs(12), color: COLORS.error, fontWeight: '700' }}>
+                          <Text style={{ fontSize: fs(12), color: COLORS.error, fontWeight: '600' }}>
                             Dispute sent: “{bill.disputeComment}”
                           </Text>
                         ) : null}
 
                         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
+                          {!isPaid ? (
+                            <PrimaryButton
+                              icon="check"
+                              label={isPending ? 'Confirm Paid' : 'Mark as Paid'}
+                              onPress={() => {
+                                setConfirmNote('');
+                                setConfirmTarget(bill);
+                              }}
+                              style={{ flexGrow: isUltraNarrow ? 1 : 0, minHeight: 36, paddingVertical: 7 }}
+                            />
+                          ) : null}
+
                           {bill.receiptFileName ? (
-                            <TouchableOpacity
+                            <SecondaryButton
+                              icon="file-text"
+                              label="View Receipt"
                               onPress={() => handleViewReceipt(bill)}
-                              style={styles.actionChipOutline}
-                            >
-                              <Text style={{ fontSize: fs(12), fontWeight: '800', color: COLORS.forest }}>
-                                📄 Receipt
-                              </Text>
-                            </TouchableOpacity>
+                              style={{ minHeight: 36, paddingVertical: 7 }}
+                            />
                           ) : null}
 
                           {!isPaid ? (
-                            <>
-                              <TouchableOpacity
-                                onPress={() => {
-                                  setConfirmNote('');
-                                  setConfirmTarget(bill);
-                                }}
-                                style={styles.actionChipPrimary}
-                              >
-                                <Text style={{ fontSize: fs(12), fontWeight: '900', color: COLORS.white }}>
-                                  {isPending ? '✓ Confirm Paid' : '✓ Mark as Paid'}
-                                </Text>
-                              </TouchableOpacity>
-
-                              <TouchableOpacity
-                                onPress={() => {
-                                  setDisputeComment(bill.disputeComment || '');
-                                  setDisputeTarget(bill);
-                                }}
-                                style={styles.actionChipDanger}
-                              >
-                                <Text style={{ fontSize: fs(12), fontWeight: '900', color: COLORS.error }}>
-                                  ⚠ Dispute
-                                </Text>
-                              </TouchableOpacity>
-                            </>
+                            <DangerButton
+                              label="Dispute"
+                              onPress={() => {
+                                setDisputeComment(bill.disputeComment || '');
+                                setDisputeTarget(bill);
+                              }}
+                              style={{ minHeight: 36, paddingVertical: 7 }}
+                            />
                           ) : null}
                         </View>
                       </View>
@@ -1413,230 +1661,6 @@ export const LandlordReceivablesMobileView: React.FC<{
           );
         })
       )}
-
-      {/* MODAL 1: CONFIRM OR MARK AS PAID */}
-      <Modal
-        visible={Boolean(confirmTarget)}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setConfirmTarget(null)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <Text style={{ fontSize: fs(16.5), fontWeight: '900', color: COLORS.forest }}>
-              {confirmTarget?.status === 'PendingConfirmation'
-                ? 'Confirm Tenant Payment'
-                : 'Mark Bill as Paid'}
-            </Text>
-            <Text style={{ fontSize: fs(13), color: COLORS.charcoal }}>
-              {confirmTarget?.tenantName} ({confirmTarget?.unitNumber}) —{' '}
-              {confirmTarget?.title} ({formatNaira(confirmTarget?.amount || 0)})
-            </Text>
-            <TextInput
-              value={confirmNote}
-              onChangeText={setConfirmNote}
-              placeholder="Optional confirmation note for tenant"
-              placeholderTextColor={COLORS.slate}
-              style={[styles.textInput, { fontSize: fs(13) }]}
-            />
-            <View style={{ flexDirection: 'row', gap: 10 }}>
-              <SecondaryButton
-                label="Cancel"
-                onPress={() => setConfirmTarget(null)}
-                style={{ flex: 1 }}
-              />
-              <PrimaryButton
-                icon="✓"
-                label="Confirm Paid"
-                loading={confirmBusy}
-                onPress={handleConfirmOrInitiatePaid}
-                style={{ flex: 1 }}
-              />
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* MODAL 2: DISPUTE & NOTIFY TENANT VIA CHAT + EMAIL */}
-      <Modal
-        visible={Boolean(disputeTarget)}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setDisputeTarget(null)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <Text style={{ fontSize: fs(16.5), fontWeight: '900', color: COLORS.error }}>
-              Dispute Payment &amp; Send Comment
-            </Text>
-            <Text style={{ fontSize: fs(12.5), color: COLORS.slate, lineHeight: fs(18) }}>
-              Your comment will be sent to {disputeTarget?.tenantName} via Direct Chat and Email, and the bill will blink again until resolved.
-            </Text>
-            <TextInput
-              multiline
-              value={disputeComment}
-              onChangeText={setDisputeComment}
-              placeholder="Write clear dispute reason (e.g. unclear receipt or short transfer amount)…"
-              placeholderTextColor={COLORS.slate}
-              style={[styles.textInput, { minHeight: 92, textAlignVertical: 'top', fontSize: fs(13) }]}
-            />
-            <View style={{ flexDirection: 'row', gap: 10 }}>
-              <SecondaryButton
-                label="Cancel"
-                onPress={() => setDisputeTarget(null)}
-                style={{ flex: 1 }}
-              />
-              <PrimaryButton
-                icon="💬"
-                label="Send Dispute"
-                loading={disputeBusy}
-                disabled={!disputeComment.trim()}
-                onPress={handleSendDispute}
-                style={{ flex: 1, backgroundColor: COLORS.error }}
-              />
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* MODAL 3: SCHEDULE NEW SERVICE BILL */}
-      <Modal
-        visible={scheduleOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setScheduleOpen(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: 'flex-end' }}>
-            <View style={styles.modalCard}>
-              <Text style={{ fontSize: fs(16.5), fontWeight: '900', color: COLORS.forest }}>
-                Schedule Service Bill
-              </Text>
-
-              <Text style={{ fontSize: fs(12), fontWeight: '800', color: COLORS.charcoal }}>
-                Select Tenant:
-              </Text>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
-                {groups.map((g) => {
-                  const active = schedTenancyId === g.tenancyId;
-                  return (
-                    <TouchableOpacity
-                      key={g.tenancyId}
-                      onPress={() => setSchedTenancyId(g.tenancyId)}
-                      style={[styles.filterPill, active && styles.filterPillActive]}
-                    >
-                      <Text
-                        style={[
-                          styles.filterPillText,
-                          { fontSize: fs(12) },
-                          active && { color: COLORS.white, fontWeight: '800' },
-                        ]}
-                      >
-                        {g.tenantName} ({g.unitNumber})
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
-
-              <Text style={{ fontSize: fs(12), fontWeight: '800', color: COLORS.charcoal }}>
-                Quick Presets:
-              </Text>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                {MOBILE_BILL_PRESETS.map((p) => (
-                  <TouchableOpacity
-                    key={p.title}
-                    onPress={() => {
-                      setSchedTitle(p.title);
-                      setSchedCategory(p.category);
-                    }}
-                    style={[
-                      styles.miniActionPill,
-                      schedTitle === p.title && {
-                        backgroundColor: COLORS.softMint,
-                        borderColor: COLORS.emerald,
-                      },
-                    ]}
-                  >
-                    <Text style={{ fontSize: fs(11.5), fontWeight: '700', color: COLORS.forest }}>
-                      {p.title}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-
-              <TextInput
-                value={schedTitle}
-                onChangeText={setSchedTitle}
-                placeholder="Bill Title"
-                placeholderTextColor={COLORS.slate}
-                style={[styles.textInput, { fontSize: fs(13) }]}
-              />
-
-              <View style={{ flexDirection: 'row', gap: 8 }}>
-                <TextInput
-                  value={schedAmount}
-                  onChangeText={setSchedAmount}
-                  keyboardType="numeric"
-                  placeholder="Amount (₦)"
-                  placeholderTextColor={COLORS.slate}
-                  style={[styles.textInput, { flex: 1, fontSize: fs(13) }]}
-                />
-                <TextInput
-                  value={schedDueDate}
-                  onChangeText={setSchedDueDate}
-                  placeholder="YYYY-MM-DD"
-                  placeholderTextColor={COLORS.slate}
-                  style={[styles.textInput, { flex: 1, fontSize: fs(13) }]}
-                />
-              </View>
-
-              <View style={{ flexDirection: 'row', gap: 8 }}>
-                {['Monthly', 'Quarterly', 'Annual', 'OneOff'].map((cy) => (
-                  <TouchableOpacity
-                    key={cy}
-                    onPress={() => setSchedCycle(cy)}
-                    style={[
-                      styles.miniActionPill,
-                      { flex: 1, alignItems: 'center' },
-                      schedCycle === cy && {
-                        backgroundColor: COLORS.forest,
-                        borderColor: COLORS.forest,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        fontSize: fs(11),
-                        fontWeight: '800',
-                        color: schedCycle === cy ? COLORS.white : COLORS.charcoal,
-                      }}
-                      numberOfLines={1}
-                    >
-                      {cy}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-
-              <View style={{ flexDirection: 'row', gap: 10 }}>
-                <SecondaryButton
-                  label="Cancel"
-                  onPress={() => setScheduleOpen(false)}
-                  style={{ flex: 1 }}
-                />
-                <PrimaryButton
-                  icon="＋"
-                  label="Save Bill"
-                  loading={schedBusy}
-                  onPress={handleCreateServiceBill}
-                  style={{ flex: 1 }}
-                />
-              </View>
-            </View>
-          </ScrollView>
-        </View>
-      </Modal>
     </View>
   );
 };
@@ -1708,15 +1732,13 @@ const styles = StyleSheet.create({
   },
   stepChip: {
     flex: 1,
-    backgroundColor: COLORS.white,
-    borderRadius: 14,
     paddingVertical: 9,
     paddingHorizontal: 8,
-    borderWidth: 1,
-    borderColor: '#E2E7E4',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
+    ...FLAT_GLOSS.card,
+    borderRadius: 12,
   },
   stepCircle: {
     width: 22,
@@ -1734,20 +1756,23 @@ const styles = StyleSheet.create({
   segmentWrap: {
     flexDirection: 'row',
     backgroundColor: '#EAEFEA',
-    borderRadius: 15,
-    padding: 4,
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: '#D6E2DC',
+    padding: 3,
     gap: 4,
   },
   segmentBtn: {
     flex: 1,
-    minHeight: 42,
-    borderRadius: 12,
+    minHeight: 40,
+    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 8,
   },
   segmentBtnActive: {
-    backgroundColor: COLORS.forest,
+    ...FLAT_GLOSS.darkHero,
+    borderRadius: 10,
   },
   segmentText: {
     fontWeight: '800',
@@ -1757,22 +1782,17 @@ const styles = StyleSheet.create({
     color: COLORS.white,
   },
   selectAllBtn: {
-    minHeight: 44,
-    borderRadius: 14,
-    backgroundColor: COLORS.softMint,
-    borderWidth: 1,
-    borderColor: COLORS.emerald,
+    minHeight: 42,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 14,
+    ...FLAT_GLOSS.pillActive,
+    borderRadius: 12,
   },
   billCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 20,
     padding: 15,
-    borderWidth: 1.5,
-    borderColor: '#E2E7E4',
     gap: 10,
+    ...FLAT_GLOSS.card,
   },
   billCardSelected: {
     borderColor: COLORS.emerald,
@@ -1823,32 +1843,26 @@ const styles = StyleSheet.create({
     minHeight: 36,
     paddingHorizontal: 11,
     paddingVertical: 6,
-    borderRadius: 11,
-    backgroundColor: COLORS.white,
-    borderWidth: 1,
-    borderColor: '#D4DDD8',
     justifyContent: 'center',
+    ...FLAT_GLOSS.secondaryButton,
+    borderRadius: 10,
   },
   submitCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 22,
     padding: 16,
-    borderWidth: 2,
-    borderColor: COLORS.forest,
     gap: 12,
+    ...FLAT_GLOSS.card,
+    borderWidth: 1.5,
+    borderColor: COLORS.forest,
   },
   summaryRowBox: {
-    backgroundColor: COLORS.warmIvory,
-    borderRadius: 14,
     padding: 12,
-    borderWidth: 1,
-    borderColor: '#E2E7E4',
+    ...FLAT_GLOSS.subCard,
   },
   attachedReceiptCard: {
     backgroundColor: COLORS.softMint,
-    borderRadius: 14,
+    borderRadius: 12,
     padding: 12,
-    borderWidth: 1.5,
+    borderWidth: 1,
     borderColor: COLORS.emerald,
     flexDirection: 'row',
     alignItems: 'center',
@@ -1864,117 +1878,143 @@ const styles = StyleSheet.create({
   },
   textInput: {
     minHeight: 46,
-    borderRadius: 14,
-    backgroundColor: COLORS.white,
-    borderWidth: 1,
-    borderColor: '#D4DDD8',
     paddingHorizontal: 13,
     paddingVertical: 10,
     color: COLORS.charcoal,
+    ...FLAT_GLOSS.input,
+  },
+  ledgerPanel: {
+    ...FLAT_GLOSS.card,
+    overflow: 'hidden',
+  },
+  ledgerPanelHeader: {
+    backgroundColor: '#FAFBF9',
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.divider,
+  },
+  ledgerMetricsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    backgroundColor: COLORS.white,
+  },
+  ledgerMetricCell: {
+    paddingHorizontal: 13,
+    paddingVertical: 12,
+    gap: 3,
+  },
+  ledgerMetricHalf: {
+    width: '50%',
+  },
+  ledgerMetricFull: {
+    width: '100%',
+  },
+  ledgerBorderRight: {
+    borderRightWidth: 1,
+    borderRightColor: COLORS.divider,
+  },
+  ledgerBorderBottom: {
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.divider,
   },
   kpiGrid2x2: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 10,
+    gap: 8,
   },
   kpiBox: {
     width: '48%',
     flexGrow: 1,
-    backgroundColor: COLORS.white,
-    borderRadius: 18,
-    padding: 13,
-    borderWidth: 1,
-    borderColor: '#E2E7E4',
+    padding: 12,
     gap: 4,
+    ...FLAT_GLOSS.card,
   },
   kpiMicroLabel: {
     fontSize: 10.5,
-    fontWeight: '800',
+    fontWeight: '700',
     color: COLORS.slate,
     letterSpacing: 0.4,
   },
   kpiBigVal: {
-    fontWeight: '900',
+    fontWeight: '800',
   },
   filterPill: {
-    minHeight: 40,
-    paddingHorizontal: 14,
-    borderRadius: 13,
-    backgroundColor: COLORS.white,
-    borderWidth: 1,
-    borderColor: '#D8DFDC',
+    minHeight: 36,
+    paddingHorizontal: 12,
     alignItems: 'center',
     justifyContent: 'center',
+    ...FLAT_GLOSS.pill,
   },
   filterPillActive: {
-    backgroundColor: COLORS.forest,
-    borderColor: COLORS.forest,
+    ...FLAT_GLOSS.segmentSolidActive,
   },
   filterPillText: {
-    fontWeight: '700',
+    fontWeight: '600',
     color: COLORS.charcoal,
   },
   tenantGroupCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 22,
-    borderWidth: 1,
-    borderColor: '#E2E7E4',
+    ...FLAT_GLOSS.card,
     overflow: 'hidden',
   },
   tenantGroupHeader: {
     backgroundColor: '#FAFBF9',
-    padding: 14,
+    padding: 13,
     borderBottomWidth: 1,
-    borderBottomColor: '#E2E7E4',
+    borderBottomColor: COLORS.divider,
+    gap: 8,
+  },
+  tenantGroupMetaBar: {
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: '#EDF1EE',
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
   },
   avatarCircle: {
-    width: 44,
-    height: 44,
-    borderRadius: 14,
+    width: 36,
+    height: 36,
+    borderRadius: 6,
     backgroundColor: COLORS.forest,
     alignItems: 'center',
     justifyContent: 'center',
   },
   avatarText: {
-    color: COLORS.mintAccent,
-    fontWeight: '900',
-    fontSize: 15,
+    color: COLORS.lightMint,
+    fontWeight: '700',
+    fontSize: 13,
   },
   innerBillItem: {
-    borderRadius: 16,
     padding: 13,
-    borderWidth: 1,
-    borderColor: '#E8ECEA',
     backgroundColor: COLORS.white,
     gap: 6,
   },
   actionChipPrimary: {
-    minHeight: 40,
+    minHeight: 38,
     paddingHorizontal: 13,
-    borderRadius: 12,
-    backgroundColor: COLORS.emerald,
     alignItems: 'center',
     justifyContent: 'center',
+    ...FLAT_GLOSS.primaryButton,
+    borderRadius: 10,
   },
   actionChipOutline: {
-    minHeight: 40,
+    minHeight: 38,
     paddingHorizontal: 12,
-    borderRadius: 12,
-    backgroundColor: COLORS.white,
-    borderWidth: 1.5,
-    borderColor: COLORS.emerald,
     alignItems: 'center',
     justifyContent: 'center',
+    ...FLAT_GLOSS.secondaryButton,
+    borderRadius: 10,
   },
   actionChipDanger: {
-    minHeight: 40,
+    minHeight: 38,
     paddingHorizontal: 12,
-    borderRadius: 12,
-    backgroundColor: COLORS.white,
-    borderWidth: 1.5,
-    borderColor: COLORS.error,
     alignItems: 'center',
     justifyContent: 'center',
+    ...FLAT_GLOSS.dangerButton,
+    borderRadius: 10,
   },
   modalBackdrop: {
     flex: 1,

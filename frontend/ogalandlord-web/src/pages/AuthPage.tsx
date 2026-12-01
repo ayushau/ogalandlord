@@ -21,6 +21,8 @@ export const LoginPage: React.FC = () => {
   const [mode, setMode] = useState<'login' | 'forgot' | 'reset' | 'otp'>('login');
   const [emailOrPhone, setEmailOrPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
+  const [mfaRequired, setMfaRequired] = useState(false);
   const [resetToken, setResetToken] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -41,7 +43,7 @@ export const LoginPage: React.FC = () => {
     }
     if (urlEmail) {
       setEmailOrPhone(urlEmail);
-    } else if (runtimeLoaded && !isLiveMode && demoLoginsEnabled) {
+    } else if (import.meta.env.DEV && runtimeLoaded && !isLiveMode && demoLoginsEnabled) {
       if (demo === 'tenant') {
         setEmailOrPhone('abiola.sheikh+4@gmail.com');
         setPassword('password');
@@ -68,7 +70,12 @@ export const LoginPage: React.FC = () => {
     try {
       const res = await apiFetch<any>('/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ emailOrPhone: email, password: pass, platform: 'web' }),
+        body: JSON.stringify({
+          emailOrPhone: email,
+          password: pass,
+          mfaCode: mfaCode.trim() || undefined,
+          platform: 'web',
+        }),
       });
       loginWithTokens(res.accessToken, res.refreshToken, res.user);
       if (preferredDest) {
@@ -81,7 +88,11 @@ export const LoginPage: React.FC = () => {
         navigate('/tenant');
       }
     } catch (err: any) {
-      setError(err.message);
+      const msg = String(err?.message || '');
+      if (msg.toLowerCase().includes('multi-factor') || msg.toLowerCase().includes('mfa')) {
+        setMfaRequired(true);
+      }
+      setError(msg);
     } finally {
       setSubmitting(false);
     }
@@ -212,12 +223,27 @@ export const LoginPage: React.FC = () => {
                 className="w-full rounded-xl border border-[#D8DFDC] px-3.5 py-2.5 text-sm"
               />
             </div>
+            {mfaRequired && (
+              <div>
+                <label className="block text-xs font-semibold text-[#17211D] mb-1">
+                  6-Digit Authenticator MFA Code
+                </label>
+                <input
+                  required
+                  maxLength={6}
+                  placeholder="000000"
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value)}
+                  className="w-full rounded-xl border border-[#D8DFDC] px-3.5 py-2.5 text-sm font-mono tracking-widest"
+                />
+              </div>
+            )}
             <button
               type="submit"
               disabled={submitting}
               className="w-full py-3 rounded-xl bg-[#16845B] hover:bg-[#116B49] text-white text-sm font-semibold cursor-pointer"
             >
-              {submitting ? 'Signing in…' : 'Sign In'}
+              {submitting ? 'Signing in…' : mfaRequired ? 'Verify MFA & Sign In' : 'Sign In'}
             </button>
           </form>
         )}
@@ -267,11 +293,11 @@ export const LoginPage: React.FC = () => {
             </div>
             <div>
               <label className="block text-xs font-semibold text-[#17211D] mb-1">
-                6-Digit Reset Code (from email)
+                Password Reset Code (from email)
               </label>
               <input
                 required
-                placeholder="123456"
+                placeholder="8-character code"
                 value={resetToken}
                 onChange={(e) => setResetToken(e.target.value)}
                 className="w-full rounded-xl border border-[#D8DFDC] px-3.5 py-2.5 text-sm font-mono"
@@ -279,12 +305,13 @@ export const LoginPage: React.FC = () => {
             </div>
             <div>
               <label className="block text-xs font-semibold text-[#17211D] mb-1">
-                New Password
+                New Password (min 8 chars, upper, lower &amp; number/symbol)
               </label>
               <input
                 required
                 type="password"
-                minLength={6}
+                minLength={8}
+                maxLength={128}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 className="w-full rounded-xl border border-[#D8DFDC] px-3.5 py-2.5 text-sm"
@@ -338,7 +365,7 @@ export const LoginPage: React.FC = () => {
           </form>
         )}
 
-        {runtimeLoaded && !isLiveMode && demoLoginsEnabled && (
+        {import.meta.env.DEV && runtimeLoaded && !isLiveMode && demoLoginsEnabled && (
           <div className="pt-4 border-t border-[#E2E7E4] space-y-2">
             <div className="flex justify-between items-center">
               <span className="text-[11px] font-bold uppercase tracking-wider text-[#65716B]">
@@ -464,8 +491,10 @@ export const RegisterPage: React.FC = () => {
     setError(null);
     setInfoMsg(null);
 
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters.');
+    if (password.length < 8) {
+      setError(
+        'Password must be at least 8 characters and include uppercase, lowercase, and a number or symbol.'
+      );
       return;
     }
     if (password !== confirmPassword) {

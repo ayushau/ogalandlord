@@ -59,7 +59,7 @@ public class OgaLandLordSuiteTests
         var db = new OgaLandLordDbContext(opts);
         var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["Payments:PaystackSecretKey"] = "test_paystack_secret"
+            ["Payments:PaystackSecretKey"] = "sk_test_paystack_secret_2026"
         }).Build();
         var userCtx = new FakeUserContext();
         var tokens = new JwtAndPkceTokenService(cfg);
@@ -238,7 +238,7 @@ public class OgaLandLordSuiteTests
         var (db, userCtx, _, audit, notifs) = CreateHarness();
         var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["Payments:PaystackSecretKey"] = "ogl_paystack_secret_2026"
+            ["Payments:PaystackSecretKey"] = "sk_test_ogl_paystack_secret_2026"
         }).Build();
 
         var valEngine = new DeterministicValuationEngine(db);
@@ -272,7 +272,7 @@ public class OgaLandLordSuiteTests
         // Webhook HMAC-SHA512 verification test
         var gateway = new PaystackFlutterwaveGatewayService(cfg);
         string body = "{\"id\":\"evt_1\",\"data\":{\"reference\":\"REF1\",\"amount\":1500000}}";
-        using var hmac = new HMACSHA512(Encoding.UTF8.GetBytes("ogl_paystack_secret_2026"));
+        using var hmac = new HMACSHA512(Encoding.UTF8.GetBytes("sk_test_ogl_paystack_secret_2026"));
         string validSig = Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(body))).ToLowerInvariant();
 
         Assert.True(gateway.VerifyWebhookSignature("Paystack", body, validSig));
@@ -676,7 +676,7 @@ public class OgaLandLordSuiteTests
         var storage = new NoopFileStorageService();
         var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["Payments:PaystackSecretKey"] = "ogl_paystack_secret_2026"
+            ["Payments:PaystackSecretKey"] = "sk_test_ogl_paystack_secret_2026"
         }).Build();
 
         // Seed Super Admin (+1) and Demo Landlord (+2)
@@ -688,14 +688,16 @@ public class OgaLandLordSuiteTests
         await db.SaveChangesAsync();
 
         var authCtrl = new OgaLandLord.Api.Controllers.IdentityAndOrganisationController(db, hasher, tokens, userCtx, audit, emailSpy, storage);
-        var runtimeCtrl = new OgaLandLord.Api.Controllers.LookupsAndLocationsController(db, userCtx, audit);
-        var gateway = new PaystackFlutterwaveGatewayService(new HttpClient(), cfg, db);
+        var runtimeCtrl = new OgaLandLord.Api.Controllers.LookupsAndLocationsController(db, userCtx, audit, configuration: cfg);
+        var gateway = new PaystackFlutterwaveGatewayService(new HttpClient(new MockHostedPaymentProvidersHttpHandler()), cfg, db);
 
-        // 1. Default Development mode: Demo Landlord login succeeds & checkout uses Sandbox Simulator
+        // 1. Default Development (TEST) mode: Demo Landlord login succeeds & checkout uses genuine hosted TEST Paystack URL
         var devLogin = await authCtrl.Login(new LoginRequest("abiola.sheikh+2@gmail.com", "password"), CancellationToken.None);
         Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(devLogin.Result);
-        var devCheckout = await gateway.InitiateCheckoutAsync("Paystack", "abiola.sheikh+2@gmail.com", 15000m, "REF-DEV-1", PaymentPurpose.HouseHuntingFee);
+        var devCheckout = await gateway.InitiateCheckoutAsync("Paystack", "abiola.sheikh+2@gmail.com", 15000m, "REF-DEV-1", PaymentPurpose.LandlordSubscription);
         Assert.False(devCheckout.IsLiveMode);
+        Assert.Equal("TEST", devCheckout.ActualProviderMode);
+        Assert.StartsWith("https://checkout.paystack.com/", devCheckout.AuthorizationUrl);
 
         // 2. Super Admin switches platform to LIVE mode
         await runtimeCtrl.AdminSwitchEnvironmentMode(new SwitchEnvironmentModeRequest("Live"), CancellationToken.None);
@@ -709,9 +711,16 @@ public class OgaLandLordSuiteTests
         var liveAdminLogin = await authCtrl.Login(new LoginRequest("abiola.sheikh+1@gmail.com", "password"), CancellationToken.None);
         Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(liveAdminLogin.Result);
 
-        // Live Payment Gateway MUST refuse sandbox simulation and require Live Paystack Secret Key!
+        // Section 5 Mandatory Fallback: LIVE mode without LIVE credentials falls back to genuine TEST checkout when TEST credentials exist!
+        var fallbackCheckout = await gateway.InitiateCheckoutAsync("Paystack", "realuser@test.ng", 15000m, "REF-LIVE-FALLBACK", PaymentPurpose.LandlordSubscription);
+        Assert.Equal("LIVE", fallbackCheckout.ApplicationMode);
+        Assert.Equal("TEST", fallbackCheckout.ActualProviderMode);
+        Assert.True(fallbackCheckout.IsFallbackToTest);
+        Assert.Equal("Live credentials not configured", fallbackCheckout.FallbackReason);
+
+        // Missing BOTH LIVE and TEST credentials (e.g. unconfigured Flutterwave) MUST block checkout with configuration error!
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            gateway.InitiateCheckoutAsync("Paystack", "realuser@test.ng", 15000m, "REF-LIVE-1", PaymentPurpose.HouseHuntingFee));
+            gateway.InitiateCheckoutAsync("Flutterwave", "realuser@test.ng", 15000m, "REF-LIVE-BLOCKED", PaymentPurpose.LandlordSubscription));
 
         // 3. Super Admin switches back to Development mode -> Demo login works again
         await runtimeCtrl.AdminSwitchEnvironmentMode(new SwitchEnvironmentModeRequest("Development"), CancellationToken.None);
@@ -954,7 +963,7 @@ public class OgaLandLordSuiteTests
 
         var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["Payments:PaystackSecretKey"] = "test_secret",
+            ["Payments:PaystackSecretKey"] = "sk_test_paystack_unit_test_2026",
             ["Frontend:WebBaseUrl"] = "http://127.0.0.1:5173",
             ["Backend:ApiBaseUrl"] = "http://localhost:5088/api/v1"
         }).Build();
@@ -1052,7 +1061,7 @@ public class OgaLandLordSuiteTests
         var financeSvc = new RentalFinanceService(db, audit, notifs);
         var valEngine = new DeterministicValuationEngine(db);
         var hhSvc = new HouseHuntingDiscoveryService(db, valEngine, Array.Empty<IPropertyListingConnector>(), audit, notifs);
-        var gateway = new PaystackFlutterwaveGatewayService(new HttpClient(), cfg, db);
+        var gateway = new PaystackFlutterwaveGatewayService(new HttpClient(new MockHostedPaymentProvidersHttpHandler()), cfg, db);
         var finCtrl = new OgaLandLord.Api.Controllers.FinanceAndPaymentsController(db, userCtx, financeSvc, hhSvc, gateway, audit);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -2223,14 +2232,14 @@ public class OgaLandLordSuiteTests
 
         var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["Payments:PaystackSecretKey"] = "test_paystack_secret",
+            ["Payments:PaystackSecretKey"] = "sk_test_paystack_secret_2026",
             ["OpenAI:ApiKey"] = "sk-test-openai-key"
         }).Build();
 
         var valEngine = new DeterministicValuationEngine(db);
         var hhSvc = new HouseHuntingDiscoveryService(db, valEngine, Array.Empty<IPropertyListingConnector>(), audit, notifs);
         var financeSvc = new RentalFinanceService(db, audit, notifs);
-        var gatewaySvc = new PaystackFlutterwaveGatewayService(cfg);
+        var gatewaySvc = new PaystackFlutterwaveGatewayService(new HttpClient(new MockHostedPaymentProvidersHttpHandler()), cfg, db);
         var aiOrchestrator = new GroundedAIOrchestrator(db, valEngine, hhSvc, audit, cfg, new HttpClient());
 
         var adminCtrl = new OgaLandLord.Api.Controllers.SubscriptionsAndAdminController(db, userCtx, audit);
@@ -3254,7 +3263,7 @@ public class OgaLandLordSuiteTests
         var (db, userCtx, _, audit, notifs) = CreateHarness();
         var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["Payments:PaystackSecretKey"] = "psk_webhook_test_key"
+            ["Payments:PaystackSecretKey"] = "sk_test_psk_webhook_test_key"
         }).Build();
 
         var ownerId = Guid.NewGuid();
@@ -3292,7 +3301,7 @@ public class OgaLandLordSuiteTests
         db.SubscriptionPlans.AddRange(starterPlan, enterprisePlan);
         await db.SaveChangesAsync();
 
-        var gateway = new PaystackFlutterwaveGatewayService(new HttpClient(), cfg, db);
+        var gateway = new PaystackFlutterwaveGatewayService(new HttpClient(new MockHostedPaymentProvidersHttpHandler()), cfg, db);
         var finSvc = new RentalFinanceService(db, audit, notifs);
         var valEngine = new DeterministicValuationEngine(db);
         var hhSvc = new HouseHuntingDiscoveryService(db, valEngine, Array.Empty<IPropertyListingConnector>(), audit, notifs);
@@ -3326,7 +3335,7 @@ public class OgaLandLordSuiteTests
 
         // 4. Forged-amount webhook (reporting ₦1,000 = 100,000 kobo instead of ₦25,000) MUST be rejected without activating subscription!
         string tamperedWebhookJson = $"{{\"id\":\"evt_bad_amt\",\"data\":{{\"reference\":\"{payment.PaymentReference}\",\"amount\":100000}}}}";
-        using var hmac = new HMACSHA512(Encoding.UTF8.GetBytes("psk_webhook_test_key"));
+        using var hmac = new HMACSHA512(Encoding.UTF8.GetBytes("sk_test_psk_webhook_test_key"));
         string badAmtSig = Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(tamperedWebhookJson))).ToLowerInvariant();
 
         var httpCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
@@ -5350,5 +5359,970 @@ public class OgaLandLordSuiteTests
         var directPaidTenant2 = await db.TenancyBills.AsNoTracking().FirstAsync(b => b.Id == tenant2OverdueBillId);
         Assert.Equal("Paid", directPaidTenant2.Status);
         Assert.True(directPaidTenant2.PaidInitiatedByLandlord);
+    }
+
+    [Fact]
+    public async Task LandlordInitiatedRepairAndCompletionLock_NotifiesTenantAtEveryStage_LocksCompletedStatus_AndAllowsEditingTotalRepairCost()
+    {
+        var (db, userCtx, tokens, audit, _) = CreateHarness();
+        await OgaLandLordDataSeeder.EnsureAnnualSubscriptionPlansAsync(db);
+
+        var capturingEmail = new CapturingEmailService();
+        var fakeRealtime = new FakeRealtime();
+        var notifsWithEmail = new NotificationDispatchService(db, fakeRealtime, capturingEmail);
+        var storage = new NoopFileStorageService(db);
+
+        var landlord = new User { Email = "ll-mnt@ogalandlord.ng", PhoneNumber = "+2348081110001", PasswordHash = "h", EmailVerified = true };
+        var tenant = new User { Email = "tn-mnt@gmail.com", PhoneNumber = "+2348081110002", PasswordHash = "h", EmailVerified = true };
+        db.Users.AddRange(landlord, tenant);
+        db.UserProfiles.AddRange(
+            new UserProfile { UserId = landlord.Id, FirstName = "Otunba", LastName = "Adeyemi" },
+            new UserProfile { UserId = tenant.Id, FirstName = "Bisi", LastName = "Olatunji" });
+
+        var org = new Organisation { Name = "Adeyemi Estates", Slug = "adeyemi-estates", OwnerUserId = landlord.Id };
+        db.Organisations.Add(org);
+        db.UserOrganisationMemberships.Add(new UserOrganisationMembership
+        {
+            UserId = landlord.Id,
+            OrganisationId = org.Id,
+            Role = SystemRole.OrganisationOwner,
+            IsActive = true
+        });
+
+        var prop = new Property { OrganisationId = org.Id, Name = "Olive Court", Neighbourhood = "Ikeja GRA", CityOrLga = "Ikeja", State = "Lagos" };
+        db.Properties.Add(prop);
+        var unit = new OgaLandLord.Domain.Modules.Properties.Unit { OrganisationId = org.Id, PropertyId = prop.Id, UnitNumber = "Flat 3B", Bedrooms = 2, StandardRentAmount = 4_000_000m, IsEnabled = true, IsMarkedVacant = true };
+        db.Units.Add(unit);
+        await db.SaveChangesAsync();
+
+        var tenancySvc = new TenancyDomainService(db, tokens, audit, notifsWithEmail);
+        var ro = await tenancySvc.RentOutApartmentAsync(
+            org.Id, landlord.Id,
+            new RentOutApartmentRequest(prop.Id, unit.Id, "Bisi Olatunji", tenant.Email, tenant.PhoneNumber,
+                DateTime.UtcNow.Date, DateTime.UtcNow.Date.AddYears(1), 4_000_000m, RentFrequency.Annual, 300_000m, 0m, null, false, true));
+        await tenancySvc.AcceptInvitationExplicitConsentAsync(tenant.Id, ro.InvitationCode, CancellationToken.None, tenant.Email);
+
+        capturingEmail.Dispatched.Clear();
+
+        var valEngine = new DeterministicValuationEngine(db);
+        var hhSvc = new HouseHuntingDiscoveryService(db, valEngine, Array.Empty<IPropertyListingConnector>(), audit, notifsWithEmail);
+        var aiOrch = new GroundedAIOrchestrator(db, valEngine, hhSvc, audit, new ConfigurationBuilder().Build(), new HttpClient());
+        var opsCtrl = new OgaLandLord.Api.Controllers.OperationsAndCommsController(
+            db, userCtx, aiOrch, fakeRealtime, notifsWithEmail, storage, audit);
+
+        // 1. Landlord initiates a repair -> Tenant gets notified via In-App & Email, and InitiatedBy == "Landlord"
+        userCtx.UserId = landlord.Id;
+        userCtx.Email = landlord.Email;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+
+        var createdRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await opsCtrl.SubmitMaintenanceRequest(
+                new CreateMaintenanceRequestDto(
+                    ro.Tenancy.Id,
+                    MaintenanceCategory.WaterSupply,
+                    MaintenancePriority.Medium,
+                    "Water Heater Valve Replacement",
+                    "Replacing corroded water heater pressure valve in master bathroom."),
+                CancellationToken.None)).Result);
+        using var createdDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(createdRes.Value));
+        Guid ticketId = createdDoc.RootElement.GetProperty("Data").GetProperty("Id").GetGuid();
+
+        Assert.True(await db.Notifications.AnyAsync(n =>
+            n.UserId == tenant.Id && n.EventType == "MaintenanceInitiatedByLandlord" && !n.IsRead));
+        Assert.Contains(capturingEmail.Dispatched, e => e.To == tenant.Email);
+
+        // 2. Assign Technician & Mark In Progress -> Tenant gets notified at each step
+        await opsCtrl.AssignMaintenance(
+            ticketId,
+            new AssignMaintenanceRequestDto("Engr. Musa Plumbing", "Plumber", "+2348091234567"),
+            CancellationToken.None);
+        Assert.True(await db.Notifications.AnyAsync(n =>
+            n.UserId == tenant.Id && n.EventType == "MaintenanceAssigned"));
+
+        await opsCtrl.MarkInProgress(ticketId, CancellationToken.None);
+        Assert.True(await db.Notifications.AnyAsync(n =>
+            n.UserId == tenant.Id && n.EventType == "MaintenanceInProgress"));
+
+        // 3. Mark Repair Completed with mistaken cost (₦250,000 instead of ₦25,000) -> Status becomes Resolved ("Completed")
+        await opsCtrl.ResolveMaintenance(
+            ticketId,
+            new ResolveMaintenanceRequestDto("Replaced pressure valve and tested hot water line.", 250_000m),
+            CancellationToken.None);
+
+        var completedTicket = await db.MaintenanceRequests.AsNoTracking().FirstAsync(m => m.Id == ticketId);
+        Assert.Equal(MaintenanceStatus.Resolved, completedTicket.Status);
+        Assert.Equal(250_000m, completedTicket.TotalRecordedCost);
+        Assert.True(await db.Notifications.AnyAsync(n =>
+            n.UserId == tenant.Id && n.EventType == "MaintenanceCompleted"));
+
+        // 4. Once Completed, Assign Technician, Mark In Progress, and Mark Completed MUST all be rejected!
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            opsCtrl.AssignMaintenance(ticketId, new AssignMaintenanceRequestDto("Other Tech", "Plumber", null), CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            opsCtrl.MarkInProgress(ticketId, CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            opsCtrl.ResolveMaintenance(ticketId, new ResolveMaintenanceRequestDto("Duplicate complete", 10_000m), CancellationToken.None));
+
+        // 5. Landlord edits total amount spent from ₦250,000 to ₦25,000 -> Allowed and updates cleanly without double-counting!
+        await opsCtrl.UpdateMaintenanceRepairCost(
+            ticketId,
+            new UpdateMaintenanceCostRequestDto(25_000m, "Corrected extra zero typo"),
+            CancellationToken.None);
+
+        var costUpdatedTicket = await db.MaintenanceRequests.AsNoTracking().FirstAsync(m => m.Id == ticketId);
+        Assert.Equal(25_000m, costUpdatedTicket.TotalRecordedCost);
+        Assert.Equal(25_000m, await db.MaintenanceCosts.AsNoTracking().Where(c => c.MaintenanceRequestId == ticketId).SumAsync(c => c.Amount));
+
+        // 6. Landlord GET /maintenance returns InitiatedBy == "Landlord" and Updates progress log
+        var listRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await opsCtrl.GetMaintenanceRequests(CancellationToken.None)).Result);
+        using var listDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(listRes.Value));
+        var firstRow = listDoc.RootElement.GetProperty("Data")[0];
+        Assert.Equal("Landlord", firstRow.GetProperty("InitiatedBy").GetString());
+        Assert.Equal(25_000m, firstRow.GetProperty("TotalRecordedCost").GetDecimal());
+        Assert.True(firstRow.GetProperty("Updates").GetArrayLength() >= 4);
+    }
+
+    [Fact]
+    public async Task LandlordComprehensiveAnalyticsAndAiTools_StrictlySeparatesTenantBillsFromRentAndOneOffFees_AndAnalysesRepairsAndCosts()
+    {
+        var (db, userCtx, tokens, audit, notifs) = CreateHarness();
+        await OgaLandLordDataSeeder.EnsureAnnualSubscriptionPlansAsync(db);
+
+        var fakeRealtime = new FakeRealtime();
+        var storage = new NoopFileStorageService(db);
+
+        var landlord = new User { Email = "ll-analytics@ogalandlord.ng", PhoneNumber = "+2348082220001", PasswordHash = "h", EmailVerified = true };
+        var tenantUser = new User { Email = "tn-analytics@gmail.com", PhoneNumber = "+2348082220002", PasswordHash = "h", EmailVerified = true };
+        db.Users.AddRange(landlord, tenantUser);
+
+        var org = new Organisation { Name = "Emerald Portfolio Ltd", Slug = "emerald-portfolio", OwnerUserId = landlord.Id };
+        db.Organisations.Add(org);
+        db.OrganisationSettings.Add(new OrganisationSetting { OrganisationId = org.Id });
+        db.UserOrganisationMemberships.Add(new UserOrganisationMembership
+        {
+            UserId = landlord.Id,
+            OrganisationId = org.Id,
+            Role = SystemRole.OrganisationOwner,
+            IsActive = true
+        });
+
+        var prop = new Property { OrganisationId = org.Id, Name = "Emerald Towers", Neighbourhood = "Victoria Island", CityOrLga = "Eti-Osa", State = "Lagos" };
+        db.Properties.Add(prop);
+        var unit1 = new OgaLandLord.Domain.Modules.Properties.Unit { OrganisationId = org.Id, PropertyId = prop.Id, UnitNumber = "Apt 1A", Bedrooms = 3, StandardRentAmount = 5_000_000m, IsEnabled = true, IsMarkedVacant = true };
+        var unit2 = new OgaLandLord.Domain.Modules.Properties.Unit { OrganisationId = org.Id, PropertyId = prop.Id, UnitNumber = "Apt 2B", Bedrooms = 2, StandardRentAmount = 3_500_000m, IsEnabled = true, IsMarkedVacant = true };
+        db.Units.AddRange(unit1, unit2);
+        await db.SaveChangesAsync();
+
+        var tenancySvc = new TenancyDomainService(db, tokens, audit, notifs);
+        var financeSvc = new RentalFinanceService(db, audit, notifs);
+        var ro = await tenancySvc.RentOutApartmentAsync(
+            org.Id, landlord.Id,
+            new RentOutApartmentRequest(prop.Id, unit1.Id, "Kemi Balogun", tenantUser.Email, tenantUser.PhoneNumber,
+                DateTime.UtcNow.Date.AddMonths(-2), DateTime.UtcNow.Date.AddMonths(10), 5_000_000m, RentFrequency.Annual, 500_000m, 250_000m, null, false, true));
+        await tenancySvc.AcceptInvitationExplicitConsentAsync(tenantUser.Id, ro.InvitationCode, CancellationToken.None, tenantUser.Email);
+
+        // Record a ₦5,000,000 Rent payment (RentObligation / Payment — NOT a TenancyBill)
+        await financeSvc.RecordManualRentalPaymentAsync(
+            org.Id, landlord.Id,
+            new RecordManualPaymentRequest(ro.Tenancy.Id, null, 5_000_000m, "Bank Transfer", "RENT-ANL-001", DateTime.UtcNow.AddDays(-15), "Annual rent"));
+
+        // Seed 3 TenancyBills (strictly separate from rent & one-off lease fees):
+        // 1. Paid Estate Security Levy: ₦120,000
+        // 2. PendingConfirmation Diesel Contribution: ₦45,000
+        // 3. Overdue Unpaid Waste Levy: ₦30,000
+        db.TenancyBills.AddRange(
+            new TenancyBill
+            {
+                OrganisationId = org.Id,
+                TenancyId = ro.Tenancy.Id,
+                PropertyId = prop.Id,
+                UnitId = unit1.Id,
+                TenantId = ro.Tenant.Id,
+                Title = "Estate Security Levy",
+                Category = "Security",
+                BillingCycle = "Quarterly",
+                Amount = 120_000m,
+                DueDateUtc = DateTime.UtcNow.AddDays(-20),
+                MarkedPaidByTenantAtUtc = DateTime.UtcNow.AddDays(-21),
+                ConfirmedAtUtc = DateTime.UtcNow.AddDays(-19),
+                Status = "Paid"
+            },
+            new TenancyBill
+            {
+                OrganisationId = org.Id,
+                TenancyId = ro.Tenancy.Id,
+                PropertyId = prop.Id,
+                UnitId = unit1.Id,
+                TenantId = ro.Tenant.Id,
+                Title = "Diesel Power Contribution",
+                Category = "Power",
+                BillingCycle = "Monthly",
+                Amount = 45_000m,
+                DueDateUtc = DateTime.UtcNow.AddDays(4),
+                MarkedPaidByTenantAtUtc = DateTime.UtcNow.AddDays(-1),
+                Status = "PendingConfirmation"
+            },
+            new TenancyBill
+            {
+                OrganisationId = org.Id,
+                TenancyId = ro.Tenancy.Id,
+                PropertyId = prop.Id,
+                UnitId = unit1.Id,
+                TenantId = ro.Tenant.Id,
+                Title = "LAWMA Waste Disposal",
+                Category = "Waste",
+                BillingCycle = "Monthly",
+                Amount = 30_000m,
+                DueDateUtc = DateTime.UtcNow.AddDays(-5),
+                Status = "Unpaid"
+            });
+
+        // Seed 1 Completed Maintenance Repair (₦65,000) + 1 Standalone Property Expense (₦20,000) => ₦85,000 combined outflow
+        var ticket = new OgaLandLord.Domain.Modules.Maintenance.MaintenanceRequest
+        {
+            OrganisationId = org.Id,
+            PropertyId = prop.Id,
+            UnitId = unit1.Id,
+            TenancyId = ro.Tenancy.Id,
+            TenantId = ro.Tenant.Id,
+            SubmittedByUserId = landlord.Id,
+            TicketNumber = "MNT-ANL-001",
+            Category = MaintenanceCategory.Plumbing,
+            Priority = MaintenancePriority.High,
+            Status = MaintenanceStatus.Resolved,
+            Title = "Booster Pump Overhaul",
+            Description = "Overhauled booster pump seals",
+            TotalRecordedCost = 65_000m,
+            CreatedAtUtc = DateTime.UtcNow.AddDays(-10),
+            ResolvedAtUtc = DateTime.UtcNow.AddDays(-8)
+        };
+        db.MaintenanceRequests.Add(ticket);
+        db.Expenses.Add(new Expense
+        {
+            OrganisationId = org.Id,
+            PropertyId = prop.Id,
+            Category = "Landscaping",
+            VendorName = "GreenCare",
+            Description = "Compound hedge trimming",
+            Amount = 20_000m,
+            IncurredDateUtc = DateTime.UtcNow.AddDays(-6),
+            RecordedByUserId = landlord.Id
+        });
+        await db.SaveChangesAsync();
+
+        userCtx.UserId = landlord.Id;
+        userCtx.Email = landlord.Email;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+
+        var billsCtrl = new OgaLandLord.Api.Controllers.TenancyBillsAndReceivablesController(
+            db, userCtx, storage, notifs, fakeRealtime, audit);
+
+        var anlRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await billsCtrl.GetLandlordComprehensiveAnalytics("6m", null, null, null, CancellationToken.None)).Result);
+        using var anlDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(anlRes.Value));
+        var data = anlDoc.RootElement.GetProperty("Data");
+
+        // Portfolio occupancy: 1 of 2 units occupied => 50.0%
+        Assert.Equal(50.0m, data.GetProperty("Portfolio").GetProperty("OccupancyRatePercent").GetDecimal());
+        Assert.Equal(5_000_000m, data.GetProperty("RentAndOneOff").GetProperty("TotalCollectedAmount").GetDecimal());
+
+        // TenantBills strictly reflects TenancyBills ONLY (₦120,000 Paid, ₦45,000 Pending, ₦30,000 Overdue; NEVER includes ₦5,000,000 Rent!)
+        var tb = data.GetProperty("TenantBills");
+        Assert.Equal(195_000m, tb.GetProperty("TotalBilledAmount").GetDecimal());
+        Assert.Equal(120_000m, tb.GetProperty("PaidAmount").GetDecimal());
+        Assert.Equal(45_000m, tb.GetProperty("PendingConfirmationAmount").GetDecimal());
+        Assert.Equal(30_000m, tb.GetProperty("OverdueAmount").GetDecimal());
+
+        // RepairsAndCosts reflects ₦65,000 repair spend + ₦20,000 standalone expense = ₦85,000 combined outflow
+        var rc = data.GetProperty("RepairsAndCosts");
+        Assert.Equal(65_000m, rc.GetProperty("TotalRepairSpend").GetDecimal());
+        Assert.Equal(20_000m, rc.GetProperty("LoggedPropertyExpenses").GetDecimal());
+        Assert.Equal(85_000m, rc.GetProperty("CombinedMaintenanceOutflow").GetDecimal());
+
+        // Verify Landlord AI Assistant deterministically answers both Tenant Bills & Repairs/Costs queries!
+        var valEngine = new DeterministicValuationEngine(db);
+        var hhSvc = new HouseHuntingDiscoveryService(db, valEngine, Array.Empty<IPropertyListingConnector>(), audit, notifs);
+        var aiOrch = new GroundedAIOrchestrator(db, valEngine, hhSvc, audit, new ConfigurationBuilder().Build(), new HttpClient());
+
+        var billsAi = await aiOrch.ChatAsync(
+            landlord.Id,
+            new AIChatRequest("Landlord", "how much bills have my tenants paid in the last 6 months", org.Id),
+            CancellationToken.None);
+        Assert.Contains("120,000", billsAi.ReplyMarkdown);
+        Assert.Contains("tracked separately from contracted rent", billsAi.ReplyMarkdown, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("analyse_tenant_bills_payments", billsAi.ToolsExecuted);
+
+        var repairsAi = await aiOrch.ChatAsync(
+            landlord.Id,
+            new AIChatRequest("Landlord", "analyse my repairs and total repair costs", org.Id),
+            CancellationToken.None);
+        Assert.Contains("65,000", repairsAi.ReplyMarkdown);
+        Assert.Contains("85,000", repairsAi.ReplyMarkdown);
+        Assert.Contains("analyse_repairs_and_costs", repairsAi.ToolsExecuted);
+    }
+
+    [Fact]
+    public async Task RecurringTenantBill_WhenPaidEarlyOrLate_NextBillingDueDateIsStrictlyOriginalDueDatePlusInterval_NeverPaidDate()
+    {
+        var (db, userCtx, tokens, audit, notifs) = CreateHarness();
+        await OgaLandLordDataSeeder.EnsureAnnualSubscriptionPlansAsync(db);
+
+        var fakeRealtime = new FakeRealtime();
+        var storage = new NoopFileStorageService(db);
+
+        var landlord = new User { Email = "ll-cycle@ogalandlord.ng", PhoneNumber = "+2348083330001", PasswordHash = "h", EmailVerified = true };
+        var tenantUser = new User { Email = "tn-cycle@gmail.com", PhoneNumber = "+2348083330002", PasswordHash = "h", EmailVerified = true };
+        db.Users.AddRange(landlord, tenantUser);
+
+        var org = new Organisation { Name = "Cycle Anchor Estates", Slug = "cycle-anchor", OwnerUserId = landlord.Id };
+        db.Organisations.Add(org);
+        db.OrganisationSettings.Add(new OrganisationSetting { OrganisationId = org.Id });
+        db.UserOrganisationMemberships.Add(new UserOrganisationMembership
+        {
+            UserId = landlord.Id,
+            OrganisationId = org.Id,
+            Role = SystemRole.OrganisationOwner,
+            IsActive = true
+        });
+
+        var prop = new Property { OrganisationId = org.Id, Name = "Anchor Court", Neighbourhood = "Lekki", CityOrLga = "Eti-Osa", State = "Lagos" };
+        db.Properties.Add(prop);
+        var unit = new OgaLandLord.Domain.Modules.Properties.Unit { OrganisationId = org.Id, PropertyId = prop.Id, UnitNumber = "Flat 10", Bedrooms = 2, StandardRentAmount = 3_000_000m, IsEnabled = true, IsMarkedVacant = true };
+        db.Units.Add(unit);
+        var unitBill = new UnitBill
+        {
+            OrganisationId = org.Id,
+            PropertyId = prop.Id,
+            UnitId = unit.Id,
+            BillName = "Monthly Diesel Contribution",
+            Category = "Power",
+            Amount = 40_000m,
+            Cycle = RentFrequency.Monthly,
+            IsActive = true
+        };
+        db.UnitBills.Add(unitBill);
+        await db.SaveChangesAsync();
+
+        var tenancySvc = new TenancyDomainService(db, tokens, audit, notifs);
+        var ro = await tenancySvc.RentOutApartmentAsync(
+            org.Id, landlord.Id,
+            new RentOutApartmentRequest(prop.Id, unit.Id, "Tunde Bakare", tenantUser.Email, tenantUser.PhoneNumber,
+                DateTime.UtcNow.Date.AddMonths(-2), DateTime.UtcNow.Date.AddMonths(10), 3_000_000m, RentFrequency.Annual, 200_000m, 0m, null, false, true));
+        await tenancySvc.AcceptInvitationExplicitConsentAsync(tenantUser.Id, ro.InvitationCode, CancellationToken.None, tenantUser.Email);
+
+        // Case 1: Overdue Monthly UnitBill originally due 25 days ago on a specific calendar anchor date
+        var originalMonthlyDueUtc = new DateTime(2026, 11, 5, 12, 0, 0, DateTimeKind.Utc);
+        var overdueMonthlyBill = new TenancyBill
+        {
+            OrganisationId = org.Id,
+            TenancyId = ro.Tenancy.Id,
+            PropertyId = prop.Id,
+            UnitId = unit.Id,
+            TenantId = ro.Tenant.Id,
+            UnitBillId = unitBill.Id,
+            Title = "Monthly Diesel Contribution",
+            Category = "Power",
+            BillingCycle = "Monthly",
+            PeriodLabel = "Nov 2026",
+            Amount = 40_000m,
+            DueDateUtc = originalMonthlyDueUtc,
+            MarkedPaidByTenantAtUtc = new DateTime(2026, 11, 28, 9, 30, 0, DateTimeKind.Utc), // Paid 23 days late!
+            Status = "PendingConfirmation"
+        };
+
+        // Case 2: Quarterly bill originally due 8 days in the future, paid early today
+        var originalQuarterlyDueUtc = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
+        var earlyQuarterlyBill = new TenancyBill
+        {
+            OrganisationId = org.Id,
+            TenancyId = ro.Tenancy.Id,
+            PropertyId = prop.Id,
+            UnitId = unit.Id,
+            TenantId = ro.Tenant.Id,
+            Title = "Estate Security Levy",
+            Category = "Security",
+            BillingCycle = "Quarterly",
+            PeriodLabel = "Q4 2026",
+            Amount = 90_000m,
+            DueDateUtc = originalQuarterlyDueUtc,
+            MarkedPaidByTenantAtUtc = new DateTime(2026, 11, 30, 10, 0, 0, DateTimeKind.Utc), // Paid 10 days early!
+            Status = "PendingConfirmation"
+        };
+
+        db.TenancyBills.AddRange(overdueMonthlyBill, earlyQuarterlyBill);
+        await db.SaveChangesAsync();
+
+        userCtx.UserId = landlord.Id;
+        userCtx.Email = landlord.Email;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+
+        var billsCtrl = new OgaLandLord.Api.Controllers.TenancyBillsAndReceivablesController(
+            db, userCtx, storage, notifs, fakeRealtime, audit);
+
+        await billsCtrl.ConfirmOrInitiateBillsPaidByLandlord(
+            new OgaLandLord.Api.Controllers.ConfirmOrInitiateTenancyBillsPaidRequest(
+                new List<Guid> { overdueMonthlyBill.Id, earlyQuarterlyBill.Id },
+                "Confirmed both receipts"),
+            CancellationToken.None);
+
+        // Trigger GetLandlordReceivables (which runs EnsureBillsProvisionedForRunningTenanciesAsync) to verify no duplicate or paid-date-anchored bill is created!
+        await billsCtrl.GetLandlordReceivables(CancellationToken.None);
+
+        var nextMonthly = await db.TenancyBills.AsNoTracking()
+            .Where(b => b.TenancyId == ro.Tenancy.Id && b.Title == "Monthly Diesel Contribution" && b.Status == "Unpaid")
+            .SingleAsync();
+        Assert.Equal(new DateTime(2026, 12, 5, 12, 0, 0, DateTimeKind.Utc), nextMonthly.DueDateUtc);
+
+        var nextQuarterly = await db.TenancyBills.AsNoTracking()
+            .Where(b => b.TenancyId == ro.Tenancy.Id && b.Title == "Estate Security Levy" && b.Status == "Unpaid")
+            .SingleAsync();
+        Assert.Equal(new DateTime(2027, 3, 10, 12, 0, 0, DateTimeKind.Utc), nextQuarterly.DueDateUtc);
+    }
+
+    private sealed class MockHostedPaymentProvidersHttpHandler : HttpMessageHandler
+    {
+        public sealed record RecordedSession(
+            string Provider,
+            string Reference,
+            decimal AmountMajor,
+            string Currency,
+            string BearerSecret,
+            string CallbackUrl);
+
+        public Dictionary<string, RecordedSession> Sessions { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, (string Status, decimal? OverrideAmountMajor, string? OverrideCurrency, string? OverridePaystackDomain, System.Net.HttpStatusCode? ForceHttpStatus)> VerificationOverrides { get; } =
+            new(StringComparer.Ordinal);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string url = request.RequestUri?.ToString() ?? string.Empty;
+            string bearer = request.Headers.Authorization?.Parameter ?? string.Empty;
+
+            // 1. Paystack Initialize
+            if (request.Method == HttpMethod.Post && url.StartsWith("https://api.paystack.co/transaction/initialize", StringComparison.OrdinalIgnoreCase))
+            {
+                string reqJson = await request.Content!.ReadAsStringAsync(cancellationToken);
+                using var doc = System.Text.Json.JsonDocument.Parse(reqJson);
+                var root = doc.RootElement;
+                string reference = root.GetProperty("reference").GetString()!;
+                decimal amountMajor = decimal.Round(root.GetProperty("amount").GetDecimal() / 100m, 2);
+                string currency = root.TryGetProperty("currency", out var cEl) ? cEl.GetString() ?? "NGN" : "NGN";
+                string callbackUrl = root.TryGetProperty("callback_url", out var cbEl) ? cbEl.GetString() ?? "" : "";
+
+                Sessions[reference] = new RecordedSession("Paystack", reference, amountMajor, currency, bearer, callbackUrl);
+
+                string modeSlug = bearer.StartsWith("sk_live_", StringComparison.OrdinalIgnoreCase) ? "live" : "test";
+                string respPayload = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    status = true,
+                    message = "Authorization URL created",
+                    data = new
+                    {
+                        authorization_url = $"https://checkout.paystack.com/{modeSlug}/{reference}",
+                        access_code = $"acc_{modeSlug}_{reference}",
+                        reference
+                    }
+                });
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(respPayload, Encoding.UTF8, "application/json")
+                };
+            }
+
+            // 2. Paystack Verify
+            if (request.Method == HttpMethod.Get && url.StartsWith("https://api.paystack.co/transaction/verify/", StringComparison.OrdinalIgnoreCase))
+            {
+                string reference = Uri.UnescapeDataString(url["https://api.paystack.co/transaction/verify/".Length..]);
+                VerificationOverrides.TryGetValue(reference, out var ov);
+                if (ov.ForceHttpStatus.HasValue)
+                {
+                    return new HttpResponseMessage(ov.ForceHttpStatus.Value)
+                    {
+                        Content = new StringContent("{\"status\":false,\"message\":\"Gateway timeout\"}", Encoding.UTF8, "application/json")
+                    };
+                }
+
+                decimal amtMajor = ov.OverrideAmountMajor ?? (Sessions.TryGetValue(reference, out var s) ? s.AmountMajor : 2500m);
+                string cur = ov.OverrideCurrency ?? (Sessions.TryGetValue(reference, out var sc) ? sc.Currency : "NGN");
+                string txStatus = ov.Status ?? "success";
+                string domain = ov.OverridePaystackDomain
+                                ?? (bearer.StartsWith("sk_live_", StringComparison.OrdinalIgnoreCase) ? "live" : "test");
+
+                string respPayload = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    status = true,
+                    message = "Verification successful",
+                    data = new
+                    {
+                        id = 98001234L,
+                        domain,
+                        status = txStatus,
+                        reference,
+                        amount = (long)decimal.Round(amtMajor * 100m, 0),
+                        currency = cur,
+                        gateway_response = txStatus == "success" ? "Successful" : $"Transaction {txStatus}"
+                    }
+                });
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(respPayload, Encoding.UTF8, "application/json")
+                };
+            }
+
+            // 3. Flutterwave Initialize
+            if (request.Method == HttpMethod.Post && url.StartsWith("https://api.flutterwave.com/v3/payments", StringComparison.OrdinalIgnoreCase))
+            {
+                string reqJson = await request.Content!.ReadAsStringAsync(cancellationToken);
+                using var doc = System.Text.Json.JsonDocument.Parse(reqJson);
+                var root = doc.RootElement;
+                string reference = root.GetProperty("tx_ref").GetString()!;
+                decimal amountMajor = decimal.Round(root.GetProperty("amount").GetDecimal(), 2);
+                string currency = root.TryGetProperty("currency", out var cEl) ? cEl.GetString() ?? "NGN" : "NGN";
+                string callbackUrl = root.TryGetProperty("redirect_url", out var cbEl) ? cbEl.GetString() ?? "" : "";
+
+                Sessions[reference] = new RecordedSession("Flutterwave", reference, amountMajor, currency, bearer, callbackUrl);
+
+                bool isLiveBearer = bearer.StartsWith("FLWSECK-", StringComparison.OrdinalIgnoreCase) &&
+                                    !bearer.Contains("TEST", StringComparison.OrdinalIgnoreCase);
+                string modeSlug = isLiveBearer ? "live" : "test";
+
+                string respPayload = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    status = "success",
+                    message = "Hosted Link",
+                    data = new
+                    {
+                        link = $"https://checkout.flutterwave.com/v3/hosted/pay/{modeSlug}-{reference}"
+                    }
+                });
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(respPayload, Encoding.UTF8, "application/json")
+                };
+            }
+
+            // 4. Flutterwave Verify
+            if (request.Method == HttpMethod.Get && url.StartsWith("https://api.flutterwave.com/v3/transactions/verify_by_reference", StringComparison.OrdinalIgnoreCase))
+            {
+                string query = request.RequestUri?.Query ?? "";
+                string reference = Uri.UnescapeDataString(query.Split("tx_ref=").Last().Split('&').First());
+                VerificationOverrides.TryGetValue(reference, out var ov);
+                if (ov.ForceHttpStatus.HasValue)
+                {
+                    return new HttpResponseMessage(ov.ForceHttpStatus.Value)
+                    {
+                        Content = new StringContent("{\"status\":\"error\",\"message\":\"Service unavailable\"}", Encoding.UTF8, "application/json")
+                    };
+                }
+
+                decimal amtMajor = ov.OverrideAmountMajor ?? (Sessions.TryGetValue(reference, out var s) ? s.AmountMajor : 2500m);
+                string cur = ov.OverrideCurrency ?? (Sessions.TryGetValue(reference, out var sc) ? sc.Currency : "NGN");
+                string txStatus = ov.Status ?? "successful";
+
+                string respPayload = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    status = "success",
+                    message = "Transaction fetched successfully",
+                    data = new
+                    {
+                        id = 77009876L,
+                        tx_ref = reference,
+                        amount = amtMajor,
+                        currency = cur,
+                        status = txStatus,
+                        processor_response = txStatus == "successful" ? "Approved" : $"Status: {txStatus}"
+                    }
+                });
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(respPayload, Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+        }
+    }
+
+    [Fact]
+    public async Task UnifiedPaymentIntegration_Enforces5RowFallbackMatrix_HostedUrls_PlatformCallbacks_Idempotency_And_MobileRecovery()
+    {
+        // Covers Mandatory Acceptance Scenarios #1 through #15 (Web, Android, iOS, Fallback, Warnings, Recovery, Idempotency & Deep-Link Security)
+        var (db, userCtx, _, audit, notifs) = CreateHarness();
+        await OgaLandLordDataSeeder.EnsureAnnualSubscriptionPlansAsync(db);
+
+        var admin = new User { Email = "admin.pay@ogalandlord.ng", PhoneNumber = "+2348091000001", PasswordHash = "h", EmailVerified = true };
+        var landlord = new User { Email = "landlord.pay@ogalandlord.ng", PhoneNumber = "+2348091000002", PasswordHash = "h", EmailVerified = true };
+        var tenant = new User { Email = "tenant.pay@ogalandlord.ng", PhoneNumber = "+2348091000003", PasswordHash = "h", EmailVerified = true };
+        db.Users.AddRange(admin, landlord, tenant);
+        db.UserRoleAssignments.AddRange(
+            new UserRoleAssignment { UserId = admin.Id, Role = SystemRole.PlatformAdministrator },
+            new UserRoleAssignment { UserId = landlord.Id, Role = SystemRole.OrganisationOwner },
+            new UserRoleAssignment { UserId = tenant.Id, Role = SystemRole.Tenant });
+
+        var org = new Organisation { Name = "Victoria Crest Estates", Slug = "victoria-crest-pay", OwnerUserId = landlord.Id };
+        db.Organisations.Add(org);
+        db.UserOrganisationMemberships.Add(new UserOrganisationMembership
+        {
+            OrganisationId = org.Id,
+            UserId = landlord.Id,
+            Role = SystemRole.OrganisationOwner,
+            IsActive = true
+        });
+        var paidPlan = new SubscriptionPlan
+        {
+            Name = "Growth Portfolio Annual",
+            Code = "LANDLORD_GROWTH_PAYTEST",
+            Audience = "Landlord",
+            IsFreemium = false,
+            AnnualPrice = 120_000m,
+            ValidityDays = 365,
+            IsActive = true
+        };
+        db.SubscriptionPlans.Add(paidPlan);
+        await db.SaveChangesAsync();
+
+        var mockHttp = new MockHostedPaymentProvidersHttpHandler();
+        var emptyCfg = new ConfigurationBuilder().Build();
+        var gateway = new PaystackFlutterwaveGatewayService(new HttpClient(mockHttp), emptyCfg, db);
+        var finSvc = new RentalFinanceService(db, audit, notifs);
+        var hhSvc = new HouseHuntingDiscoveryService(db, new DeterministicValuationEngine(db), Array.Empty<IPropertyListingConnector>(), audit, notifs);
+        var finCtrl = new OgaLandLord.Api.Controllers.FinanceAndPaymentsController(db, userCtx, finSvc, hhSvc, gateway, audit);
+        var adminRuntimeCtrl = new OgaLandLord.Api.Controllers.LookupsAndLocationsController(db, userCtx, audit, configuration: emptyCfg);
+
+        // Scenario #6: Missing BOTH test and live credentials blocks checkout safely in TEST and LIVE modes!
+        userCtx.UserId = landlord.Id;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            finCtrl.InitiateCheckout(
+                new InitiateGatewayCheckoutRequest(PaymentPurpose.LandlordSubscription, paidPlan.AnnualPrice, "Paystack", org.Id, SubscriptionPlanId: paidPlan.Id),
+                CancellationToken.None));
+
+        userCtx.UserId = admin.Id;
+        userCtx.IsPlatformAdmin = true;
+        await adminRuntimeCtrl.AdminSwitchEnvironmentMode(new SwitchEnvironmentModeRequest("Live"), CancellationToken.None);
+
+        userCtx.UserId = landlord.Id;
+        userCtx.IsPlatformAdmin = false;
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            finCtrl.InitiateCheckout(
+                new InitiateGatewayCheckoutRequest(PaymentPurpose.LandlordSubscription, paidPlan.AnnualPrice, "Flutterwave", org.Id, SubscriptionPlanId: paidPlan.Id),
+                CancellationToken.None));
+
+        // Configure TEST credentials for both Paystack & Flutterwave (leaving LIVE credentials empty first)
+        userCtx.UserId = admin.Id;
+        userCtx.IsPlatformAdmin = true;
+        await adminRuntimeCtrl.AdminUpdateRuntimeSettings(new UpdateRuntimeSettingsRequest(
+            EnvironmentMode: "Development",
+            ActivePaymentProvider: "Paystack",
+            PaystackTestPublicKey: "pk_test_psk_111",
+            PaystackTestSecretKey: "sk_test_psk_secret_111",
+            FlutterwaveTestPublicKey: "FLWPUBK_TEST-flw_222",
+            FlutterwaveTestSecretKey: "FLWSECK_TEST-flw_secret_222",
+            FlutterwaveTestWebhookHash: "flw_test_hash_222"), CancellationToken.None);
+
+        // Scenarios #1 & #2 (Web) + #7 & #8 (Android & iOS): TEST mode opens genuine Paystack & Flutterwave TEST hosted checkouts!
+        userCtx.UserId = landlord.Id;
+        userCtx.IsPlatformAdmin = false;
+        var webPskTest = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await finCtrl.InitiateCheckout(
+            new InitiateGatewayCheckoutRequest(
+                PaymentPurpose.LandlordSubscription, 1m, "Paystack", org.Id,
+                SubscriptionPlanId: paidPlan.Id, ClientPlatform: "Web", IdempotencyKey: "idem-web-psk-1"),
+            CancellationToken.None)).Result);
+        string webPskJson = System.Text.Json.JsonSerializer.Serialize(webPskTest.Value);
+        Assert.Contains("https://checkout.paystack.com/test/", webPskJson);
+        Assert.Contains("\"ActualProviderMode\":\"TEST\"", webPskJson);
+        Assert.Contains("TEST PAYMENT MODE", webPskJson);
+        Assert.Contains("This transaction is for testing only. No real money will be collected.", webPskJson);
+
+        // Scenario #14: Duplicate initiation with same IdempotencyKey returns IdempotentReplay = true and creates NO extra Payment row!
+        var replayRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await finCtrl.InitiateCheckout(
+            new InitiateGatewayCheckoutRequest(
+                PaymentPurpose.LandlordSubscription, 1m, "Paystack", org.Id,
+                SubscriptionPlanId: paidPlan.Id, ClientPlatform: "Web", IdempotencyKey: "idem-web-psk-1"),
+            CancellationToken.None)).Result);
+        Assert.Contains("\"IdempotentReplay\":true", System.Text.Json.JsonSerializer.Serialize(replayRes.Value));
+        Assert.Equal(1, await db.Payments.CountAsync());
+
+        // Tenant AI Credits on Android (Flutterwave TEST) & iOS (Paystack TEST)
+        userCtx.UserId = tenant.Id;
+        userCtx.ActiveOrganisationId = null;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+
+        var androidFlwTest = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await finCtrl.InitiateCheckout(
+            new InitiateGatewayCheckoutRequest(
+                PaymentPurpose.TenantAiCredits, 0m, "Flutterwave",
+                CreditsQuantity: 20m, ClientPlatform: "Android", IdempotencyKey: "idem-android-flw-1"),
+            CancellationToken.None)).Result);
+        string androidFlwJson = System.Text.Json.JsonSerializer.Serialize(androidFlwTest.Value);
+        Assert.Contains("https://checkout.flutterwave.com/v3/hosted/pay/test-", androidFlwJson);
+        Assert.Contains("\"ClientPlatform\":\"Android\"", androidFlwJson);
+
+        var iosPskTest = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await finCtrl.InitiateCheckout(
+            new InitiateGatewayCheckoutRequest(
+                PaymentPurpose.TenantAiCredits, 0m, "Paystack",
+                CreditsQuantity: 30m, ClientPlatform: "iOS", IdempotencyKey: "idem-ios-psk-1"),
+            CancellationToken.None)).Result);
+        string iosPskJson = System.Text.Json.JsonSerializer.Serialize(iosPskTest.Value);
+        Assert.Contains("https://checkout.paystack.com/test/", iosPskJson);
+        Assert.Contains("\"ClientPlatform\":\"iOS\"", iosPskJson);
+
+        var iosPayment = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-ios-psk-1");
+        Assert.Contains("/api/v1/payments/mobile-return", mockHttp.Sessions[iosPayment.PaymentReference].CallbackUrl);
+
+        // Scenarios #4, #5, #10, #11: Switch ApplicationMode to LIVE while LIVE credentials are missing -> automatic fallback to genuine TEST checkout + warning!
+        userCtx.UserId = admin.Id;
+        userCtx.IsPlatformAdmin = true;
+        var adminSwitchedRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await adminRuntimeCtrl.AdminSwitchEnvironmentMode(new SwitchEnvironmentModeRequest("Live"), CancellationToken.None)).Result);
+        string adminSwitchedJson = System.Text.Json.JsonSerializer.Serialize(adminSwitchedRes.Value);
+        Assert.Contains("\"AnyProviderFallingBackToTest\":true", adminSwitchedJson);
+        Assert.DoesNotContain("sk_test_psk_secret_111", adminSwitchedJson); // Never expose secrets!
+
+        userCtx.UserId = tenant.Id;
+        userCtx.IsPlatformAdmin = false;
+        var fallbackRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await finCtrl.InitiateCheckout(
+            new InitiateGatewayCheckoutRequest(
+                PaymentPurpose.TenantAiCredits, 0m, "Flutterwave",
+                CreditsQuantity: 25m, ClientPlatform: "Android", IdempotencyKey: "idem-fallback-1"),
+            CancellationToken.None)).Result);
+        var fallbackPayment = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-fallback-1");
+        Assert.Equal("LIVE", fallbackPayment.ApplicationMode);
+        Assert.Equal("TEST", fallbackPayment.ActualProviderMode);
+        Assert.True(fallbackPayment.IsFallbackToTest);
+        Assert.Equal("Live credentials not configured", fallbackPayment.FallbackReason);
+
+        // Scenarios #3 & #9: Configure LIVE credentials -> opens genuine LIVE hosted checkout!
+        userCtx.UserId = admin.Id;
+        userCtx.IsPlatformAdmin = true;
+        await adminRuntimeCtrl.AdminUpdateRuntimeSettings(new UpdateRuntimeSettingsRequest(
+            EnvironmentMode: "Live",
+            ActivePaymentProvider: "Paystack",
+            PaystackLivePublicKey: "pk_live_real_999",
+            PaystackLiveSecretKey: "sk_live_real_secret_999",
+            FlutterwaveLivePublicKey: "FLWPUBK-real_888",
+            FlutterwaveLiveSecretKey: "FLWSECK-real_secret_888",
+            FlutterwaveLiveWebhookHash: "flw_live_hash_888"), CancellationToken.None);
+
+        userCtx.UserId = landlord.Id;
+        userCtx.IsPlatformAdmin = false;
+        userCtx.ActiveOrganisationId = org.Id;
+        var liveSubRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await finCtrl.InitiateCheckout(
+            new InitiateGatewayCheckoutRequest(
+                PaymentPurpose.LandlordSubscription, paidPlan.AnnualPrice, "Paystack", org.Id,
+                SubscriptionPlanId: paidPlan.Id, ClientPlatform: "iOS", IdempotencyKey: "idem-live-ios-1"),
+            CancellationToken.None)).Result);
+        var livePayment = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-live-ios-1");
+        Assert.Equal("LIVE", livePayment.ApplicationMode);
+        Assert.Equal("LIVE", livePayment.ActualProviderMode);
+        Assert.False(livePayment.IsFallbackToTest);
+        Assert.StartsWith("https://checkout.paystack.com/live/", livePayment.CheckoutUrl);
+
+        // Scenarios #12, #13 & #15: Mobile return trampoline never grants entitlements on its own;
+        // Pending, Unavailable, Cancelled, Failed, and Recovery states work accurately!
+        var mobileHtmlRes = Assert.IsType<Microsoft.AspNetCore.Mvc.ContentResult>(
+            finCtrl.HandleMobileCheckoutReturn(reference: livePayment.PaymentReference, provider: "Paystack", purpose: "LandlordSubscription"));
+        Assert.Contains("ogalandlord://payment-callback", mobileHtmlRes.Content);
+        // Visiting mobile-return did NOT mark payment Verified or create subscription!
+        Assert.Equal(PaymentStatus.Initiated, (await db.Payments.AsNoTracking().SingleAsync(p => p.Id == livePayment.Id)).Status);
+        Assert.Equal(0, await db.OrganisationSubscriptions.CountAsync(s => s.OrganisationId == org.Id));
+
+        // Scenario #13: Interrupted app recovery discovers PendingRecoveryTransaction
+        var myTxRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await finCtrl.GetMyPlatformPaymentTransactions(CancellationToken.None)).Result);
+        Assert.Contains(livePayment.PaymentReference, System.Text.Json.JsonSerializer.Serialize(myTxRes.Value));
+
+        // Scenario #12a: Provider timeout -> VerificationState == "Unavailable" (preserves PendingVerification for retry)
+        mockHttp.VerificationOverrides[livePayment.PaymentReference] = ("pending", null, null, null, System.Net.HttpStatusCode.GatewayTimeout);
+        var unavailStatus = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await finCtrl.GetAndVerifyPaymentStatus(livePayment.PaymentReference, ct: CancellationToken.None)).Result);
+        Assert.Contains("\"VerificationState\":\"Unavailable\"", System.Text.Json.JsonSerializer.Serialize(unavailStatus.Value));
+
+        // Scenario #12b: Provider pending -> VerificationState == "Pending"
+        mockHttp.VerificationOverrides[livePayment.PaymentReference] = ("ongoing", null, null, null, null);
+        var pendingStatus = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await finCtrl.GetAndVerifyPaymentStatus(livePayment.PaymentReference, ct: CancellationToken.None)).Result);
+        Assert.Contains("\"VerificationState\":\"Pending\"", System.Text.Json.JsonSerializer.Serialize(pendingStatus.Value));
+
+        // Scenario #12c: Provider success -> VerificationState == "Succeeded", activates LIVE subscription!
+        mockHttp.VerificationOverrides.Remove(livePayment.PaymentReference);
+        var successStatus = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await finCtrl.GetAndVerifyPaymentStatus(livePayment.PaymentReference, paidPlan.Id, ct: CancellationToken.None)).Result);
+        Assert.Contains("\"VerificationState\":\"Succeeded\"", System.Text.Json.JsonSerializer.Serialize(successStatus.Value));
+        var createdLiveSub = await db.OrganisationSubscriptions.AsNoTracking().SingleAsync(s => s.OrganisationId == org.Id);
+        Assert.False(createdLiveSub.IsTestEntitlement);
+
+        // Scenario #12d: Customer cancels unpaid checkout -> Status == Cancelled, zero credits allocated
+        userCtx.UserId = tenant.Id;
+        userCtx.ActiveOrganisationId = null;
+        mockHttp.VerificationOverrides[iosPayment.PaymentReference] = ("ongoing", null, null, null, null);
+        var cancelledStatus = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await finCtrl.GetAndVerifyPaymentStatus(iosPayment.PaymentReference, clientCancelled: true, ct: CancellationToken.None)).Result);
+        Assert.Contains("\"VerificationState\":\"Cancelled\"", System.Text.Json.JsonSerializer.Serialize(cancelledStatus.Value));
+        Assert.Equal(PaymentStatus.Cancelled, (await db.Payments.AsNoTracking().SingleAsync(p => p.Id == iosPayment.Id)).Status);
+    }
+
+    [Fact]
+    public async Task UnifiedPaymentSecurity_SegregatesTestFromLiveRevenue_BlocksTestLiveEntitlementEscalation_VerifiesWebhooks_And_RejectsTampering()
+    {
+        // Covers Mandatory Backend & Security Scenarios #16 through #24
+        var (db, userCtx, _, audit, notifs) = CreateHarness();
+        await OgaLandLordDataSeeder.EnsureAnnualSubscriptionPlansAsync(db);
+
+        var admin = new User { Email = "sec.admin@ogalandlord.ng", PhoneNumber = "+2348092000001", PasswordHash = "h", EmailVerified = true };
+        var tenantA = new User { Email = "sec.tenanta@ogalandlord.ng", PhoneNumber = "+2348092000002", PasswordHash = "h", EmailVerified = true };
+        var tenantB = new User { Email = "sec.tenantb@ogalandlord.ng", PhoneNumber = "+2348092000003", PasswordHash = "h", EmailVerified = true };
+        db.Users.AddRange(admin, tenantA, tenantB);
+        db.UserRoleAssignments.AddRange(
+            new UserRoleAssignment { UserId = admin.Id, Role = SystemRole.PlatformAdministrator },
+            new UserRoleAssignment { UserId = tenantA.Id, Role = SystemRole.Tenant },
+            new UserRoleAssignment { UserId = tenantB.Id, Role = SystemRole.Tenant });
+        await db.SaveChangesAsync();
+
+        var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Payments:PaystackSecretKey"] = "sk_test_unit_psk_123",
+            ["Payments:FlutterwaveSecretKey"] = "FLWSECK_TEST-unit_flw_123",
+            ["Payments:FlutterwaveWebhookSecretHash"] = "flw_test_verif_hash_123",
+            ["Payments:FlutterwaveLiveSecretKey"] = "FLWSECK-live_unit_flw_999",
+            ["Payments:FlutterwaveLiveWebhookHash"] = "flw_live_verif_hash_999"
+        }).Build();
+
+        var mockHttp = new MockHostedPaymentProvidersHttpHandler();
+        var gateway = new PaystackFlutterwaveGatewayService(new HttpClient(mockHttp), cfg, db);
+        var finSvc = new RentalFinanceService(db, audit, notifs);
+        var valEngine = new DeterministicValuationEngine(db);
+        var hhSvc = new HouseHuntingDiscoveryService(db, valEngine, Array.Empty<IPropertyListingConnector>(), audit, notifs);
+        var aiOrch = new GroundedAIOrchestrator(db, valEngine, hhSvc, audit, cfg, new HttpClient());
+        var finCtrl = new OgaLandLord.Api.Controllers.FinanceAndPaymentsController(db, userCtx, finSvc, hhSvc, gateway, audit);
+        var adminCtrl = new OgaLandLord.Api.Controllers.SubscriptionsAndAdminController(db, userCtx, audit);
+        var runtimeCtrl = new OgaLandLord.Api.Controllers.LookupsAndLocationsController(db, userCtx, audit, configuration: cfg);
+
+        // 1. Client environment override parameter MUST be blocked!
+        userCtx.UserId = tenantA.Id;
+        userCtx.Roles = new[] { SystemRole.Tenant };
+        var tamperCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        tamperCtx.Request.QueryString = new Microsoft.AspNetCore.Http.QueryString("?environmentMode=LIVE");
+        finCtrl.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = tamperCtx };
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            finCtrl.InitiateCheckout(new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 1000m, "Paystack", CreditsQuantity: 20m), CancellationToken.None));
+        finCtrl.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext() };
+
+        // 2. Scenarios #16, #17 & #23: TEST transaction in TEST mode records ActualProviderMode = TEST,
+        //    excludes from real revenue, and NEVER grants LIVE credits when platform switches to LIVE!
+        await finCtrl.InitiateCheckout(
+            new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 1m, "Paystack", CreditsQuantity: 40m, IdempotencyKey: "idem-test-credits"),
+            CancellationToken.None);
+        var testPay = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-test-credits");
+        Assert.Equal("TEST", testPay.ActualProviderMode);
+        Assert.Equal(2000.00m, testPay.Amount); // Server enforced 40 * ₦50 = ₦2,000 ignoring client's ₦1!
+
+        // Scenario #24: Cross-user access by Tenant B is rejected!
+        userCtx.UserId = tenantB.Id;
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            finCtrl.GetAndVerifyPaymentStatus(testPay.PaymentReference, ct: CancellationToken.None));
+
+        // Legitimate verification by Tenant A
+        userCtx.UserId = tenantA.Id;
+        await finCtrl.VerifyPaymentServerSide(testPay.PaymentReference, null, ct: CancellationToken.None);
+        Assert.Equal(40m, await aiOrch.GetTenantCreditBalanceAsync(tenantA.Id)); // Active in TEST mode
+
+        // Switch platform to LIVE mode -> Tenant A's TEST credits MUST NOT grant LIVE credits!
+        userCtx.UserId = admin.Id;
+        userCtx.IsPlatformAdmin = true;
+        await runtimeCtrl.AdminSwitchEnvironmentMode(new SwitchEnvironmentModeRequest("Live"), CancellationToken.None);
+        Assert.Equal(0m, await aiOrch.GetTenantCreditBalanceAsync(tenantA.Id)); // Zero LIVE credits!
+
+        // Verify Admin Financial Report excludes TEST transaction from real revenue!
+        var finRepBeforeLive = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await adminCtrl.GetAdminFinancialReport(1, 50, null, null, CancellationToken.None)).Result);
+        string finRepBeforeJson = System.Text.Json.JsonSerializer.Serialize(finRepBeforeLive.Value);
+        Assert.Contains("\"TotalPlatformRevenue\":0", finRepBeforeJson);
+        Assert.Contains("\"TestTransactionsVolumeExcluded\":2000", finRepBeforeJson);
+
+        // 3. Scenarios #18, #19, #20, #21, #22 & #23: LIVE Flutterwave checkout + Webhook & Verification Security!
+        userCtx.UserId = tenantA.Id;
+        userCtx.IsPlatformAdmin = false;
+
+        // Failed payment (#22) MUST NOT allocate AI credits
+        await finCtrl.InitiateCheckout(
+            new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 0m, "Flutterwave", CreditsQuantity: 20m, IdempotencyKey: "idem-flw-fail"),
+            CancellationToken.None);
+        var failedPay = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-flw-fail");
+        mockHttp.VerificationOverrides[failedPay.PaymentReference] = ("failed", null, null, null, null);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            finCtrl.VerifyPaymentServerSide(failedPay.PaymentReference, null, ct: CancellationToken.None));
+        Assert.Equal(PaymentStatus.Failed, (await db.Payments.AsNoTracking().SingleAsync(p => p.Id == failedPay.Id)).Status);
+        Assert.Equal(0m, await aiOrch.GetTenantCreditBalanceAsync(tenantA.Id));
+
+        // Currency mismatch (#21) MUST be rejected!
+        await finCtrl.InitiateCheckout(
+            new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 0m, "Flutterwave", CreditsQuantity: 20m, IdempotencyKey: "idem-flw-cur"),
+            CancellationToken.None);
+        var curMismatchPay = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-flw-cur");
+        mockHttp.VerificationOverrides[curMismatchPay.PaymentReference] = ("successful", 1000m, "USD", null, null);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            finCtrl.VerifyPaymentServerSide(curMismatchPay.PaymentReference, null, ct: CancellationToken.None));
+        Assert.Equal(PaymentStatus.Failed, (await db.Payments.AsNoTracking().SingleAsync(p => p.Id == curMismatchPay.Id)).Status);
+
+        // Amount mismatch (#20) MUST be rejected!
+        await finCtrl.InitiateCheckout(
+            new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 0m, "Flutterwave", CreditsQuantity: 30m, IdempotencyKey: "idem-flw-amt"),
+            CancellationToken.None);
+        var amtMismatchPay = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-flw-amt");
+        mockHttp.VerificationOverrides[amtMismatchPay.PaymentReference] = ("successful", 500m, "NGN", null, null);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            finCtrl.VerifyPaymentServerSide(amtMismatchPay.PaymentReference, null, ct: CancellationToken.None));
+        Assert.Equal(PaymentStatus.Failed, (await db.Payments.AsNoTracking().SingleAsync(p => p.Id == amtMismatchPay.Id)).Status);
+
+        // Genuine LIVE Flutterwave payment via signed webhook + server-side verification (#18, #19, #23)
+        await finCtrl.InitiateCheckout(
+            new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 0m, "Flutterwave", CreditsQuantity: 50m, IdempotencyKey: "idem-flw-live-ok"),
+            CancellationToken.None);
+        var liveFlwPay = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-flw-live-ok");
+        Assert.Equal("LIVE", liveFlwPay.ActualProviderMode);
+        Assert.Equal(2500.00m, liveFlwPay.Amount);
+
+        string flwWebhookJson = $"{{\"event\":\"charge.completed\",\"data\":{{\"id\":881122,\"tx_ref\":\"{liveFlwPay.PaymentReference}\",\"amount\":2500.00,\"currency\":\"NGN\",\"status\":\"successful\"}}}}";
+
+        // #18: Invalid Flutterwave verif-hash MUST be rejected (401 Unauthorized)
+        var badWhCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        badWhCtx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(flwWebhookJson));
+        badWhCtx.Request.Headers["verif-hash"] = "forged_wrong_hash";
+        finCtrl.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = badWhCtx };
+        var badWhRes = await finCtrl.ReceiveGatewayWebhook("Flutterwave", CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.UnauthorizedObjectResult>(badWhRes);
+        Assert.Equal(0m, await aiOrch.GetTenantCreditBalanceAsync(tenantA.Id));
+
+        // Valid Flutterwave webhook -> verifies server-side & allocates 50 LIVE credits!
+        var goodWhCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        goodWhCtx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(flwWebhookJson));
+        goodWhCtx.Request.Headers["verif-hash"] = "flw_live_verif_hash_999";
+        finCtrl.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = goodWhCtx };
+        var goodWhRes = await finCtrl.ReceiveGatewayWebhook("Flutterwave", CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(goodWhRes);
+        Assert.Equal(50.0000m, await aiOrch.GetTenantCreditBalanceAsync(tenantA.Id));
+
+        // #19: Replaying the exact same webhook MUST be idempotent (still 50.0000m credits, never 100!)
+        var replayWhCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        replayWhCtx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(flwWebhookJson));
+        replayWhCtx.Request.Headers["verif-hash"] = "flw_live_verif_hash_999";
+        finCtrl.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = replayWhCtx };
+        var replayWhRes = await finCtrl.ReceiveGatewayWebhook("Flutterwave", CancellationToken.None);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(replayWhRes);
+        Assert.Equal(50.0000m, await aiOrch.GetTenantCreditBalanceAsync(tenantA.Id));
+
+        // Admin Financial Report now reports ONLY the ₦2,500 LIVE payment as real revenue, keeping the ₦2,000 TEST payment excluded!
+        userCtx.UserId = admin.Id;
+        userCtx.IsPlatformAdmin = true;
+        var finRepAfterLive = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await adminCtrl.GetAdminFinancialReport(1, 50, null, null, CancellationToken.None)).Result);
+        string finRepAfterJson = System.Text.Json.JsonSerializer.Serialize(finRepAfterLive.Value);
+        Assert.Contains("\"TotalPlatformRevenue\":2500", finRepAfterJson);
+        Assert.Contains("\"TestTransactionsVolumeExcluded\":2000", finRepAfterJson);
     }
 }

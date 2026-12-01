@@ -79,10 +79,15 @@ public static class SubscriptionAccessGuard
     {
         var now = DateTime.UtcNow;
         bool anyPlansSeeded = await db.SubscriptionPlans.AsNoTracking().AnyAsync(ct);
+        var runtime = await db.PlatformRuntimeSettings.AsNoTracking()
+            .OrderByDescending(x => x.UpdatedAtUtc)
+            .FirstOrDefaultAsync(ct);
+        bool isLiveMode = runtime?.IsLiveMode == true;
 
         var activeSub = await db.OrganisationSubscriptions.AsNoTracking()
             .Include(s => s.Plan)
             .Where(s => s.OrganisationId == orgId &&
+                        (!isLiveMode || !s.IsTestEntitlement) &&
                         (s.Status == "Active" || s.Status == "Trial") &&
                         s.ExpiresAtUtc >= now &&
                         s.Plan != null &&
@@ -159,9 +164,19 @@ public static class SubscriptionAccessGuard
         CancellationToken ct = default)
     {
         var now = DateTime.UtcNow;
+        var runtime = await db.PlatformRuntimeSettings.AsNoTracking()
+            .OrderByDescending(x => x.UpdatedAtUtc)
+            .FirstOrDefaultAsync(ct);
+        bool isLiveMode = runtime?.IsLiveMode == true;
+
         var wallet = await db.TenantAiCreditWallets.AsNoTracking()
             .FirstOrDefaultAsync(w => w.UserId == userId, ct);
-        bool hasCredits = (wallet?.BalanceCredits ?? 0m) > 0m;
+        decimal effectiveCredits = wallet is null
+            ? 0m
+            : (isLiveMode
+                ? (wallet.LiveBalanceCredits > 0m || wallet.TestBalanceCredits > 0m ? wallet.LiveBalanceCredits : wallet.BalanceCredits)
+                : wallet.BalanceCredits);
+        bool hasCredits = effectiveCredits > 0m;
 
         var startOfMonth = new DateTime(now.Year, now.Month, 1, 0, 0, 0, DateTimeKind.Utc);
         int usedAi = await db.AIRequests.CountAsync(
@@ -175,7 +190,7 @@ public static class SubscriptionAccessGuard
             null,
             hasCredits ? "TENANT_AI_CREDITS" : "TENANT_PORTAL_FREE",
             hasCredits
-                ? $"AI Credits Active ({wallet!.BalanceCredits:N2} Credits)"
+                ? $"AI Credits Active ({effectiveCredits:N2} Credits)"
                 : "Free Tenant Portal (Pay-As-You-Go AI Credits)",
             "Tenant",
             !hasCredits,

@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using OgaLandLord.Application.Common;
 using OgaLandLord.Contracts.Common;
 using OgaLandLord.Contracts.Modules;
@@ -13,17 +14,26 @@ public class RentalFinanceService
     private readonly IAuditService _audit;
     private readonly INotificationService _notifications;
     private readonly IEmailService? _email;
+    private readonly IConfiguration? _config;
 
     public RentalFinanceService(
         IAppDbContext db,
         IAuditService audit,
         INotificationService notifications,
-        IEmailService? email = null)
+        IEmailService? email = null,
+        IConfiguration? config = null)
     {
         _db = db;
         _audit = audit;
         _notifications = notifications;
         _email = email;
+        _config = config;
+    }
+
+    private string BuildPortalActionUrl(string relativePath)
+    {
+        string baseUrl = (_config?["Frontend:WebBaseUrl"] ?? "https://app.ogalandlord.ng").TrimEnd('/');
+        return $"{baseUrl}/{relativePath.TrimStart('/')}";
     }
 
     public async Task<(Payment Payment, Receipt Receipt, List<PaymentAllocation> Allocations)> RecordManualRentalPaymentAsync(
@@ -120,7 +130,7 @@ public class RentalFinanceService
                     ["PropertyAndUnit"] = $"{prop?.Name} — {unit?.UnitNumber}",
                     ["PaymentMethod"] = payment.PaymentMethod,
                     ["PaymentReference"] = payment.PaymentReference,
-                    ["ActionUrl"] = "http://127.0.0.1:5173/tenant"
+                    ["ActionUrl"] = BuildPortalActionUrl("/tenant")
                 }, ct);
         }
 
@@ -151,18 +161,24 @@ public class RentalFinanceService
             !string.Equals(currency, payment.Currency, StringComparison.OrdinalIgnoreCase))
         {
             payment.Status = PaymentStatus.Failed;
+            payment.FulfilmentStatus = "Failed";
+            payment.FailureReason = $"Amount or currency mismatch (expected {payment.Currency} {payment.Amount:N2}, gateway reported {currency} {verifiedAmount:N2}).";
             _audit.LogSecurityEvent("PaymentAmountMismatch", "Critical",
                 $"Expected {payment.Currency} {payment.Amount:N2} but gateway reported {currency} {verifiedAmount:N2} for ref {paymentReference}", payment.PayerUserId);
             await _db.SaveChangesAsync(ct);
             throw new InvalidOperationException("Gateway payment amount or currency mismatch.");
         }
 
+        bool isTestTx = !string.Equals(payment.ActualProviderMode, "LIVE", StringComparison.OrdinalIgnoreCase);
+        payment.ActualProviderMode = isTestTx ? "TEST" : "LIVE";
         payment.Status = PaymentStatus.Verified;
         payment.SourceType = PaymentSourceType.GatewayVerified;
         payment.ProviderTransactionId = providerTxId;
         payment.VerifiedAtUtc = DateTime.UtcNow;
+        payment.FailureReason = null;
         payment.UpdatedAtUtc = DateTime.UtcNow;
 
+        string modePrefix = isTestTx ? "[TEST PAYMENT MODE — NO REAL MONEY] " : string.Empty;
         _db.FinancialTransactions.Add(new FinancialTransaction
         {
             OrganisationId = payment.OrganisationId,
@@ -173,7 +189,7 @@ public class RentalFinanceService
             Purpose = payment.Purpose,
             Amount = payment.Amount,
             IsCredit = true,
-            Description = $"Gateway-verified {payment.Purpose} via {payment.Provider} ({payment.PaymentReference})",
+            Description = $"{modePrefix}Gateway-verified {payment.Purpose} via {payment.Provider} ({payment.PaymentReference})",
             ActorUserId = actorUserId
         });
 
@@ -222,7 +238,7 @@ public class RentalFinanceService
                         ["PropertyAndUnit"] = propSummary,
                         ["PaymentMethod"] = payment.PaymentMethod,
                         ["PaymentReference"] = payment.PaymentReference,
-                        ["ActionUrl"] = "http://127.0.0.1:5173/tenant"
+                        ["ActionUrl"] = BuildPortalActionUrl("/tenant")
                     }, ct);
             }
         }

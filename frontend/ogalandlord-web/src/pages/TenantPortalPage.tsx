@@ -74,7 +74,11 @@ import {
   isTenancyOngoing,
 } from '@shared-ui/humanise';
 import { API_BASE, apiFetch, HUB_URL } from '../lib/api';
-import { performPlatformCheckout } from '../lib/checkout';
+import { CheckoutInput, SupportedPaymentProvider, UnifiedCheckoutConfig } from '../lib/checkout';
+import {
+  HostedCheckoutConfirmDialog,
+  UnifiedPaymentCheckoutBar,
+} from '../components/UnifiedPaymentCheckoutBar';
 import { useAuth } from '../context/AuthContext';
 import { useRuntimeMode } from '../hooks/useRuntimeMode';
 import { useNigeriaLocations } from '../hooks/useNigeriaLocations';
@@ -82,6 +86,8 @@ import {
   TenantUpcomingBillsModule,
   TenantUpcomingBillsPayload,
 } from '../components/TenantUpcomingBillsModule';
+import { hideRepairCost, isRepairCostOnlyUpdate } from '../lib/tenantPrivacy';
+import { getAccessToken } from '../lib/tokenStore';
 
 interface UploadedPhotoDraft {
   localId: string;
@@ -269,7 +275,7 @@ interface TenantAiThread {
 }
 
 export const TenantPortalPage: React.FC = () => {
-  const { user, logout, refreshMe } = useAuth();
+  const { user, loading, logout, refreshMe } = useAuth();
   const { isLiveMode } = useRuntimeMode();
   const { states: nigeriaStates, getLgasForState } = useNigeriaLocations();
   const navigate = useNavigate();
@@ -304,6 +310,13 @@ export const TenantPortalPage: React.FC = () => {
   const [creditConfig, setCreditConfig] = useState<any | null>(null);
   const [creditsToBuy, setCreditsToBuy] = useState<number>(50);
   const [buyingCredits, setBuyingCredits] = useState<boolean>(false);
+  const [creditGatewayProvider, setCreditGatewayProvider] =
+    useState<SupportedPaymentProvider>('Paystack');
+  const [creditCheckoutCfg, setCreditCheckoutCfg] = useState<UnifiedCheckoutConfig | null>(null);
+  const [pendingCreditCheckout, setPendingCreditCheckout] = useState<{
+    title: string;
+    input: CheckoutInput;
+  } | null>(null);
 
   // Maintenance Form State
   const [mntTitle, setMntTitle] = useState('');
@@ -511,6 +524,7 @@ export const TenantPortalPage: React.FC = () => {
   };
 
   useEffect(() => {
+    if (loading) return;
     if (!user) {
       navigate(isLiveMode ? '/login' : '/login?demo=tenant');
       return;
@@ -520,7 +534,7 @@ export const TenantPortalPage: React.FC = () => {
       return;
     }
     loadAllTenantData();
-  }, [user, isLiveMode]);
+  }, [user, loading]);
 
   const allTenancies: any[] = summary?.tenancies || [];
   const ongoingTenancies: any[] = allTenancies.filter(
@@ -640,9 +654,10 @@ export const TenantPortalPage: React.FC = () => {
   // Unified Real-time SignalR for Tenant (Landlord Direct, Fellow Tenant 1-on-1, Community Rooms & Live Notifications)
   useEffect(() => {
     if (!user) return;
-    const token = localStorage.getItem('ogl_access_token') || '';
     const conn = new signalR.HubConnectionBuilder()
-      .withUrl(HUB_URL, { accessTokenFactory: () => token })
+      .withUrl(HUB_URL, {
+        accessTokenFactory: () => getAccessToken() || '',
+      })
       .withAutomaticReconnect()
       .build();
     tenantHubConnRef.current = conn;
@@ -695,6 +710,11 @@ export const TenantPortalPage: React.FC = () => {
         .catch(() => {});
       if (hasActiveTenancy) {
         loadTenantUpcomingBills(activeTenancy?.id);
+        apiFetch<any>('/tenant-portal/summary')
+          .then((res) => {
+            if (res) setSummary(res);
+          })
+          .catch(() => {});
       }
     };
 
@@ -1036,7 +1056,7 @@ export const TenantPortalPage: React.FC = () => {
     }
     emitTenantTyping(selectedConvId, false);
     try {
-      const token = localStorage.getItem('ogl_access_token') || '';
+      const token = getAccessToken() || '';
       const uploadedAtts =
         filesToSend.length > 0
           ? await uploadStagedChatAttachments(
@@ -1088,7 +1108,7 @@ export const TenantPortalPage: React.FC = () => {
     }
     emitTenantTyping(roomId, false);
     try {
-      const token = localStorage.getItem('ogl_access_token') || '';
+      const token = getAccessToken() || '';
       const uploadedAtts =
         filesToSend.length > 0
           ? await uploadStagedChatAttachments(
@@ -1122,7 +1142,7 @@ export const TenantPortalPage: React.FC = () => {
 
   const handleDownloadReceipt = async (receiptId: string, receiptNumber: string) => {
     try {
-      const token = localStorage.getItem('ogl_access_token') || '';
+      const token = getAccessToken() || '';
       const res = await fetch(`${API_BASE}/receipts/${receiptId}/download`, {
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -1162,7 +1182,7 @@ export const TenantPortalPage: React.FC = () => {
 
     setUploadingPhoto(true);
     try {
-      const token = localStorage.getItem('ogl_access_token') || '';
+      const token = getAccessToken() || '';
       const publishedObjectKeys: string[] = [];
 
       for (const draft of mntPhotos) {
@@ -1234,7 +1254,7 @@ export const TenantPortalPage: React.FC = () => {
         window.open(info.url, '_blank', 'noopener,noreferrer');
         return;
       }
-      const token = localStorage.getItem('ogl_access_token');
+      const token = getAccessToken();
       const res = await fetch(`${API_BASE}/agreements/${agreementId}/download`, {
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -1395,7 +1415,7 @@ export const TenantPortalPage: React.FC = () => {
         history: historyPayload,
       });
 
-      const token = localStorage.getItem('ogl_access_token') || '';
+      const token = getAccessToken() || '';
       const streamResp = await fetch(`${API_BASE}/ai/chat/stream`, {
         method: 'POST',
         headers: {
@@ -1431,8 +1451,6 @@ export const TenantPortalPage: React.FC = () => {
             } else if (parsed.type === 'delta' && typeof parsed.data?.token === 'string') {
               if (!startedBot) {
                 startedBot = true;
-                setTypingBotId(botTurnId);
-                setSseBotId(botTurnId);
               }
               upsertBotTurn((existing) => ({
                 id: botTurnId,
@@ -1452,9 +1470,6 @@ export const TenantPortalPage: React.FC = () => {
               }));
             } else if (parsed.type === 'complete' && parsed.data) {
               const res = parsed.data;
-              if (!startedBot) {
-                setTypingBotId(botTurnId);
-              }
               setSseBotId(null);
               upsertBotTurn((existing) => ({
                 id: botTurnId,
@@ -1485,7 +1500,6 @@ export const TenantPortalPage: React.FC = () => {
           body: reqPayload,
         });
 
-        setTypingBotId(botTurnId);
         upsertBotTurn(() => ({
           id: botTurnId,
           role: 'assistant',
@@ -1519,24 +1533,24 @@ export const TenantPortalPage: React.FC = () => {
       setBanner(`Minimum purchase is ${minQty} credits.`);
       return;
     }
-    setBuyingCredits(true);
-    try {
-      const totalAmount = Number((qty * unitPrice).toFixed(2));
-      const out = await performPlatformCheckout({
+    const provInfo = creditCheckoutCfg?.providers?.[creditGatewayProvider];
+    if (provInfo && !provInfo.canProceed) {
+      setBanner(
+        provInfo.configurationError ||
+          `${creditGatewayProvider} checkout is unavailable because API credentials are not configured.`
+      );
+      return;
+    }
+    const totalAmount = Number((qty * unitPrice).toFixed(2));
+    setPendingCreditCheckout({
+      title: `${qty.toLocaleString()} Pay-As-You-Go AI Credits (${formatNaira(totalAmount)})`,
+      input: {
         purpose: 'TenantAiCredits',
         amount: totalAmount,
+        provider: creditGatewayProvider,
         creditsQuantity: qty,
-      });
-      if (out.redirectedToLiveGateway) return;
-      await loadAllTenantData();
-      setBanner(
-        `Successfully added ${qty.toLocaleString()} AI credits (${formatNaira(totalAmount)}) to your wallet!`
-      );
-    } catch (err: any) {
-      setBanner(err.message || 'Unable to complete credit purchase.');
-    } finally {
-      setBuyingCredits(false);
-    }
+      },
+    });
   };
 
   const activeGroup = TENANT_NAV_GROUPS.find((g) => g.items.some((i) => i.id === section));
@@ -1826,7 +1840,7 @@ export const TenantPortalPage: React.FC = () => {
   return (
     <div className="h-screen overflow-hidden flex bg-[#F6F7F3]">
       {/* Desktop Left Sidebar */}
-      <aside className="hidden lg:flex w-72 h-screen bg-[#123D32] text-white flex-col shrink-0 border-r border-white/10 overflow-hidden">
+      <aside className="hidden lg:flex w-72 h-screen ogl-exec-sidebar text-white flex-col shrink-0 border-r border-white/10 overflow-hidden">
         <div className="p-5 border-b border-white/10 shrink-0 space-y-2.5">
           <Link to="/">
             <BrandLogo theme="dark" size="sm" />
@@ -1895,24 +1909,24 @@ export const TenantPortalPage: React.FC = () => {
       )}
 
       {/* Main Content Area */}
-      <main className="flex-1 min-w-0 h-screen overflow-y-auto p-5 sm:p-6 lg:p-8 space-y-6">
+      <main className="flex-1 min-w-0 h-screen overflow-y-auto overflow-x-hidden p-3.5 sm:p-6 lg:p-8 space-y-5">
         {/* Top Header with Mobile Menu Button & Top-Right Profile Sign Out Dropdown */}
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#DCE3DF]">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-2 rounded-xl bg-white border border-[#D8DFDC] text-[#17211D] cursor-pointer"
+              className="lg:hidden p-2 rounded-[6px] bg-white border border-[#C5D2CC] text-[#17211D] cursor-pointer shrink-0 mt-0.5"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div>
+            <div className="min-w-0 flex-1">
               {activeGroup && (
-                <div className="text-[10.5px] font-extrabold uppercase tracking-wider text-[#16845B]">
+                <div className="text-[10.5px] font-bold uppercase tracking-wider text-[#16845B]">
                   {activeGroup.groupLabel}
                 </div>
               )}
-              <h1 className="text-xl sm:text-2xl font-extrabold text-[#17211D]">
+              <h1 className="text-lg sm:text-2xl font-bold text-[#17211D] leading-snug break-words">
                 {activeNavItem?.pageTitle || 'Tenant Portal'}
               </h1>
             </div>
@@ -2514,7 +2528,7 @@ export const TenantPortalPage: React.FC = () => {
                   </div>
                 )}
 
-                <div className="bg-[#123D32] text-white rounded-3xl p-6 sm:p-7 grid md:grid-cols-4 gap-6 tabular-nums">
+                <div className="ogl-estate-hero text-white rounded-3xl p-6 sm:p-7 grid md:grid-cols-4 gap-6 tabular-nums">
                   <div className="md:col-span-2 space-y-1.5">
                     <span className="inline-block px-2.5 py-0.5 rounded-full bg-[#16845B] text-[11px] font-bold">
                       {formatTenancyStatus(activeTenancy.status, activeTenancy.endDateUtc)} · Term v
@@ -2914,7 +2928,7 @@ export const TenantPortalPage: React.FC = () => {
                               window.open(info.url, '_blank', 'noopener,noreferrer');
                               return;
                             }
-                            const token = localStorage.getItem('ogl_access_token') || '';
+                            const token = getAccessToken() || '';
                             const res = await fetch(
                               `${API_BASE}/tenancies/${doc.tenancyId}/documents/${doc.id}/download`,
                               { headers: { Authorization: `Bearer ${token}` } }
@@ -3232,116 +3246,150 @@ export const TenantPortalPage: React.FC = () => {
             </form>
 
             <div className="lg:col-span-7 space-y-3">
-              <h3 className="font-bold text-sm">My Submitted Maintenance Tickets</h3>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-bold text-sm text-[#17211D]">
+                  Apartment Repairs &amp; Live Progress
+                </h3>
+                <span className="text-[11px] text-[#65716B]">
+                  Includes repairs reported by you &amp; scheduled by your landlord
+                </span>
+              </div>
               {(summary?.maintenanceRequests || []).length === 0 ? (
                 <p className="text-xs text-[#65716B] bg-[#F6F7F3] rounded-xl p-4">
-                  You have not reported any maintenance issues yet.
+                  No repair or maintenance requests logged on your apartment yet.
                 </p>
               ) : (
-                (summary?.maintenanceRequests || []).map((m: any) => (
-                  <div
-                    key={m.id}
-                    className="rounded-xl bg-[#F6F7F3] p-4 border border-[#E2E7E4] space-y-2.5 text-xs"
-                  >
-                    <div className="flex flex-wrap justify-between items-start gap-2">
-                      <div>
-                        <span className="font-bold text-sm text-[#17211D]">{m.title}</span>
-                        <div className="text-[11px] text-[#65716B]">
-                          Ref #{m.ticketNumber} · {m.propertyName} ({m.unitNumber})
+                (summary?.maintenanceRequests || []).map((m: any) => {
+                  const isDone =
+                    m.status === 'Resolved' || m.status === 'TenantConfirmation';
+                  const stepIdx = isDone
+                    ? 3
+                    : m.status === 'InProgress'
+                    ? 2
+                    : m.status === 'Assigned'
+                    ? 1
+                    : 0;
+                  const steps = ['Logged', 'Assigned', 'In Progress', 'Completed'];
+
+                  return (
+                    <div
+                      key={m.id}
+                      className="rounded-2xl bg-[#F6F7F3] p-4 border border-[#E2E7E4] space-y-3 text-xs"
+                    >
+                      <div className="flex flex-wrap justify-between items-start gap-2">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-bold text-sm text-[#17211D]">{m.title}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10.5px] font-bold ${
+                                m.initiatedBy === 'Landlord'
+                                  ? 'bg-[#EAF6EE] text-[#123D32]'
+                                  : 'bg-white text-[#4A5550] border border-[#E2E7E4]'
+                              }`}
+                            >
+                              {m.initiatedBy === 'Landlord'
+                                ? '🏢 Initiated by Landlord'
+                                : '👤 Reported by You'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[#65716B] mt-0.5">
+                            Ref #{m.ticketNumber} · {m.propertyName} ({m.unitNumber})
+                          </div>
                         </div>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full font-extrabold ${
+                            isDone
+                              ? 'bg-[#DCFCE7] text-[#166534] border border-[#86EFAC]'
+                              : 'bg-white border border-[#E2E7E4] text-[#123D32]'
+                          }`}
+                        >
+                          {formatMaintenanceStatus(m.status)}
+                        </span>
                       </div>
-                      <span className="px-2.5 py-0.5 rounded-full bg-white border border-[#E2E7E4] font-semibold text-[#123D32]">
-                        {formatMaintenanceStatus(m.status)}
-                      </span>
+
+                      {/* 4-Step Visual Progress Tracker */}
+                      <div className="grid grid-cols-4 gap-1.5 pt-0.5">
+                        {steps.map((lbl, idx) => {
+                          const reached = idx <= stepIdx;
+                          return (
+                            <div key={lbl} className="space-y-1">
+                              <div
+                                className={`h-1.5 rounded-full ${
+                                  reached ? 'bg-[#16845B]' : 'bg-[#D8DFDC]'
+                                }`}
+                              />
+                              <div
+                                className={`text-[10.5px] font-bold truncate ${
+                                  reached ? 'text-[#123D32]' : 'text-[#8C9A93]'
+                                }`}
+                              >
+                                {lbl}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <p className="text-[#4A5550] leading-relaxed">{m.description}</p>
+
+                      {m.assignedContractorOrStaffName && (
+                        <div className="text-[11px] font-semibold text-[#123D32]">
+                          👷 Assigned Technician: {m.assignedContractorOrStaffName}
+                          {m.assignedContractorPhone ? ` (${m.assignedContractorPhone})` : ''}
+                        </div>
+                      )}
+
+                      {isDone && m.resolutionNotes && (
+                        <div className="rounded-xl bg-[#EAF6EE] border border-[#B7E4C7] px-3 py-2 text-[11.5px] text-[#123D32]">
+                          <strong>✓ Completion Note:</strong> {hideRepairCost(m.resolutionNotes)}
+                        </div>
+                      )}
+
+                      {m.photos?.length > 0 && (
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          {m.photos.map((ph: any) => (
+                            <img
+                              key={ph.id}
+                              src={ph.url}
+                              alt={m.title}
+                              onClick={() =>
+                                setLightbox({
+                                  open: true,
+                                  images: m.photos.map((x: any) => x.url),
+                                  initialIndex: 0,
+                                  title: m.title,
+                                  subtitle: `Ticket #${m.ticketNumber}`,
+                                })
+                              }
+                              className="w-16 h-16 rounded-lg object-cover border border-[#E2E7E4] cursor-zoom-in"
+                            />
+                          ))}
+                        </div>
+                      )}
+
+                      {Array.isArray(m.updates) && m.updates.length > 0 && (
+                        <div className="pt-2 border-t border-[#E2E7E4] space-y-1">
+                          {m.updates
+                            .filter((up: any) => !isRepairCostOnlyUpdate(up.note))
+                            .slice(-3)
+                            .map((up: any) => (
+                            <div
+                              key={up.id}
+                              className="flex items-center justify-between gap-2 text-[11px] text-[#65716B]"
+                            >
+                              <span className="truncate">• {hideRepairCost(up.note)}</span>
+                              <span className="shrink-0">
+                                {up.createdAtUtc
+                                  ? new Date(up.createdAtUtc).toLocaleDateString()
+                                  : ''}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
-
-                    <p className="text-[#4A5550]">{m.description}</p>
-
-                    {m.assignedContractorOrStaffName && (
-                      <div className="text-[11px] font-semibold text-[#123D32]">
-                        Assigned Technician: {m.assignedContractorOrStaffName}
-                      </div>
-                    )}
-
-                    {m.photos?.length > 0 && (
-                      <div className="flex flex-wrap gap-2 pt-1">
-                        {m.photos.map((ph: any) => (
-                          <img
-                            key={ph.id}
-                            src={ph.url}
-                            alt={m.title}
-                            onClick={() =>
-                              setLightbox({
-                                open: true,
-                                images: m.photos.map((x: any) => x.url),
-                                initialIndex: 0,
-                                title: m.title,
-                                subtitle: `Ticket #${m.ticketNumber}`,
-                              })
-                            }
-                            className="w-16 h-16 rounded-lg object-cover border border-[#E2E7E4] cursor-zoom-in"
-                          />
-                        ))}
-                      </div>
-                    )}
-
-                    {m.status === 'Resolved' && (
-                      <div className="flex gap-2 pt-1">
-                        <ActionButton
-                          variant="primary"
-                          size="xs"
-                          onClick={async () => {
-                            await apiFetch(`/maintenance/${m.id}/tenant-feedback`, {
-                              method: 'POST',
-                              body: JSON.stringify({ confirmed: true }),
-                            });
-                            await loadAllTenantData();
-                          }}
-                        >
-                          Confirm Repair Fixed
-                        </ActionButton>
-                        <ActionButton
-                          variant="danger"
-                          size="xs"
-                          onClick={() => {
-                            requestStyledPrompt({
-                              title: 'Reopen Maintenance Request',
-                              description:
-                                'Let your landlord or property manager know what still needs attention on this repair.',
-                              badgeLabel: 'Tenant Repair Feedback',
-                              tone: 'danger',
-                              confirmText: 'Send Feedback & Reopen',
-                              fields: [
-                                {
-                                  key: 'reason',
-                                  label: 'What still needs attention?',
-                                  placeholder:
-                                    'e.g. The pipe under the kitchen sink is still dripping slightly',
-                                  type: 'textarea',
-                                },
-                              ],
-                              onSubmit: async ({ reason }) => {
-                                await apiFetch(`/maintenance/${m.id}/tenant-feedback`, {
-                                  method: 'POST',
-                                  body: JSON.stringify({
-                                    confirmed: false,
-                                    disputeOrReopenReason: reason,
-                                  }),
-                                });
-                                setBanner(
-                                  'Updated repair status — your landlord has been notified of what still needs attention.'
-                                );
-                                await loadAllTenantData();
-                              },
-                            });
-                          }}
-                        >
-                          Still Needs Attention
-                        </ActionButton>
-                      </div>
-                    )}
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
@@ -4284,42 +4332,16 @@ export const TenantPortalPage: React.FC = () => {
                           <Bot className="w-4 h-4" />
                         </div>
                         <div className="flex-1 min-w-0 space-y-3">
-                          {(typingBotId === turn.id || sseBotId === turn.id) && (
-                            <div className="flex items-center justify-end text-[10.5px]">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSseBotId(null);
-                                  setTypingBotId(null);
-                                }}
-                                className="text-[10.5px] font-bold text-[#16845B] hover:underline cursor-pointer"
-                              >
-                                Skip streaming
-                              </button>
-                            </div>
-                          )}
-
                           <ChatGptMarkdownStream
                             content={(turn.content || '').replace(
                               /\*\*Deterministic(?:\s+Direct)?\s+Answer:\*\*\s*/gi,
                               ''
                             )}
-                            animate={typingBotId === turn.id || sseBotId === turn.id}
-                            forceCursor={sseBotId === turn.id}
-                            onProgress={() =>
-                              aiEndRef.current?.scrollIntoView({
-                                behavior: 'smooth',
-                                block: 'end',
-                              })
-                            }
-                            onComplete={() => {
-                              setTypingBotId((curr) => (curr === turn.id ? null : curr));
-                            }}
+                            animate={false}
+                            forceCursor={false}
                           />
 
-                          {typingBotId !== turn.id &&
-                            sseBotId !== turn.id &&
-                            Array.isArray(turn.recommendedAds) &&
+                          {Array.isArray(turn.recommendedAds) &&
                             turn.recommendedAds.length > 0 && (
                             <div className="grid md:grid-cols-2 gap-3 pt-1">
                               {turn.recommendedAds.map((ad: any) => {
@@ -4402,22 +4424,24 @@ export const TenantPortalPage: React.FC = () => {
                             </div>
                           )}
 
-                          {typingBotId !== turn.id &&
-                            sseBotId !== turn.id &&
-                            Array.isArray(turn.followUpPrompts) &&
+                          {Array.isArray(turn.followUpPrompts) &&
                             turn.followUpPrompts.length > 0 && (
-                              <div className="flex flex-wrap gap-1.5 pt-1">
-                                {turn.followUpPrompts.map((fp) => (
-                                  <button
-                                    key={fp}
-                                    type="button"
-                                    disabled={aiLoading}
-                                    onClick={() => handleSendTenantAiPrompt(fp, turn.domain)}
-                                    className="px-3 py-1.5 rounded-full bg-[#F6F7F3] hover:bg-[#EAF6EE] border border-[#E2E7E4] hover:border-[#16845B] text-xs font-medium text-[#17211D] cursor-pointer"
-                                  >
-                                    {fp}
-                                  </button>
-                                ))}
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 min-w-0 max-w-full">
+                                {turn.followUpPrompts.map((rawFp) => {
+                                  const fp = String(rawFp || '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').trim();
+                                  return (
+                                    <button
+                                      key={fp}
+                                      type="button"
+                                      disabled={aiLoading}
+                                      onClick={() => handleSendTenantAiPrompt(fp, turn.domain)}
+                                      className="flex items-start gap-2 w-full max-w-full min-w-0 px-3 py-2 rounded-[6px] bg-[#EEF8F2] hover:bg-[#D9F2E4] border border-[#BFE6D0] hover:border-[#16845B] text-xs font-semibold text-[#075B3D] cursor-pointer text-left whitespace-normal break-words leading-snug"
+                                    >
+                                      <span className="shrink-0 mt-0.5">↳</span>
+                                      <span className="flex-1 min-w-0 whitespace-normal break-words">{fp}</span>
+                                    </button>
+                                  );
+                                })}
                               </div>
                             )}
                         </div>
@@ -4426,14 +4450,8 @@ export const TenantPortalPage: React.FC = () => {
                   )}
 
                   {aiLoading && !sseBotId && (
-                    <div className="flex items-center gap-3 text-xs font-semibold text-[#65716B]">
-                      <span className="w-8 h-8 rounded-full bg-[#123D32] text-[#6EE7B7] flex items-center justify-center shrink-0">
-                        <Bot className="w-4 h-4 animate-pulse" />
-                      </span>
-                      <span className="flex items-center gap-2">
-                        <span className="w-2 h-2 rounded-full bg-[#16845B] animate-ping" />
-                        {aiStatusText}
-                      </span>
+                    <div className="text-xs font-medium text-[#5B6862]">
+                      {aiStatusText}
                     </div>
                   )}
                   <div ref={aiEndRef} />
@@ -4904,24 +4922,35 @@ export const TenantPortalPage: React.FC = () => {
                 </p>
               </div>
 
+              <UnifiedPaymentCheckoutBar
+                selectedProvider={creditGatewayProvider}
+                onSelectProvider={setCreditGatewayProvider}
+                onConfigLoaded={setCreditCheckoutCfg}
+              />
+
               <div className="grid sm:grid-cols-4 gap-3 text-xs">
-                {[25, 50, 100, 250].map((pack) => (
-                  <button
-                    key={pack}
-                    type="button"
-                    disabled={buyingCredits}
-                    onClick={() => {
-                      setCreditsToBuy(pack);
-                      handlePurchaseCredits(pack);
-                    }}
-                    className="p-4 rounded-2xl border border-[#E2E7E4] hover:border-[#16845B] bg-[#F6F7F3] hover:bg-[#EAF6EE] text-left space-y-1 cursor-pointer transition-colors"
-                  >
-                    <div className="font-extrabold text-sm text-[#123D32]">{pack} Credits</div>
-                    <div className="font-bold text-[#16845B]">
-                      {formatNaira(pack * pricePerCreditNgn)}
-                    </div>
-                  </button>
-                ))}
+                {[25, 50, 100, 250].map((pack) => {
+                  const provBlocked =
+                    creditCheckoutCfg?.providers?.[creditGatewayProvider] != null &&
+                    !creditCheckoutCfg.providers[creditGatewayProvider].canProceed;
+                  return (
+                    <button
+                      key={pack}
+                      type="button"
+                      disabled={buyingCredits || provBlocked}
+                      onClick={() => {
+                        setCreditsToBuy(pack);
+                        handlePurchaseCredits(pack);
+                      }}
+                      className="p-4 rounded-2xl border border-[#E2E7E4] hover:border-[#16845B] bg-[#F6F7F3] hover:bg-[#EAF6EE] text-left space-y-1 cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <div className="font-extrabold text-sm text-[#123D32]">{pack} Credits</div>
+                      <div className="font-bold text-[#16845B]">
+                        {formatNaira(pack * pricePerCreditNgn)}
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
 
               <div className="flex flex-wrap items-end gap-3 pt-2 text-xs">
@@ -4940,14 +4969,78 @@ export const TenantPortalPage: React.FC = () => {
                 <ActionButton
                   variant="primary"
                   size="md"
+                  disabled={
+                    creditCheckoutCfg?.providers?.[creditGatewayProvider] != null &&
+                    !creditCheckoutCfg.providers[creditGatewayProvider].canProceed
+                  }
                   loading={buyingCredits}
-                  loadingText="Processing…"
+                  loadingText="Preparing Checkout…"
                   onClick={() => handlePurchaseCredits()}
                 >
-                  Buy {creditsToBuy} Credits ({formatNaira(creditsToBuy * pricePerCreditNgn)})
+                  Buy {creditsToBuy} Credits via {creditGatewayProvider} ({formatNaira(creditsToBuy * pricePerCreditNgn)})
                 </ActionButton>
               </div>
+
+              <HostedCheckoutConfirmDialog
+                open={pendingCreditCheckout !== null}
+                itemTitle={pendingCreditCheckout?.title || ''}
+                input={pendingCreditCheckout?.input || null}
+                onClose={() => setPendingCreditCheckout(null)}
+                onError={(msg) => setBanner(msg)}
+              />
             </div>
+
+            {Array.isArray(creditWallet?.purchases) && creditWallet.purchases.length > 0 && (
+              <div className="bg-white rounded-2xl border border-[#E2E7E4] p-6 space-y-3">
+                <h3 className="font-bold text-base text-[#17211D]">Credit Purchase History</h3>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-[#F6F7F3] text-[#65716B]">
+                      <tr>
+                        <th className="p-2.5">Date</th>
+                        <th className="p-2.5">Reference</th>
+                        <th className="p-2.5">Mode</th>
+                        <th className="p-2.5 text-right">Credits</th>
+                        <th className="p-2.5 text-right">Amount</th>
+                        <th className="p-2.5 text-right">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E2E7E4]">
+                      {creditWallet.purchases.map((p: any) => (
+                        <tr key={p.id}>
+                          <td className="p-2.5 text-[#65716B]">
+                            {new Date(p.createdAtUtc).toLocaleDateString()}
+                          </td>
+                          <td className="p-2.5 font-mono font-bold text-[#123D32]">
+                            {p.paymentReference}
+                          </td>
+                          <td className="p-2.5">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-extrabold ${
+                                p.actualProviderMode === 'LIVE'
+                                  ? 'bg-[#E9F6EE] text-[#075B3D]'
+                                  : 'bg-amber-100 text-amber-900 border border-amber-300'
+                              }`}
+                            >
+                              {p.actualProviderMode === 'LIVE' ? 'LIVE' : 'TEST'}
+                            </span>
+                          </td>
+                          <td className="p-2.5 text-right font-bold text-[#17211D]">
+                            +{Number(p.creditsPurchased || 0).toLocaleString()} cr
+                          </td>
+                          <td className="p-2.5 text-right font-extrabold text-[#123D32]">
+                            {formatNaira(p.amountPaidNgn)}
+                          </td>
+                          <td className="p-2.5 text-right font-semibold text-[#16845B]">
+                            {p.status}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
 
             {Array.isArray(creditWallet?.usageLogs) && creditWallet.usageLogs.length > 0 && (
               <div className="bg-white rounded-2xl border border-[#E2E7E4] p-6 space-y-3">

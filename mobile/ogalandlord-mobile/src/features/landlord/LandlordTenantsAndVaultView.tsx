@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Platform,
   ScrollView,
   StyleSheet,
@@ -12,7 +11,7 @@ import {
 } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
-import { COLORS, formatNaira, formatShortDate } from '../../theme/colors';
+import { COLORS, FLAT_GLOSS, formatNaira, formatShortDate } from '../../theme/colors';
 import {
   RENT_CYCLE_OPTIONS,
   TENANCY_DOCUMENT_CATEGORIES,
@@ -26,13 +25,16 @@ import {
 import { openExternalUrlSafely } from '../../components/CommonUI';
 import { usePreferences } from '../../i18n/translations';
 import {
+  AppIcon,
   ConfirmActionModal,
   DangerButton,
   EmptyStateCard,
   FormField,
+  MobileSubScreenHeader,
   PickerModalField,
   PrimaryButton,
   SecondaryButton,
+  SegmentedTabBar,
   StatusBadge,
   StepProgressHeader,
 } from '../../design-system/DesignSystem';
@@ -456,6 +458,504 @@ export const LandlordTenantsAndVaultView: React.FC<{
 
   const selectedEligibleUnit = eligibleUnits.find((u) => u.unitId === roUnitId);
 
+  if (rentOutOpen) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title="Rent Out Apartment"
+          subtitle="Allocate a vacant apartment, upload signed agreement & send invite code"
+          backLabel="Back to Tenancies"
+          onBack={() => setRentOutOpen(false)}
+        />
+        <View style={{ padding: 14, gap: 13, ...FLAT_GLOSS.card }}>
+          {eligibleUnits.length === 0 ? (
+            <EmptyStateCard
+              icon="home"
+              title="No Vacant Enabled Apartments"
+              message="All enabled apartments are currently occupied, or disabled. Add a new apartment or mark an existing one vacant first."
+            />
+          ) : roStep === 1 ? (
+            <>
+              <StepProgressHeader
+                currentStep={1}
+                totalSteps={4}
+                stepTitle="Select Vacant Enabled Apartment"
+              />
+              <PickerModalField
+                label="Choose Vacant Apartment"
+                value={roUnitId}
+                options={eligibleUnits.map((u) => ({
+                  value: u.unitId,
+                  label: u.label,
+                  subtitle: u.subtitle,
+                }))}
+                searchable
+                onSelect={(uId) => {
+                  const found = eligibleUnits.find((x) => x.unitId === uId);
+                  setRoUnitId(uId);
+                  if (found) {
+                    setRoPropertyId(found.propertyId);
+                    setRoRent(String(found.unit.standardRentAmount ?? 0));
+                    setRoService(String(found.unit.annualServiceCharge ?? 0));
+                    setRoDeposit(String(found.unit.cautionDepositAmount ?? 0));
+                    setRoFrequency(found.unit.rentFrequency || 'Annual');
+                  }
+                }}
+              />
+              <PrimaryButton
+                icon="arrow-right"
+                label="Next: Tenant Information"
+                disabled={!roUnitId}
+                onPress={() => setRoStep(2)}
+              />
+            </>
+          ) : roStep === 2 ? (
+            <>
+              <StepProgressHeader
+                currentStep={2}
+                totalSteps={4}
+                stepTitle="Enter Tenant Details"
+              />
+              <FormField
+                label="Tenant Full Name"
+                value={roFullName}
+                onChangeText={setRoFullName}
+                placeholder="e.g. Amina Bello"
+                autoCapitalize="words"
+              />
+              <FormField
+                label="Tenant Email Address (Receives Invite Code)"
+                value={roEmail}
+                onChangeText={setRoEmail}
+                placeholder="amina.bello@email.com"
+                keyboardType="email-address"
+                autoCapitalize="none"
+              />
+              <FormField
+                label="Tenant Phone Number"
+                value={roPhone}
+                onChangeText={setRoPhone}
+                placeholder="+2348030000000"
+                keyboardType="phone-pad"
+              />
+              <View style={{ flexDirection: 'row', gap: 10 }}>
+                <SecondaryButton icon="arrow-left" label="Back" onPress={() => setRoStep(1)} style={{ flex: 1 }} />
+                <PrimaryButton
+                  icon="arrow-right"
+                  label="Next: Lease & Rent"
+                  disabled={!roFullName.trim() || !roEmail.trim() || !roPhone.trim()}
+                  onPress={() => setRoStep(3)}
+                  style={{ flex: 1.5 }}
+                />
+              </View>
+            </>
+          ) : roStep === 3 ? (
+            <>
+              <StepProgressHeader
+                currentStep={3}
+                totalSteps={4}
+                stepTitle="Lease Dates & Contracted Charges"
+              />
+              <View style={{ flexDirection: 'row', gap: 10 }}>
+                <View style={{ flex: 1 }}>
+                  <FormField
+                    label="Start Date (YYYY-MM-DD)"
+                    value={roStartDate}
+                    onChangeText={setRoStartDate}
+                    autoCapitalize="none"
+                  />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <FormField
+                    label="End Date (YYYY-MM-DD)"
+                    value={roEndDate}
+                    onChangeText={setRoEndDate}
+                    autoCapitalize="none"
+                  />
+                </View>
+              </View>
+
+              <PickerModalField
+                label="Rent Cycle"
+                value={roFrequency}
+                options={RENT_CYCLE_OPTIONS}
+                onSelect={setRoFrequency}
+              />
+
+              <FormField
+                label="Contracted Rent (₦)"
+                value={roRent}
+                onChangeText={setRoRent}
+                keyboardType="numeric"
+              />
+
+              <View style={{ flexDirection: 'row', gap: 10 }}>
+                <View style={{ flex: 1 }}>
+                  <FormField
+                    label="Service Charge (₦)"
+                    value={roService}
+                    onChangeText={setRoService}
+                    keyboardType="numeric"
+                  />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <FormField
+                    label="Caution Deposit (₦)"
+                    value={roDeposit}
+                    onChangeText={setRoDeposit}
+                    keyboardType="numeric"
+                  />
+                </View>
+              </View>
+
+              <View style={{ flexDirection: 'row', gap: 10 }}>
+                <SecondaryButton icon="arrow-left" label="Back" onPress={() => setRoStep(2)} style={{ flex: 1 }} />
+                <PrimaryButton
+                  icon="arrow-right"
+                  label="Next: Agreement"
+                  disabled={!(Number(roRent) > 0)}
+                  onPress={() => setRoStep(4)}
+                  style={{ flex: 1.5 }}
+                />
+              </View>
+            </>
+          ) : (
+            <>
+              <StepProgressHeader
+                currentStep={4}
+                totalSteps={4}
+                stepTitle="Upload Agreement, Confirm Direct Payment & Submit"
+              />
+
+              <View style={styles.agreementUploadCard}>
+                <Text style={{ fontSize: fs(13.5), fontWeight: '800', color: COLORS.charcoal }}>
+                  1. Upload Signed Tenancy Agreement (Mandatory)
+                </Text>
+                {roAgreementFile ? (
+                  <View style={styles.attachedFilePill}>
+                    <Text style={{ flex: 1, fontSize: fs(12.5), fontWeight: '700', color: COLORS.deepGreen }}>
+                      {roAgreementFile.name}
+                    </Text>
+                    <TouchableOpacity onPress={() => setRoAgreementFile(null)}>
+                      <Text style={{ color: COLORS.error, fontWeight: '800' }}>Change</Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : (
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
+                    <PrimaryButton
+                      icon="paperclip"
+                      label="Pick PDF / File"
+                      onPress={() => pickAgreementDocument(false)}
+                      style={{ flex: 1 }}
+                    />
+                    <SecondaryButton
+                      icon="camera"
+                      label="Snap Photo"
+                      onPress={() => pickAgreementDocument(true)}
+                      style={{ flex: 1 }}
+                    />
+                  </View>
+                )}
+              </View>
+
+              <TouchableOpacity
+                accessible
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: roConfirmedPaid }}
+                onPress={() => setRoConfirmedPaid((v) => !v)}
+                activeOpacity={0.85}
+                style={[
+                  styles.confirmCheckCard,
+                  roConfirmedPaid && { borderColor: COLORS.emerald, backgroundColor: COLORS.softMint },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.checkBoxSquare,
+                    roConfirmedPaid && { backgroundColor: COLORS.emerald },
+                  ]}
+                >
+                  {roConfirmedPaid ? (
+                    <Text style={{ color: COLORS.white, fontWeight: '900' }}>✓</Text>
+                  ) : null}
+                </View>
+                <Text style={{ flex: 1, fontSize: fs(12.5), fontWeight: '700', color: COLORS.charcoal }}>
+                  2. I confirm that {formatNaira(roRent)} rent and applicable charges have already been paid directly to me outside OgaLandLord.
+                </Text>
+              </TouchableOpacity>
+
+              <View style={styles.reviewSummaryBox}>
+                <Text style={styles.microLabel}>REVIEW BEFORE CREATING TENANCY</Text>
+                <Text style={{ fontSize: fs(13), fontWeight: '800', color: COLORS.forest }}>
+                  {selectedEligibleUnit?.label}
+                </Text>
+                <Text style={{ fontSize: fs(12.5), color: COLORS.charcoal }}>
+                  Tenant: {roFullName} ({roEmail} · {roPhone})
+                </Text>
+                <Text style={{ fontSize: fs(12.5), color: COLORS.charcoal }}>
+                  Dates: {roStartDate} to {roEndDate}
+                </Text>
+                <Text style={{ fontSize: fs(12.5), fontWeight: '700', color: COLORS.charcoal }}>
+                  Rent: {formatNaira(roRent)} · Service: {formatNaira(roService)} · Deposit:{' '}
+                  {formatNaira(roDeposit)}
+                </Text>
+              </View>
+
+              <View style={{ flexDirection: 'row', gap: 10 }}>
+                <SecondaryButton icon="arrow-left" label="Back" onPress={() => setRoStep(3)} style={{ flex: 1 }} />
+                <PrimaryButton
+                  icon="check"
+                  label="Submit Tenancy"
+                  loading={submittingRentOut}
+                  disabled={!roAgreementFile || !roConfirmedPaid}
+                  onPress={handleSubmitRentOut}
+                  style={{ flex: 1.5 }}
+                />
+              </View>
+            </>
+          )}
+        </View>
+      </View>
+    );
+  }
+
+  if (overviewOpen) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title="Tenancy Overview & Document Vault"
+          subtitle="Signed agreements, supporting inspection documents & historical lease terms"
+          backLabel="Back to Tenancies"
+          onBack={() => setOverviewOpen(false)}
+        />
+
+        {loadingOverview || !overviewData ? (
+          <View style={{ padding: 30, alignItems: 'center', ...FLAT_GLOSS.card }}>
+            <ActivityIndicator size="large" color={COLORS.emerald} />
+          </View>
+        ) : (
+          <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+            <View style={styles.reviewSummaryBox}>
+              <Text style={{ fontSize: fs(16), fontWeight: '800', color: COLORS.forest }}>
+                {overviewData.tenant?.fullName}
+              </Text>
+              <Text style={{ fontSize: fs(12.5), color: COLORS.charcoal }}>
+                {overviewData.propertyAndApartment?.propertyName} —{' '}
+                {overviewData.propertyAndApartment?.unitNumber}
+              </Text>
+              <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
+                {overviewData.tenant?.email} · {overviewData.tenant?.phoneNumber}
+              </Text>
+              <Text style={{ fontSize: fs(12.5), fontWeight: '800', color: COLORS.charcoal, marginTop: 4 }}>
+                Term v{overviewData.tenancy?.currentTermVersion} · Rent:{' '}
+                {formatNaira(overviewData.tenancy?.rentAmount)} · Service:{' '}
+                {formatNaira(overviewData.tenancy?.serviceChargeAmount)}
+              </Text>
+            </View>
+
+            <Text style={styles.microLabel}>SIGNED TENANCY AGREEMENT</Text>
+            {(overviewData.agreements || []).length === 0 ? (
+              <Text style={{ fontSize: fs(12.5), color: COLORS.slate }}>
+                No agreement uploaded yet. Upload below under Signed Tenancy Agreement.
+              </Text>
+            ) : (
+              (overviewData.agreements || []).map((agr: any) => (
+                <View key={agr.id} style={styles.vaultRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontSize: fs(13.5), fontWeight: '800' }}>
+                      {agr.title} (v{agr.currentVersion})
+                    </Text>
+                    <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
+                      {agr.fileName || 'Agreement Document'} · {agr.status}
+                    </Text>
+                  </View>
+                  <SecondaryButton
+                    label="Open"
+                    onPress={() =>
+                      handleOpenAgreementOrDocUrl('agreement', overviewData.tenancy.id, agr.id)
+                    }
+                  />
+                </View>
+              ))
+            )}
+
+            <Text style={styles.microLabel}>SUPPORTING VAULT DOCUMENTS</Text>
+            {(overviewData.documents || []).length === 0 ? (
+              <Text style={{ fontSize: fs(12.5), color: COLORS.slate }}>
+                No supporting inspection, house rules, receipt, or addendum documents uploaded yet.
+              </Text>
+            ) : (
+              (overviewData.documents || []).map((doc: any) => (
+                <View key={doc.id} style={styles.vaultDocCard}>
+                  <View style={styles.headerBetween}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ fontSize: fs(13.5), fontWeight: '800' }}>
+                        {doc.title}
+                      </Text>
+                      <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
+                        {doc.documentCategory} · {doc.originalFileName}
+                      </Text>
+                    </View>
+                    <StatusBadge
+                      label={doc.isSharedWithTenant ? 'Shared w/ Tenant' : 'Private'}
+                      tone={doc.isSharedWithTenant ? 'success' : 'neutral'}
+                    />
+                  </View>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+                    <TouchableOpacity
+                      onPress={() =>
+                        handleOpenAgreementOrDocUrl('doc', overviewData.tenancy.id, doc.id)
+                      }
+                      style={styles.smallVaultBtn}
+                    >
+                      <Text style={styles.smallVaultBtnText}>Preview / Download</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      onPress={() => handleToggleShareWithTenant(overviewData.tenancy.id, doc)}
+                      style={styles.smallVaultBtn}
+                    >
+                      <Text style={styles.smallVaultBtnText}>
+                        {doc.isSharedWithTenant ? 'Unshare' : 'Share w/ Tenant'}
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      onPress={() =>
+                        setDeleteDocTarget({
+                          tenancyId: overviewData.tenancy.id,
+                          docId: doc.id,
+                          title: doc.title,
+                        })
+                      }
+                      style={[styles.smallVaultBtn, { backgroundColor: COLORS.errorBg }]}
+                    >
+                      <Text style={[styles.smallVaultBtnText, { color: COLORS.error }]}>
+                        Delete
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ))
+            )}
+
+            <View style={styles.agreementUploadCard}>
+              <Text style={{ fontSize: fs(13.5), fontWeight: '800', color: COLORS.charcoal }}>
+                Upload to Document Vault
+              </Text>
+              <PickerModalField
+                label="Document Category"
+                value={vaultDocCategory}
+                options={TENANCY_DOCUMENT_CATEGORIES}
+                onSelect={setVaultDocCategory}
+              />
+              <FormField
+                label="Document Title (Optional)"
+                value={vaultDocTitle}
+                onChangeText={setVaultDocTitle}
+                placeholder="e.g. Move-In Checklist — Jan 2026"
+              />
+              {vaultDocCategory !== 'SignedTenancyAgreement' ? (
+                <View style={styles.headerBetween}>
+                  <Text style={{ fontSize: fs(13), fontWeight: '700' }}>
+                    Share immediately with tenant?
+                  </Text>
+                  <Switch
+                    value={vaultShareWithTenant}
+                    onValueChange={setVaultShareWithTenant}
+                    trackColor={{ false: '#CBD5D0', true: COLORS.emerald }}
+                  />
+                </View>
+              ) : null}
+              <PrimaryButton
+                icon="upload"
+                label="Select PDF / Image & Upload"
+                loading={uploadingVaultDoc}
+                onPress={handleUploadVaultDocument}
+              />
+            </View>
+
+            {(overviewData.tenancy?.terms || []).length > 1 ? (
+              <View style={{ gap: 6 }}>
+                <Text style={styles.microLabel}>HISTORICAL LEASE TERMS (PRESERVED)</Text>
+                {(overviewData.tenancy.terms || []).map((tm: any) => (
+                  <View key={tm.id} style={styles.vaultRow}>
+                    <Text style={{ fontSize: fs(12.5), fontWeight: '700' }}>
+                      Version {tm.versionNumber}: {formatShortDate(tm.startDateUtc)} –{' '}
+                      {formatShortDate(tm.endDateUtc)} · {formatNaira(tm.rentAmount)}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+          </View>
+        )}
+
+        <ConfirmActionModal
+          visible={Boolean(deleteDocTarget)}
+          title="Delete Vault Document?"
+          message={`Remove "${deleteDocTarget?.title}" from this tenancy's document vault?`}
+          confirmLabel="Delete Document"
+          destructive
+          onConfirm={handleConfirmDeleteDoc}
+          onCancel={() => setDeleteDocTarget(null)}
+        />
+      </View>
+    );
+  }
+
+  if (renewTarget) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title={`Renew Lease — ${renewTarget.tenantName}`}
+          subtitle="Creates a new lease term version while keeping historical lease dates and rent records intact."
+          backLabel="Back to Tenancies"
+          onBack={() => setRenewTarget(null)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <FormField
+            label="New Start Date (YYYY-MM-DD)"
+            value={rnStartDate}
+            onChangeText={setRnStartDate}
+            autoCapitalize="none"
+          />
+          <FormField
+            label="New End Date (YYYY-MM-DD)"
+            value={rnEndDate}
+            onChangeText={setRnEndDate}
+            autoCapitalize="none"
+          />
+          <FormField
+            label="Renewed Rent Amount (₦)"
+            value={rnRent}
+            onChangeText={setRnRent}
+            keyboardType="numeric"
+          />
+          <FormField
+            label="Renewed Service Charge (₦)"
+            value={rnService}
+            onChangeText={setRnService}
+            keyboardType="numeric"
+          />
+          <FormField
+            label="Renewal Notes (Optional)"
+            value={rnNotes}
+            onChangeText={setRnNotes}
+            placeholder="e.g. Mutual 12-month renewal"
+          />
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <SecondaryButton label="Cancel" onPress={() => setRenewTarget(null)} style={{ flex: 1 }} />
+            <PrimaryButton
+              label="Confirm Renewal"
+              loading={savingRenew}
+              onPress={handleSaveRenewal}
+              style={{ flex: 1.4 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
   return (
     <View style={{ gap: 14 }}>
       {feedback ? (
@@ -482,54 +982,33 @@ export const LandlordTenantsAndVaultView: React.FC<{
         </View>
       ) : null}
 
-      <View style={styles.headerBetween}>
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text
-            style={[styles.heading, { fontSize: fs(17) }]}
-            numberOfLines={1}
-            adjustsFontSizeToFit
-          >
+      <View style={[styles.headerBetween, { flexWrap: 'wrap' }]}>
+        <View style={{ flex: 1, minWidth: 180 }}>
+          <Text style={[styles.heading, { fontSize: fs(17.5) }]}>
             Tenants &amp; Leases
           </Text>
-          <Text style={[styles.subText, { fontSize: fs(12) }]} numberOfLines={2}>
+          <Text style={[styles.subText, { fontSize: fs(12) }]}>
             Manage leases, invitations, renewals &amp; document vault
           </Text>
         </View>
         <PrimaryButton
-          icon="🔑"
-          label="Rent Out"
+          icon="key"
+          label="Rent Out Apartment"
           onPress={() => openRentOutWizard()}
         />
       </View>
 
-      {/* 4 Clear Filter Pills */}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
-        {[
-          ['ongoing', `Ongoing (${ongoingTenancies.length})`],
-          ['tenants', `Tenants (${registeredTenants.length})`],
-          ['invitations', `Invites (${pendingTenanciesWithCode.length})`],
-          ['past', `Past / Expired (${pastTenancies.length})`],
-        ].map(([k, lbl]) => {
-          const active = subTab === k;
-          return (
-            <TouchableOpacity
-              key={k}
-              onPress={() => setSubTab(k as SubTab)}
-              style={[styles.filterPill, active && styles.filterPillActive]}
-            >
-              <Text
-                style={[
-                  styles.filterPillText,
-                  { fontSize: fs(12.5) },
-                  active && { color: COLORS.deepGreen, fontWeight: '800' },
-                ]}
-              >
-                {lbl}
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
-      </ScrollView>
+      {/* Structured Wrapping Segmented Sub-Tab Navigation */}
+      <SegmentedTabBar
+        activeKey={subTab}
+        onSelect={(next) => setSubTab(next)}
+        items={[
+          { key: 'ongoing', label: 'Ongoing', count: ongoingTenancies.length },
+          { key: 'tenants', label: 'Tenants', count: registeredTenants.length },
+          { key: 'invitations', label: 'Invites', count: pendingTenanciesWithCode.length },
+          { key: 'past', label: 'Past / Expired', count: pastTenancies.length },
+        ]}
+      />
 
       {/* TAB 1 & 4: ONGOING OR PAST TENANCIES */}
       {subTab === 'ongoing' || subTab === 'past' ? (
@@ -722,519 +1201,6 @@ export const LandlordTenantsAndVaultView: React.FC<{
         )
       ) : null}
 
-      {/* MODAL A: GUIDED 4-STEP RENT OUT APARTMENT WIZARD (BR-LLD-004 — 12 Mandatory Steps) */}
-      <Modal
-        visible={rentOutOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setRentOutOpen(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.headerBetween}>
-              <Text style={[styles.heading, { fontSize: fs(17) }]}>🔑 Rent Out Apartment</Text>
-              <TouchableOpacity onPress={() => setRentOutOpen(false)} style={styles.closeBtn}>
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView style={{ maxHeight: 520 }} contentContainerStyle={{ gap: 13, paddingVertical: 8 }}>
-              {eligibleUnits.length === 0 ? (
-                <EmptyStateCard
-                  icon="🚪"
-                  title="No Vacant Enabled Apartments"
-                  message="All enabled apartments are currently occupied, or disabled. Add a new apartment or mark an existing one vacant first."
-                />
-              ) : roStep === 1 ? (
-                <>
-                  <StepProgressHeader
-                    currentStep={1}
-                    totalSteps={4}
-                    stepTitle="Select Vacant Enabled Apartment"
-                  />
-                  <PickerModalField
-                    label="Choose Vacant Apartment"
-                    value={roUnitId}
-                    options={eligibleUnits.map((u) => ({
-                      value: u.unitId,
-                      label: u.label,
-                      subtitle: u.subtitle,
-                    }))}
-                    searchable
-                    onSelect={(uId) => {
-                      const found = eligibleUnits.find((x) => x.unitId === uId);
-                      setRoUnitId(uId);
-                      if (found) {
-                        setRoPropertyId(found.propertyId);
-                        setRoRent(String(found.unit.standardRentAmount ?? 0));
-                        setRoService(String(found.unit.annualServiceCharge ?? 0));
-                        setRoDeposit(String(found.unit.cautionDepositAmount ?? 0));
-                        setRoFrequency(found.unit.rentFrequency || 'Annual');
-                      }
-                    }}
-                  />
-                  <PrimaryButton
-                    label="Next: Tenant Information →"
-                    disabled={!roUnitId}
-                    onPress={() => setRoStep(2)}
-                  />
-                </>
-              ) : roStep === 2 ? (
-                <>
-                  <StepProgressHeader
-                    currentStep={2}
-                    totalSteps={4}
-                    stepTitle="Enter Tenant Details"
-                  />
-                  <FormField
-                    label="Tenant Full Name"
-                    value={roFullName}
-                    onChangeText={setRoFullName}
-                    placeholder="e.g. Amina Bello"
-                    autoCapitalize="words"
-                  />
-                  <FormField
-                    label="Tenant Email Address (Receives Invite Code)"
-                    value={roEmail}
-                    onChangeText={setRoEmail}
-                    placeholder="amina.bello@email.com"
-                    keyboardType="email-address"
-                    autoCapitalize="none"
-                  />
-                  <FormField
-                    label="Tenant Phone Number"
-                    value={roPhone}
-                    onChangeText={setRoPhone}
-                    placeholder="+2348030000000"
-                    keyboardType="phone-pad"
-                  />
-                  <View style={{ flexDirection: 'row', gap: 10 }}>
-                    <SecondaryButton label="← Back" onPress={() => setRoStep(1)} style={{ flex: 1 }} />
-                    <PrimaryButton
-                      label="Next: Lease & Rent →"
-                      disabled={!roFullName.trim() || !roEmail.trim() || !roPhone.trim()}
-                      onPress={() => setRoStep(3)}
-                      style={{ flex: 1.5 }}
-                    />
-                  </View>
-                </>
-              ) : roStep === 3 ? (
-                <>
-                  <StepProgressHeader
-                    currentStep={3}
-                    totalSteps={4}
-                    stepTitle="Lease Dates & Contracted Charges"
-                  />
-                  <View style={{ flexDirection: 'row', gap: 10 }}>
-                    <View style={{ flex: 1 }}>
-                      <FormField
-                        label="Start Date (YYYY-MM-DD)"
-                        value={roStartDate}
-                        onChangeText={setRoStartDate}
-                        autoCapitalize="none"
-                      />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <FormField
-                        label="End Date (YYYY-MM-DD)"
-                        value={roEndDate}
-                        onChangeText={setRoEndDate}
-                        autoCapitalize="none"
-                      />
-                    </View>
-                  </View>
-
-                  <PickerModalField
-                    label="Rent Cycle"
-                    value={roFrequency}
-                    options={RENT_CYCLE_OPTIONS}
-                    onSelect={setRoFrequency}
-                  />
-
-                  <FormField
-                    label="Contracted Rent (₦)"
-                    value={roRent}
-                    onChangeText={setRoRent}
-                    keyboardType="numeric"
-                  />
-
-                  <View style={{ flexDirection: 'row', gap: 10 }}>
-                    <View style={{ flex: 1 }}>
-                      <FormField
-                        label="Service Charge (₦)"
-                        value={roService}
-                        onChangeText={setRoService}
-                        keyboardType="numeric"
-                      />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <FormField
-                        label="Caution Deposit (₦)"
-                        value={roDeposit}
-                        onChangeText={setRoDeposit}
-                        keyboardType="numeric"
-                      />
-                    </View>
-                  </View>
-
-                  <View style={{ flexDirection: 'row', gap: 10 }}>
-                    <SecondaryButton label="← Back" onPress={() => setRoStep(2)} style={{ flex: 1 }} />
-                    <PrimaryButton
-                      label="Next: Agreement & Confirm →"
-                      disabled={!(Number(roRent) > 0)}
-                      onPress={() => setRoStep(4)}
-                      style={{ flex: 1.5 }}
-                    />
-                  </View>
-                </>
-              ) : (
-                <>
-                  <StepProgressHeader
-                    currentStep={4}
-                    totalSteps={4}
-                    stepTitle="Upload Agreement, Confirm Direct Payment & Submit"
-                  />
-
-                  {/* Mandatory Signed Agreement Upload */}
-                  <View style={styles.agreementUploadCard}>
-                    <Text style={{ fontSize: fs(13.5), fontWeight: '800', color: COLORS.charcoal }}>
-                      1. Upload Signed Tenancy Agreement (Mandatory)
-                    </Text>
-                    {roAgreementFile ? (
-                      <View style={styles.attachedFilePill}>
-                        <Text style={{ flex: 1, fontSize: fs(12.5), fontWeight: '700', color: COLORS.deepGreen }}>
-                          📄 {roAgreementFile.name}
-                        </Text>
-                        <TouchableOpacity onPress={() => setRoAgreementFile(null)}>
-                          <Text style={{ color: COLORS.error, fontWeight: '800' }}>Change</Text>
-                        </TouchableOpacity>
-                      </View>
-                    ) : (
-                      <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
-                        <PrimaryButton
-                          icon="📎"
-                          label="Pick PDF / File"
-                          onPress={() => pickAgreementDocument(false)}
-                          style={{ flex: 1 }}
-                        />
-                        <SecondaryButton
-                          icon="📸"
-                          label="Snap Photo"
-                          onPress={() => pickAgreementDocument(true)}
-                          style={{ flex: 1 }}
-                        />
-                      </View>
-                    )}
-                  </View>
-
-                  {/* Mandatory Off-Platform Direct Payment Confirmation */}
-                  <TouchableOpacity
-                    accessible
-                    accessibilityRole="checkbox"
-                    accessibilityState={{ checked: roConfirmedPaid }}
-                    onPress={() => setRoConfirmedPaid((v) => !v)}
-                    activeOpacity={0.85}
-                    style={[
-                      styles.confirmCheckCard,
-                      roConfirmedPaid && { borderColor: COLORS.emerald, backgroundColor: COLORS.softMint },
-                    ]}
-                  >
-                    <View
-                      style={[
-                        styles.checkBoxSquare,
-                        roConfirmedPaid && { backgroundColor: COLORS.emerald },
-                      ]}
-                    >
-                      {roConfirmedPaid ? (
-                        <Text style={{ color: COLORS.white, fontWeight: '900' }}>✓</Text>
-                      ) : null}
-                    </View>
-                    <Text style={{ flex: 1, fontSize: fs(12.5), fontWeight: '700', color: COLORS.charcoal }}>
-                      2. I confirm that {formatNaira(roRent)} rent and applicable charges have already been paid directly to me outside OgaLandLord.
-                    </Text>
-                  </TouchableOpacity>
-
-                  {/* Review Summary */}
-                  <View style={styles.reviewSummaryBox}>
-                    <Text style={styles.microLabel}>REVIEW BEFORE CREATING TENANCY</Text>
-                    <Text style={{ fontSize: fs(13), fontWeight: '800', color: COLORS.forest }}>
-                      {selectedEligibleUnit?.label}
-                    </Text>
-                    <Text style={{ fontSize: fs(12.5), color: COLORS.charcoal }}>
-                      Tenant: {roFullName} ({roEmail} · {roPhone})
-                    </Text>
-                    <Text style={{ fontSize: fs(12.5), color: COLORS.charcoal }}>
-                      Dates: {roStartDate} to {roEndDate}
-                    </Text>
-                    <Text style={{ fontSize: fs(12.5), fontWeight: '700', color: COLORS.charcoal }}>
-                      Rent: {formatNaira(roRent)} · Service: {formatNaira(roService)} · Deposit:{' '}
-                      {formatNaira(roDeposit)}
-                    </Text>
-                  </View>
-
-                  <View style={{ flexDirection: 'row', gap: 10 }}>
-                    <SecondaryButton label="← Back" onPress={() => setRoStep(3)} style={{ flex: 1 }} />
-                    <PrimaryButton
-                      label="Submit Tenancy →"
-                      loading={submittingRentOut}
-                      disabled={!roAgreementFile || !roConfirmedPaid}
-                      onPress={handleSubmitRentOut}
-                      style={{ flex: 1.5 }}
-                    />
-                  </View>
-                </>
-              )}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
-      {/* MODAL B: TENANCY OVERVIEW & 5-CATEGORY DOCUMENT VAULT (BR-LLD-005) */}
-      <Modal
-        visible={overviewOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setOverviewOpen(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.headerBetween}>
-              <Text style={[styles.heading, { fontSize: fs(17) }]}>
-                📂 Tenancy Overview &amp; Vault
-              </Text>
-              <TouchableOpacity onPress={() => setOverviewOpen(false)} style={styles.closeBtn}>
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-
-            {loadingOverview || !overviewData ? (
-              <View style={{ padding: 30, alignItems: 'center' }}>
-                <ActivityIndicator size="large" color={COLORS.emerald} />
-              </View>
-            ) : (
-              <ScrollView style={{ maxHeight: 540 }} contentContainerStyle={{ gap: 12, paddingVertical: 8 }}>
-                <View style={styles.reviewSummaryBox}>
-                  <Text style={{ fontSize: fs(16), fontWeight: '800', color: COLORS.forest }}>
-                    {overviewData.tenant?.fullName}
-                  </Text>
-                  <Text style={{ fontSize: fs(12.5), color: COLORS.charcoal }}>
-                    {overviewData.propertyAndApartment?.propertyName} —{' '}
-                    {overviewData.propertyAndApartment?.unitNumber}
-                  </Text>
-                  <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
-                    📧 {overviewData.tenant?.email} · 📞 {overviewData.tenant?.phoneNumber}
-                  </Text>
-                  <Text style={{ fontSize: fs(12.5), fontWeight: '800', color: COLORS.charcoal, marginTop: 4 }}>
-                    Term v{overviewData.tenancy?.currentTermVersion} · Rent:{' '}
-                    {formatNaira(overviewData.tenancy?.rentAmount)} · Service:{' '}
-                    {formatNaira(overviewData.tenancy?.serviceChargeAmount)}
-                  </Text>
-                </View>
-
-                {/* Primary Signed Tenancy Agreement */}
-                <Text style={styles.microLabel}>SIGNED TENANCY AGREEMENT</Text>
-                {(overviewData.agreements || []).length === 0 ? (
-                  <Text style={{ fontSize: fs(12.5), color: COLORS.slate }}>
-                    No agreement uploaded yet. Upload below under Signed Tenancy Agreement.
-                  </Text>
-                ) : (
-                  (overviewData.agreements || []).map((agr: any) => (
-                    <View key={agr.id} style={styles.vaultRow}>
-                      <View style={{ flex: 1 }}>
-                        <Text style={{ fontSize: fs(13.5), fontWeight: '800' }}>
-                          📄 {agr.title} (v{agr.currentVersion})
-                        </Text>
-                        <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
-                          {agr.fileName || 'Agreement Document'} · {agr.status}
-                        </Text>
-                      </View>
-                      <SecondaryButton
-                        label="Open"
-                        onPress={() =>
-                          handleOpenAgreementOrDocUrl('agreement', overviewData.tenancy.id, agr.id)
-                        }
-                      />
-                    </View>
-                  ))
-                )}
-
-                {/* Supporting Vault Documents (Move-In Inspection, House Rules, Receipts, Addenda) */}
-                <Text style={styles.microLabel}>SUPPORTING VAULT DOCUMENTS</Text>
-                {(overviewData.documents || []).length === 0 ? (
-                  <Text style={{ fontSize: fs(12.5), color: COLORS.slate }}>
-                    No supporting inspection, house rules, receipt, or addendum documents uploaded yet.
-                  </Text>
-                ) : (
-                  (overviewData.documents || []).map((doc: any) => (
-                    <View key={doc.id} style={styles.vaultDocCard}>
-                      <View style={styles.headerBetween}>
-                        <View style={{ flex: 1 }}>
-                          <Text style={{ fontSize: fs(13.5), fontWeight: '800' }}>
-                            📎 {doc.title}
-                          </Text>
-                          <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
-                            {doc.documentCategory} · {doc.originalFileName}
-                          </Text>
-                        </View>
-                        <StatusBadge
-                          label={doc.isSharedWithTenant ? 'Shared w/ Tenant' : 'Private'}
-                          tone={doc.isSharedWithTenant ? 'success' : 'neutral'}
-                        />
-                      </View>
-                      <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
-                        <TouchableOpacity
-                          onPress={() =>
-                            handleOpenAgreementOrDocUrl('doc', overviewData.tenancy.id, doc.id)
-                          }
-                          style={styles.smallVaultBtn}
-                        >
-                          <Text style={styles.smallVaultBtnText}>👁 Preview / Download</Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          onPress={() => handleToggleShareWithTenant(overviewData.tenancy.id, doc)}
-                          style={styles.smallVaultBtn}
-                        >
-                          <Text style={styles.smallVaultBtnText}>
-                            {doc.isSharedWithTenant ? '🔒 Unshare' : '🔓 Share w/ Tenant'}
-                          </Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          onPress={() =>
-                            setDeleteDocTarget({
-                              tenancyId: overviewData.tenancy.id,
-                              docId: doc.id,
-                              title: doc.title,
-                            })
-                          }
-                          style={[styles.smallVaultBtn, { backgroundColor: COLORS.errorBg }]}
-                        >
-                          <Text style={[styles.smallVaultBtnText, { color: COLORS.error }]}>
-                            🗑️ Delete
-                          </Text>
-                        </TouchableOpacity>
-                      </View>
-                    </View>
-                  ))
-                )}
-
-                {/* Upload New Document to Vault */}
-                <View style={styles.agreementUploadCard}>
-                  <Text style={{ fontSize: fs(13.5), fontWeight: '800', color: COLORS.charcoal }}>
-                    ＋ Upload to Document Vault
-                  </Text>
-                  <PickerModalField
-                    label="Document Category"
-                    value={vaultDocCategory}
-                    options={TENANCY_DOCUMENT_CATEGORIES}
-                    onSelect={setVaultDocCategory}
-                  />
-                  <FormField
-                    label="Document Title (Optional)"
-                    value={vaultDocTitle}
-                    onChangeText={setVaultDocTitle}
-                    placeholder="e.g. Move-In Checklist — Jan 2026"
-                  />
-                  {vaultDocCategory !== 'SignedTenancyAgreement' ? (
-                    <View style={styles.headerBetween}>
-                      <Text style={{ fontSize: fs(13), fontWeight: '700' }}>
-                        Share immediately with tenant?
-                      </Text>
-                      <Switch
-                        value={vaultShareWithTenant}
-                        onValueChange={setVaultShareWithTenant}
-                        trackColor={{ false: '#CBD5D0', true: COLORS.emerald }}
-                      />
-                    </View>
-                  ) : null}
-                  <PrimaryButton
-                    icon="📤"
-                    label="Select PDF / Image & Upload"
-                    loading={uploadingVaultDoc}
-                    onPress={handleUploadVaultDocument}
-                  />
-                </View>
-
-                {/* Historical Terms & Renewals (Preserved — Never Overwritten!) */}
-                {(overviewData.tenancy?.terms || []).length > 1 ? (
-                  <View style={{ gap: 6 }}>
-                    <Text style={styles.microLabel}>HISTORICAL LEASE TERMS (PRESERVED)</Text>
-                    {(overviewData.tenancy.terms || []).map((tm: any) => (
-                      <View key={tm.id} style={styles.vaultRow}>
-                        <Text style={{ fontSize: fs(12.5), fontWeight: '700' }}>
-                          Version {tm.versionNumber}: {formatShortDate(tm.startDateUtc)} –{' '}
-                          {formatShortDate(tm.endDateUtc)} · {formatNaira(tm.rentAmount)}
-                        </Text>
-                      </View>
-                    ))}
-                  </View>
-                ) : null}
-              </ScrollView>
-            )}
-          </View>
-        </View>
-      </Modal>
-
-      {/* MODAL C: RENEW TENANCY (PRESERVING HISTORICAL TERMS) */}
-      <Modal
-        visible={Boolean(renewTarget)}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setRenewTarget(null)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.headerBetween}>
-              <Text style={[styles.heading, { fontSize: fs(17) }]}>
-                🔄 Renew Lease — {renewTarget?.tenantName}
-              </Text>
-              <TouchableOpacity onPress={() => setRenewTarget(null)} style={styles.closeBtn}>
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-            <ScrollView style={{ maxHeight: 460 }} contentContainerStyle={{ gap: 12, paddingVertical: 8 }}>
-              <Text style={{ fontSize: fs(12.5), color: COLORS.slate }}>
-                Creates a new lease term version while keeping previous lease dates and rent records intact.
-              </Text>
-              <FormField
-                label="New Start Date (YYYY-MM-DD)"
-                value={rnStartDate}
-                onChangeText={setRnStartDate}
-                autoCapitalize="none"
-              />
-              <FormField
-                label="New End Date (YYYY-MM-DD)"
-                value={rnEndDate}
-                onChangeText={setRnEndDate}
-                autoCapitalize="none"
-              />
-              <FormField
-                label="Renewed Rent Amount (₦)"
-                value={rnRent}
-                onChangeText={setRnRent}
-                keyboardType="numeric"
-              />
-              <FormField
-                label="Renewed Service Charge (₦)"
-                value={rnService}
-                onChangeText={setRnService}
-                keyboardType="numeric"
-              />
-              <FormField
-                label="Renewal Notes (Optional)"
-                value={rnNotes}
-                onChangeText={setRnNotes}
-                placeholder="e.g. Mutual 12-month renewal"
-              />
-              <PrimaryButton
-                label="Confirm Lease Renewal"
-                loading={savingRenew}
-                onPress={handleSaveRenewal}
-              />
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
       <ConfirmActionModal
         visible={Boolean(deleteDocTarget)}
         title="Delete Vault Document?"
@@ -1280,42 +1246,34 @@ const styles = StyleSheet.create({
     borderColor: COLORS.error,
   },
   filterPill: {
-    minHeight: 44,
+    minHeight: 42,
     paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: 999,
-    backgroundColor: COLORS.white,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
+    paddingVertical: 9,
     justifyContent: 'center',
+    ...FLAT_GLOSS.pill,
   },
   filterPillActive: {
-    backgroundColor: COLORS.lightMint,
-    borderColor: COLORS.emerald,
+    ...FLAT_GLOSS.pillActive,
   },
   filterPillText: {
     color: COLORS.slate,
-    fontWeight: '700',
+    fontWeight: '800',
   },
   card: {
-    backgroundColor: COLORS.white,
-    borderRadius: 20,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
     padding: 15,
     gap: 10,
+    ...FLAT_GLOSS.card,
   },
   cardTitle: {
     fontWeight: '800',
     color: COLORS.charcoal,
   },
   summaryStrip: {
-    backgroundColor: COLORS.warmIvory,
-    borderRadius: 14,
     padding: 11,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
+    ...FLAT_GLOSS.subCard,
   },
   microLabel: {
     fontSize: 10.5,
@@ -1411,21 +1369,16 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   vaultDocCard: {
-    backgroundColor: COLORS.warmIvory,
-    borderRadius: 16,
     padding: 12,
-    borderWidth: 1,
-    borderColor: COLORS.border,
+    ...FLAT_GLOSS.subCard,
   },
   smallVaultBtn: {
     minHeight: 38,
     paddingHorizontal: 10,
     paddingVertical: 7,
-    borderRadius: 10,
-    backgroundColor: COLORS.white,
-    borderWidth: 1,
-    borderColor: COLORS.border,
     justifyContent: 'center',
+    ...FLAT_GLOSS.secondaryButton,
+    borderRadius: 10,
   },
   smallVaultBtnText: {
     fontSize: 11.5,

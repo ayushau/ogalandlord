@@ -505,7 +505,10 @@ export const AiTestGroundSetup: React.FC<AiTestGroundSetupProps> = ({
     };
 
     try {
-      const token = localStorage.getItem('ogl_admin_token') || '';
+      const token =
+        sessionStorage.getItem('ogl_admin_token') ||
+        localStorage.getItem('ogl_admin_token') ||
+        '';
       const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5088/api/v1';
 
       const resp = await fetch(`${apiBase}/admin/ai-test-ground/stream`, {

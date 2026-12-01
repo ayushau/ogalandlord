@@ -217,6 +217,17 @@ public class TenancyDomainService
         CreateTenantInvitationRequest req,
         CancellationToken ct = default)
     {
+        // SECURITY (BOLA/Multi-Tenancy): Verify PropertyId and UnitId strictly belong to orgId BEFORE checking overlaps or inserting!
+        bool validProperty = await _db.Properties.AsNoTracking()
+            .AnyAsync(p => p.Id == req.PropertyId && p.OrganisationId == orgId && !p.IsDeleted, ct);
+        if (!validProperty)
+            throw new UnauthorizedAccessException("Access denied: The specified property does not belong to your organisation.");
+
+        bool validUnit = await _db.Units.AsNoTracking()
+            .AnyAsync(u => u.Id == req.UnitId && u.PropertyId == req.PropertyId && u.OrganisationId == orgId && !u.IsDeleted, ct);
+        if (!validUnit)
+            throw new UnauthorizedAccessException("Access denied: The specified apartment unit does not belong to the selected property in your organisation.");
+
         await EnsureNoOverlappingTenancyAsync(req.UnitId, req.StartDateUtc, req.EndDateUtc, null, ct);
 
         var tenant = await _db.Tenants.FirstOrDefaultAsync(
@@ -408,6 +419,31 @@ public class TenancyDomainService
             : (!string.IsNullOrWhiteSpace(logonUserEmail) ? logonUserEmail.Trim().ToLowerInvariant() : null);
 
         var tenant = await _db.Tenants.FirstAsync(t => t.Id == invitation.TenantId, ct);
+        if (tenant.UserId.HasValue && tenant.UserId.Value != acceptingUserId)
+        {
+            bool sharedWithOtherTenancies = await _db.Tenancies.AsNoTracking()
+                .AnyAsync(t => t.TenantId == tenant.Id && t.Id != invitation.DraftTenancyId, ct);
+            if (sharedWithOtherTenancies)
+            {
+                var isolatedTenant = new Tenant
+                {
+                    OrganisationId = tenant.OrganisationId,
+                    UserId = acceptingUserId,
+                    FullName = tenant.FullName,
+                    Email = !string.IsNullOrWhiteSpace(resolvedLogonEmail) ? resolvedLogonEmail : tenant.Email,
+                    PhoneNumber = tenant.PhoneNumber,
+                    IsEnabled = true,
+                    PortalConsentAccepted = true,
+                    PortalConsentAcceptedAtUtc = DateTime.UtcNow,
+                    ContactVerified = true
+                };
+                _db.Tenants.Add(isolatedTenant);
+                var linkedDraftTenancy = await _db.Tenancies.FirstAsync(t => t.Id == invitation.DraftTenancyId, ct);
+                linkedDraftTenancy.TenantId = isolatedTenant.Id;
+                invitation.TenantId = isolatedTenant.Id;
+                tenant = isolatedTenant;
+            }
+        }
         string previousTenantEmail = tenant.Email;
         tenant.UserId = acceptingUserId;
         if (!string.IsNullOrWhiteSpace(resolvedLogonEmail))
@@ -742,12 +778,19 @@ public class TenancyDomainService
             });
         }
 
-        // Attach Uploaded Tenancy Agreement (or generate fallback reviewed agreement record)
+        // Attach Uploaded Tenancy Agreement (strictly enforce cross-org & cross-user StoredFile ownership!)
         Domain.Modules.Storage.StoredFile? uploadedFile = null;
         if (req.UploadedAgreementFileId.HasValue)
         {
             uploadedFile = await _db.StoredFiles.AsNoTracking()
-                .FirstOrDefaultAsync(f => f.Id == req.UploadedAgreementFileId.Value, ct);
+                .FirstOrDefaultAsync(f => f.Id == req.UploadedAgreementFileId.Value && f.Status != "Deleted", ct);
+            if (uploadedFile is null)
+                throw new KeyNotFoundException("Uploaded agreement file could not be found.");
+
+            bool belongsToOrgOrActor = uploadedFile.OrganisationId == orgId ||
+                                       (uploadedFile.OrganisationId == null && uploadedFile.UploadedByUserId == actorUserId);
+            if (!belongsToOrgOrActor)
+                throw new UnauthorizedAccessException("Access denied: You cannot attach a document belonging to another organisation or user.");
         }
 
         string resolvedAgreementTitle = !string.IsNullOrWhiteSpace(req.AgreementTitle)
@@ -880,17 +923,76 @@ public class TenancyDomainService
             emailSent);
     }
 
-    private async Task EnsureLandlordAuthorityForPropertyAsync(Guid orgId, Guid actorUserId, CancellationToken ct)
+    private async Task EnsureLandlordAuthorityForPropertyAsync(Guid orgId, Guid actorUserId, CancellationToken ct, Guid? propertyId = null)
     {
         var org = await _db.Organisations.AsNoTracking().FirstOrDefaultAsync(o => o.Id == orgId, ct)
                   ?? throw new InvalidOperationException("Landlord organisation not found.");
+        if (!org.IsActive)
+            throw new UnauthorizedAccessException("This landlord organisation has been disabled.");
 
-        bool isLandlordOrStaff = org.OwnerUserId == actorUserId ||
-                                 await _db.UserOrganisationMemberships.AsNoTracking()
-                                     .AnyAsync(m => m.OrganisationId == orgId && m.UserId == actorUserId && m.IsActive, ct);
+        if (org.OwnerUserId == actorUserId)
+            return;
 
-        if (!isLandlordOrStaff)
-            throw new UnauthorizedAccessException("Only the landlord can deactivate or regenerate a tenancy invitation code for this property.");
+        var membership = await _db.UserOrganisationMemberships.AsNoTracking()
+            .FirstOrDefaultAsync(m => m.OrganisationId == orgId && m.UserId == actorUserId && m.IsActive, ct);
+
+        if (membership is null ||
+            membership.Role is not (SystemRole.OrganisationOwner or SystemRole.OrganisationAdministrator or SystemRole.PropertyManager))
+        {
+            throw new UnauthorizedAccessException("Only an Organisation Owner, Administrator, or Property Manager can manage tenancy invitations for this property.");
+        }
+
+        if (propertyId.HasValue && !membership.CanAccessAllProperties && membership.Role == SystemRole.PropertyManager)
+        {
+            var assigned = string.IsNullOrWhiteSpace(membership.AssignedPropertyIdsJson)
+                ? new List<Guid>()
+                : (System.Text.Json.JsonSerializer.Deserialize<List<Guid>>(membership.AssignedPropertyIdsJson) ?? new List<Guid>());
+            if (!assigned.Contains(propertyId.Value))
+                throw new UnauthorizedAccessException("Your staff account is not assigned to this property.");
+        }
+    }
+
+    private async Task RevokeEndedTenantConversationMembershipAsync(Guid orgId, Guid tenancyId, Guid propertyId, Guid? tenantUserId, CancellationToken ct)
+    {
+        if (!tenantUserId.HasValue)
+            return;
+
+        Guid uid = tenantUserId.Value;
+        bool stillActiveInProperty = await (
+            from t in _db.Tenancies.AsNoTracking()
+            join tn in _db.Tenants.AsNoTracking() on t.TenantId equals tn.Id
+            where t.OrganisationId == orgId && t.Id != tenancyId && t.PropertyId == propertyId &&
+                  tn.UserId == uid && tn.IsEnabled && tn.PortalConsentAccepted &&
+                  (t.Status == TenancyStatus.Active || t.Status == TenancyStatus.ExpiringSoon || t.Status == TenancyStatus.PendingInvitation)
+            select t.Id
+        ).AnyAsync(ct);
+
+        bool stillActiveInOrg = stillActiveInProperty || await (
+            from t in _db.Tenancies.AsNoTracking()
+            join tn in _db.Tenants.AsNoTracking() on t.TenantId equals tn.Id
+            where t.OrganisationId == orgId && t.Id != tenancyId &&
+                  tn.UserId == uid && tn.IsEnabled && tn.PortalConsentAccepted &&
+                  (t.Status == TenancyStatus.Active || t.Status == TenancyStatus.ExpiringSoon || t.Status == TenancyStatus.PendingInvitation)
+            select t.Id
+        ).AnyAsync(ct);
+
+        var affectedConvIds = await _db.Conversations.AsNoTracking()
+            .Where(c => c.OrganisationId == orgId &&
+                        (!stillActiveInOrg ||
+                         (!stillActiveInProperty && c.PropertyId == propertyId)))
+            .Select(c => c.Id)
+            .ToListAsync(ct);
+
+        if (affectedConvIds.Count > 0)
+        {
+            var memberRows = await _db.ConversationMembers
+                .Where(m => m.UserId == uid && affectedConvIds.Contains(m.ConversationId) && !m.IsBlocked)
+                .ToListAsync(ct);
+            foreach (var row in memberRows)
+            {
+                row.IsBlocked = true;
+            }
+        }
     }
 
     /// <summary>
@@ -904,16 +1006,16 @@ public class TenancyDomainService
         string? reason = null,
         CancellationToken ct = default)
     {
-        await EnsureLandlordAuthorityForPropertyAsync(orgId, actorUserId, ct);
-
         var tenancy = await _db.Tenancies.FirstOrDefaultAsync(t => t.Id == tenancyId && t.OrganisationId == orgId, ct)
                       ?? throw new KeyNotFoundException("Tenancy not found.");
+        await EnsureLandlordAuthorityForPropertyAsync(orgId, actorUserId, ct, tenancy.PropertyId);
         var prop = await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == tenancy.PropertyId && p.OrganisationId == orgId, ct)
                    ?? throw new KeyNotFoundException("Property not found.");
         var unit = await _db.Units.AsNoTracking().FirstOrDefaultAsync(u => u.Id == tenancy.UnitId && u.OrganisationId == orgId, ct)
                    ?? throw new KeyNotFoundException("Apartment unit not found.");
         var tenant = await _db.Tenants.FirstOrDefaultAsync(tn => tn.Id == tenancy.TenantId && tn.OrganisationId == orgId, ct)
                      ?? throw new KeyNotFoundException("Tenant record not found.");
+        Guid? previousTenantUserId = tenant.UserId;
 
         var now = DateTime.UtcNow;
         var invitations = await _db.TenantInvitations
@@ -943,6 +1045,8 @@ public class TenancyDomainService
             tenant.UserId = null;
         }
 
+        await RevokeEndedTenantConversationMembershipAsync(orgId, tenancy.Id, tenancy.PropertyId, previousTenantUserId, ct);
+
         _audit.EnqueueAudit(
             "TenantInvitation.Deactivated",
             nameof(TenantInvitation),
@@ -967,17 +1071,17 @@ public class TenancyDomainService
         string? reason = null,
         CancellationToken ct = default)
     {
-        await EnsureLandlordAuthorityForPropertyAsync(orgId, actorUserId, ct);
-
         var org = await _db.Organisations.AsNoTracking().FirstOrDefaultAsync(o => o.Id == orgId, ct);
         var tenancy = await _db.Tenancies.FirstOrDefaultAsync(t => t.Id == tenancyId && t.OrganisationId == orgId, ct)
                       ?? throw new KeyNotFoundException("Tenancy not found.");
+        await EnsureLandlordAuthorityForPropertyAsync(orgId, actorUserId, ct, tenancy.PropertyId);
         var prop = await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == tenancy.PropertyId && p.OrganisationId == orgId, ct)
                    ?? throw new KeyNotFoundException("Property not found.");
         var unit = await _db.Units.AsNoTracking().FirstOrDefaultAsync(u => u.Id == tenancy.UnitId && u.OrganisationId == orgId, ct)
                    ?? throw new KeyNotFoundException("Apartment unit not found.");
         var tenant = await _db.Tenants.FirstOrDefaultAsync(tn => tn.Id == tenancy.TenantId && tn.OrganisationId == orgId, ct)
                      ?? throw new KeyNotFoundException("Tenant record not found.");
+        Guid? previousTenantUserId = tenant.UserId;
 
         var now = DateTime.UtcNow;
         var priorInvitations = await _db.TenantInvitations
@@ -1006,6 +1110,8 @@ public class TenancyDomainService
             tenant.PortalConsentAcceptedAtUtc = null;
             tenant.UserId = null;
         }
+
+        await RevokeEndedTenantConversationMembershipAsync(orgId, tenancy.Id, tenancy.PropertyId, previousTenantUserId, ct);
 
         string rawSuffix = _tokens.GenerateSecureRandomToken(10)
             .Replace("-", "")
@@ -1125,8 +1231,12 @@ public class TenancyDomainService
     {
         var tenancy = await _db.Tenancies.FirstOrDefaultAsync(t => t.Id == tenancyId && t.OrganisationId == orgId, ct)
                       ?? throw new InvalidOperationException("Tenancy not found.");
-        var unit = await _db.Units.FirstOrDefaultAsync(u => u.Id == tenancy.UnitId, ct);
-        var prop = await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == tenancy.PropertyId, ct);
+        var unit = await _db.Units.FirstOrDefaultAsync(u => u.Id == tenancy.UnitId && u.OrganisationId == orgId, ct);
+        var prop = await _db.Properties.AsNoTracking().FirstOrDefaultAsync(p => p.Id == tenancy.PropertyId && p.OrganisationId == orgId, ct);
+        var tenantUserId = await _db.Tenants.AsNoTracking()
+            .Where(tn => tn.Id == tenancy.TenantId && tn.OrganisationId == orgId)
+            .Select(tn => tn.UserId)
+            .FirstOrDefaultAsync(ct);
 
         var endedAt = req.EndedAtUtc.HasValue
             ? DateTime.SpecifyKind(req.EndedAtUtc.Value, DateTimeKind.Utc)
@@ -1144,6 +1254,8 @@ public class TenancyDomainService
             unit.VacantDateUtc = endedAt.Date;
             unit.IsAvailableForListing = true;
         }
+
+        await RevokeEndedTenantConversationMembershipAsync(orgId, tenancy.Id, tenancy.PropertyId, tenantUserId, ct);
 
         _audit.EnqueueAudit(
             "Tenancy.Ended",

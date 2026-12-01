@@ -195,28 +195,52 @@ public class OgaLandLordDbContext : DbContext, IAppDbContext
         // 1. identity
         modelBuilder.Entity<User>(b => { b.ToTable("Users", "identity"); b.HasIndex(x => x.Email).IsUnique(); b.HasIndex(x => x.PhoneNumber).IsUnique(); });
         modelBuilder.Entity<UserProfile>(b => { b.ToTable("UserProfiles", "identity"); b.HasIndex(x => x.UserId).IsUnique(); });
-        modelBuilder.Entity<UserSession>(b => { b.ToTable("UserSessions", "identity"); b.HasIndex(x => x.RefreshTokenHash); });
+        modelBuilder.Entity<UserSession>(b =>
+        {
+            b.ToTable("UserSessions", "identity");
+            b.HasIndex(x => x.RefreshTokenHash);
+            b.HasIndex(x => new { x.UserId, x.IsRevoked, x.ExpiresAtUtc });
+        });
         modelBuilder.Entity<UserDevice>(b => { b.ToTable("UserDevices", "identity"); b.HasIndex(x => new { x.UserId, x.DeviceIdentifier }); });
         modelBuilder.Entity<Role>(b => b.ToTable("UserRoles", "identity"));
         modelBuilder.Entity<Permission>(b => { b.ToTable("Permissions", "identity"); b.HasIndex(x => x.Code).IsUnique(); });
-        modelBuilder.Entity<UserRoleAssignment>(b => b.ToTable("UserRoleAssignments", "identity"));
+        modelBuilder.Entity<UserRoleAssignment>(b => { b.ToTable("UserRoleAssignments", "identity"); b.HasIndex(x => x.UserId); });
         modelBuilder.Entity<RegistrationOtpChallenge>(b => { b.ToTable("RegistrationOtpChallenges", "identity"); b.HasIndex(x => x.Email); });
 
         // 2. organisation
         modelBuilder.Entity<Organisation>(b => { b.ToTable("Organisations", "organisation"); b.HasIndex(x => x.Slug).IsUnique(); });
         modelBuilder.Entity<OrganisationSetting>(b => { b.ToTable("OrganisationSettings", "organisation"); b.HasIndex(x => x.OrganisationId).IsUnique(); });
-        modelBuilder.Entity<UserOrganisationMembership>(b => { b.ToTable("UserOrganisationMemberships", "identity"); b.HasIndex(x => new { x.OrganisationId, x.UserId }).IsUnique(); });
-        modelBuilder.Entity<OrganisationStaffInvitation>(b => b.ToTable("OrganisationStaff", "organisation"));
+        modelBuilder.Entity<UserOrganisationMembership>(b =>
+        {
+            b.ToTable("UserOrganisationMemberships", "identity");
+            b.HasIndex(x => new { x.OrganisationId, x.UserId }).IsUnique();
+            b.HasIndex(x => new { x.UserId, x.IsActive, x.OrganisationId });
+        });
+        modelBuilder.Entity<OrganisationStaffInvitation>(b =>
+        {
+            b.ToTable("OrganisationStaff", "organisation");
+            b.HasIndex(x => x.TokenHash);
+            b.HasIndex(x => new { x.OrganisationId, x.IsAccepted });
+        });
 
         // 3. property
         modelBuilder.Entity<Property>(b => { b.ToTable("Properties", "property"); b.HasIndex(x => new { x.OrganisationId, x.State, x.Neighbourhood }); });
         modelBuilder.Entity<Building>(b => b.ToTable("Buildings", "property"));
-        modelBuilder.Entity<Unit>(b => { b.ToTable("Units", "property"); b.HasIndex(x => new { x.PropertyId, x.UnitNumber }); });
+        modelBuilder.Entity<Unit>(b =>
+        {
+            b.ToTable("Units", "property");
+            b.HasIndex(x => new { x.PropertyId, x.UnitNumber });
+            b.HasIndex(x => new { x.OrganisationId, x.IsDeleted });
+        });
         modelBuilder.Entity<UnitOtherCharge>(b => { b.ToTable("UnitOtherCharges", "property"); b.HasIndex(x => x.UnitId); });
         modelBuilder.Entity<UnitBill>(b => { b.ToTable("UnitBills", "property"); b.HasIndex(x => x.UnitId); });
         modelBuilder.Entity<PropertyAmenity>(b => b.ToTable("PropertyAmenities", "property"));
         modelBuilder.Entity<UnitAmenity>(b => b.ToTable("UnitAmenities", "property"));
-        modelBuilder.Entity<PropertyImage>(b => b.ToTable("PropertyImages", "property"));
+        modelBuilder.Entity<PropertyImage>(b =>
+        {
+            b.ToTable("PropertyImages", "property");
+            b.HasIndex(x => new { x.OrganisationId, x.UnitId, x.SortOrder });
+        });
         modelBuilder.Entity<PropertyDocument>(b => b.ToTable("PropertyDocuments", "property"));
 
         // 4. tenancy
@@ -293,6 +317,7 @@ public class OgaLandLordDbContext : DbContext, IAppDbContext
             b.ToTable("TenancyBills", "finance");
             b.HasIndex(x => new { x.OrganisationId, x.Status, x.DueDateUtc });
             b.HasIndex(x => new { x.TenancyId, x.DueDateUtc });
+            b.HasIndex(x => new { x.TenancyId, x.UnitBillId, x.DueDateUtc }).IsUnique().HasFilter("\"UnitBillId\" IS NOT NULL");
             b.HasOne<Tenancy>().WithMany().HasForeignKey(x => x.TenancyId).OnDelete(DeleteBehavior.Cascade);
         });
         modelBuilder.Entity<Payment>(b =>
@@ -330,11 +355,16 @@ public class OgaLandLordDbContext : DbContext, IAppDbContext
         modelBuilder.Entity<MaintenanceCost>(b => b.ToTable("MaintenanceCosts", "maintenance"));
 
         // 8. communication
-        modelBuilder.Entity<Conversation>(b => b.ToTable("Conversations", "communication"));
-        modelBuilder.Entity<ConversationMember>(b => { b.ToTable("ConversationMembers", "communication"); b.HasIndex(x => new { x.ConversationId, x.UserId }).IsUnique(); });
-        modelBuilder.Entity<Message>(b => b.ToTable("Messages", "communication"));
+        modelBuilder.Entity<Conversation>(b => { b.ToTable("Conversations", "communication"); b.HasIndex(x => new { x.OrganisationId, x.LastMessageAtUtc }); });
+        modelBuilder.Entity<ConversationMember>(b =>
+        {
+            b.ToTable("ConversationMembers", "communication");
+            b.HasIndex(x => new { x.ConversationId, x.UserId }).IsUnique();
+            b.HasIndex(x => new { x.UserId, x.IsBlocked, x.ConversationId });
+        });
+        modelBuilder.Entity<Message>(b => { b.ToTable("Messages", "communication"); b.HasIndex(x => new { x.ConversationId, x.CreatedAtUtc }); });
         modelBuilder.Entity<MessageAttachment>(b => b.ToTable("MessageAttachments", "communication"));
-        modelBuilder.Entity<Announcement>(b => b.ToTable("Announcements", "communication"));
+        modelBuilder.Entity<Announcement>(b => { b.ToTable("Announcements", "communication"); b.HasIndex(x => new { x.OrganisationId, x.CreatedAtUtc }); });
 
         // 9. marketplace
         modelBuilder.Entity<PropertyListing>(b =>
@@ -436,9 +466,12 @@ public class OgaLandLordDbContext : DbContext, IAppDbContext
             b.ToTable("TenantAiCreditWallets", "ai");
             b.HasIndex(x => x.UserId).IsUnique();
             b.Property(x => x.BalanceCredits).HasPrecision(18, 4);
+            b.Property(x => x.LiveBalanceCredits).HasPrecision(18, 4);
+            b.Property(x => x.TestBalanceCredits).HasPrecision(18, 4);
             b.Property(x => x.TotalCreditsPurchased).HasPrecision(18, 4);
             b.Property(x => x.TotalCreditsUsed).HasPrecision(18, 4);
             b.Property(x => x.TotalAmountSpentNgn).HasPrecision(18, 2);
+            b.Property(x => x.TotalLiveAmountSpentNgn).HasPrecision(18, 2);
         });
         modelBuilder.Entity<TenantAiCreditPurchase>(b =>
         {
@@ -464,18 +497,35 @@ public class OgaLandLordDbContext : DbContext, IAppDbContext
         });
 
         // 15. notification
-        modelBuilder.Entity<Notification>(b => { b.ToTable("Notifications", "notification"); b.HasIndex(x => new { x.UserId, x.IsRead, x.CreatedAtUtc }); });
+        modelBuilder.Entity<Notification>(b =>
+        {
+            b.ToTable("Notifications", "notification");
+            b.HasIndex(x => new { x.UserId, x.IsRead, x.CreatedAtUtc });
+            b.HasIndex(x => new { x.UserId, x.DeduplicationKey });
+        });
         modelBuilder.Entity<NotificationPreference>(b => { b.ToTable("NotificationPreferences", "notification"); b.HasIndex(x => x.UserId).IsUnique(); });
         modelBuilder.Entity<NotificationDelivery>(b => b.ToTable("NotificationDeliveries", "notification"));
         modelBuilder.Entity<PushSubscription>(b => b.ToTable("PushSubscriptions", "notification"));
 
         // 16. audit
-        modelBuilder.Entity<AuditLog>(b => { b.ToTable("AuditLogs", "audit"); b.HasIndex(x => x.CreatedAtUtc); });
-        modelBuilder.Entity<SecurityEvent>(b => b.ToTable("SecurityEvents", "audit"));
+        modelBuilder.Entity<AuditLog>(b =>
+        {
+            b.ToTable("AuditLogs", "audit");
+            b.HasIndex(x => x.CreatedAtUtc);
+            b.HasIndex(x => new { x.OrganisationId, x.CreatedAtUtc });
+            b.HasIndex(x => new { x.Action, x.EntityId });
+        });
+        modelBuilder.Entity<SecurityEvent>(b => { b.ToTable("SecurityEvents", "audit"); b.HasIndex(x => x.CreatedAtUtc); });
         modelBuilder.Entity<OutboxMessage>(b => { b.ToTable("OutboxMessages", "audit"); b.HasIndex(x => x.ProcessedAtUtc); });
 
         // 17. storage
-        modelBuilder.Entity<StoredFile>(b => b.ToTable("Files", "storage"));
+        modelBuilder.Entity<StoredFile>(b =>
+        {
+            b.ToTable("Files", "storage");
+            b.HasIndex(x => x.ObjectKey);
+            b.HasIndex(x => new { x.OrganisationId, x.UploadedByUserId, x.Status });
+            b.HasIndex(x => new { x.Status, x.CreatedAtUtc });
+        });
         modelBuilder.Entity<FileAccessRecord>(b => b.ToTable("FileAccessRecords", "storage"));
         modelBuilder.Entity<FileProcessingJob>(b => b.ToTable("FileProcessingJobs", "storage"));
 

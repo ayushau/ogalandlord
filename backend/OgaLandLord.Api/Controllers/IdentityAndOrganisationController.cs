@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using OgaLandLord.Api.Infrastructure;
 using OgaLandLord.Application.Common;
 using OgaLandLord.Contracts.Common;
@@ -21,6 +22,31 @@ namespace OgaLandLord.Api.Controllers;
 [Route("api/v1")]
 public class IdentityAndOrganisationController : ControllerBase
 {
+    private static readonly string DummyTimingBcryptHash = BCrypt.Net.BCrypt.HashPassword("OgaLandLord-Dummy-Timing-Equalizer#2026!", workFactor: 11);
+
+    private static readonly HashSet<string> CommonCompromisedPasswords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "password", "password1", "password123", "12345678", "123456789", "1234567890",
+        "qwerty123", "qwertyuiop", "welcome123", "admin123", "letmein123", "ogalandlord",
+        "iloveyou1", "nigeria123", "lagos1234"
+    };
+
+    private static readonly HashSet<SystemRole> AllowedPublicRegistrationRoles = new()
+    {
+        SystemRole.OrganisationOwner,
+        SystemRole.Tenant,
+        SystemRole.ProspectiveTenant
+    };
+
+    private static readonly HashSet<SystemRole> AllowedDelegatedStaffRoles = new()
+    {
+        SystemRole.OrganisationAdministrator,
+        SystemRole.PropertyManager,
+        SystemRole.FinanceOfficer,
+        SystemRole.MaintenanceOfficer,
+        SystemRole.PropertyAgent
+    };
+
     private readonly IAppDbContext _db;
     private readonly IPasswordHasher _hasher;
     private readonly ITokenService _tokens;
@@ -29,6 +55,7 @@ public class IdentityAndOrganisationController : ControllerBase
     private readonly IEmailService _email;
     private readonly IFileStorageService _storage;
     private readonly IConfiguration? _config;
+    private readonly IHostEnvironment? _env;
 
     public IdentityAndOrganisationController(
         IAppDbContext db,
@@ -38,7 +65,8 @@ public class IdentityAndOrganisationController : ControllerBase
         IAuditService audit,
         IEmailService email,
         IFileStorageService storage,
-        IConfiguration? config = null)
+        IConfiguration? config = null,
+        IHostEnvironment? env = null)
     {
         _db = db;
         _hasher = hasher;
@@ -48,10 +76,128 @@ public class IdentityAndOrganisationController : ControllerBase
         _email = email;
         _storage = storage;
         _config = config;
+        _env = env;
+    }
+
+    private string ResolveWebBaseUrl() =>
+        (_config?["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173").TrimEnd('/');
+
+    private bool IsSandboxTestCodeAllowed(bool isLiveMode)
+    {
+        if (isLiveMode)
+            return false;
+        if (_env is not null && _env.IsProduction())
+            return false;
+        bool isDevOrTestHost = _env is null || _env.IsDevelopment() || _env.IsEnvironment("Testing");
+        if (!isDevOrTestHost)
+            return false;
+        return _config?.GetValue("Security:AllowSandboxTestCodesInDev", _env is null || _env.IsDevelopment()) ?? (_env is null);
+    }
+
+    private static void ValidatePasswordPolicy(string? password, string? email = null)
+    {
+        if (string.IsNullOrWhiteSpace(password) || password.Length < 8)
+            throw new InvalidOperationException("Password must be at least 8 characters long.");
+        if (password.Length > 128)
+            throw new InvalidOperationException("Password must not exceed 128 characters.");
+        if (CommonCompromisedPasswords.Contains(password.Trim()))
+            throw new InvalidOperationException("This password appears in known breached-password lists. Please choose a stronger, unique password.");
+
+        if (!string.IsNullOrWhiteSpace(email))
+        {
+            string localPart = email.Split('@')[0].Trim();
+            if (localPart.Length >= 4 && password.Contains(localPart, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Password must not contain your email username.");
+        }
+
+        bool hasUpper = false;
+        bool hasLower = false;
+        bool hasDigitOrSymbol = false;
+        foreach (char c in password)
+        {
+            if (char.IsUpper(c)) hasUpper = true;
+            else if (char.IsLower(c)) hasLower = true;
+            else if (char.IsDigit(c) || char.IsPunctuation(c) || char.IsSymbol(c)) hasDigitOrSymbol = true;
+        }
+
+        if (!hasUpper || !hasLower || !hasDigitOrSymbol)
+            throw new InvalidOperationException("Password must include at least one uppercase letter, one lowercase letter, and one number or symbol.");
     }
 
     private static string GenerateSixDigitOtp() =>
         RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
+
+    private static string GenerateStrongResetCode()
+    {
+        const string alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+        Span<char> chars = stackalloc char[8];
+        for (int i = 0; i < chars.Length; i++)
+        {
+            chars[i] = alphabet[RandomNumberGenerator.GetInt32(alphabet.Length)];
+        }
+        return new string(chars);
+    }
+
+    private static bool VerifyRfc6238Totp(string? rawSecret, string candidateCode)
+    {
+        if (string.IsNullOrWhiteSpace(rawSecret) || string.IsNullOrWhiteSpace(candidateCode))
+            return false;
+
+        string cleanCode = candidateCode.Trim();
+        if (cleanCode.Length != 6 || !cleanCode.All(char.IsDigit))
+            return false;
+
+        byte[] keyBytes = TryDecodeBase32(rawSecret.Trim()) ?? Encoding.UTF8.GetBytes(rawSecret.Trim());
+        if (keyBytes.Length == 0)
+            return false;
+
+        long currentStep = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30L;
+        Span<byte> stepBytes = stackalloc byte[8];
+        for (long offset = -1; offset <= 1; offset++)
+        {
+            long step = currentStep + offset;
+            for (int i = 7; i >= 0; i--)
+            {
+                stepBytes[i] = (byte)(step & 0xFF);
+                step >>= 8;
+            }
+
+            byte[] hash = HMACSHA1.HashData(keyBytes, stepBytes);
+            int dynOffset = hash[^1] & 0x0F;
+            int binaryCode = ((hash[dynOffset] & 0x7F) << 24)
+                           | ((hash[dynOffset + 1] & 0xFF) << 16)
+                           | ((hash[dynOffset + 2] & 0xFF) << 8)
+                           | (hash[dynOffset + 3] & 0xFF);
+            string expected = (binaryCode % 1_000_000).ToString("D6");
+            if (FixedTimeStringEquals(expected, cleanCode))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static byte[]? TryDecodeBase32(string input)
+    {
+        const string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        string cleaned = input.TrimEnd('=').Replace(" ", "").Replace("-", "").ToUpperInvariant();
+        if (cleaned.Length == 0 || cleaned.Any(c => !alphabet.Contains(c)))
+            return null;
+
+        var output = new List<byte>(cleaned.Length * 5 / 8);
+        int buffer = 0;
+        int bitsLeft = 0;
+        foreach (char c in cleaned)
+        {
+            buffer = (buffer << 5) | alphabet.IndexOf(c);
+            bitsLeft += 5;
+            if (bitsLeft >= 8)
+            {
+                output.Add((byte)((buffer >> (bitsLeft - 8)) & 0xFF));
+                bitsLeft -= 8;
+            }
+        }
+        return output.ToArray();
+    }
 
     private static bool FixedTimeStringEquals(string left, string right)
     {
@@ -91,6 +237,10 @@ public class IdentityAndOrganisationController : ControllerBase
         if (await _db.Users.AnyAsync(u => u.Email == email || u.PhoneNumber == phone, ct))
             throw new InvalidOperationException("An account with this email or phone number already exists. Please sign in instead.");
 
+        var allowedInitialRole = AllowedPublicRegistrationRoles.Contains(req.InitialRole)
+            ? req.InitialRole
+            : SystemRole.ProspectiveTenant;
+
         var priorPending = await _db.RegistrationOtpChallenges
             .Where(c => c.Email == email && !c.IsConsumed)
             .ToListAsync(ct);
@@ -106,7 +256,7 @@ public class IdentityAndOrganisationController : ControllerBase
             PhoneNumber = phone,
             FirstName = firstName,
             LastName = lastName,
-            InitialRole = req.InitialRole,
+            InitialRole = allowedInitialRole,
             OrganisationName = req.OrganisationName?.Trim(),
             OtpCodeHash = _tokens.ComputeSha256(otp),
             ExpiresAtUtc = DateTime.UtcNow.AddMinutes(15)
@@ -116,7 +266,7 @@ public class IdentityAndOrganisationController : ControllerBase
 
         var (sent, _) = await _email.SendTemplatedEmailAsync(
             email,
-            $"Your OgaLandLord® Registration Code: {otp}",
+            "Your OgaLandLord® Registration Verification Code",
             "otp-verification.html",
             new Dictionary<string, string>
             {
@@ -182,8 +332,9 @@ public class IdentityAndOrganisationController : ControllerBase
         var email = req.Email.Trim().ToLowerInvariant();
         var phone = req.PhoneNumber.Trim();
 
-        if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(req.Password) || req.Password.Length < 8)
-            throw new InvalidOperationException("Valid email and password (minimum 8 characters) are required.");
+        if (string.IsNullOrWhiteSpace(email))
+            throw new InvalidOperationException("Valid email address is required.");
+        ValidatePasswordPolicy(req.Password, email);
 
         if (req.ConfirmPassword is not null && req.Password != req.ConfirmPassword)
             throw new InvalidOperationException("Password and confirm password do not match.");
@@ -199,6 +350,12 @@ public class IdentityAndOrganisationController : ControllerBase
 
         if (verifiedChallenge is null || verifiedChallenge.ExpiresAtUtc < DateTime.UtcNow)
             throw new InvalidOperationException("Your email verification session has expired. Please verify your email again.");
+
+        if (!string.IsNullOrWhiteSpace(verifiedChallenge.PhoneNumber) &&
+            !string.Equals(verifiedChallenge.PhoneNumber.Trim(), phone, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("Submitted phone number does not match the verified registration session.");
+        }
 
         if (await _db.Users.AnyAsync(u => u.Email == email || u.PhoneNumber == phone, ct))
             throw new InvalidOperationException("An account with this email or phone number already exists.");
@@ -231,15 +388,19 @@ public class IdentityAndOrganisationController : ControllerBase
             PrivacyAcceptedAtUtc = DateTime.UtcNow
         });
 
-        var effectiveRole = req.InitialRole is SystemRole.PlatformAdministrator or SystemRole.SupportAdministrator
-            ? SystemRole.ProspectiveTenant
-            : req.InitialRole;
+        // SECURITY: Strictly prevent self-assigned staff/admin roles on public registration
+        if (!AllowedPublicRegistrationRoles.Contains(req.InitialRole))
+        {
+            throw new UnauthorizedAccessException(
+                "Delegated organisation staff and platform administrator roles cannot be self-assigned during public registration.");
+        }
+        var effectiveRole = req.InitialRole;
 
         _db.UserRoleAssignments.Add(new UserRoleAssignment { UserId = user.Id, Role = effectiveRole });
 
         Guid? createdOrgId = null;
         string? resolvedOrgName = null;
-        if (effectiveRole == SystemRole.OrganisationOwner || !string.IsNullOrWhiteSpace(req.OrganisationName))
+        if (effectiveRole == SystemRole.OrganisationOwner)
         {
             var orgName = string.IsNullOrWhiteSpace(req.OrganisationName)
                 ? $"{req.FirstName.Trim()} {req.LastName.Trim()} Properties"
@@ -326,11 +487,11 @@ public class IdentityAndOrganisationController : ControllerBase
                 ["RecipientEmail"] = user.Email,
                 ["RoleDisplayName"] = roleDisplayName,
                 ["OrganisationName"] = resolvedOrgName ?? $"{req.FirstName.Trim()} {req.LastName.Trim()} Portfolio",
-                ["ActionUrl"] = $"http://127.0.0.1:5173{destPath}"
+                ["ActionUrl"] = $"{ResolveWebBaseUrl()}{destPath}"
             }, ct);
 
         var tokens = await IssueSessionTokensAsync(user, null, null, null, "web", ct);
-        return Ok(new ApiEnvelope<AuthTokensDto>(true, tokens, "Registration complete. Welcome to OgaLandLord.", null, _currentUser.CorrelationId));
+        return Ok(new ApiEnvelope<AuthTokensDto>(true, ApplyRefreshTransport(tokens), "Registration complete. Welcome to OgaLandLord.", null, _currentUser.CorrelationId));
     }
 
     [AllowAnonymous]
@@ -340,31 +501,33 @@ public class IdentityAndOrganisationController : ControllerBase
     {
         var email = req.Email.Trim().ToLowerInvariant();
         var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == email, ct);
-        if (user is null)
+        if (user is not null)
         {
-            // Avoid account enumeration while keeping consistent client contract
-            return Ok(new ApiEnvelope<object>(true, new { EmailSent = true, SmtpStatus = "DispatchedIfRegistered" }, "If an account exists for that email, an OTP has been dispatched."));
+            var profile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == user.Id, ct);
+            string otp = GenerateSixDigitOtp();
+            user.EmailVerificationCode = _tokens.ComputeSha256(otp);
+            user.VerificationCodeExpiresAtUtc = DateTime.UtcNow.AddMinutes(15);
+            user.VerificationFailedAttempts = 0;
+            await _db.SaveChangesAsync(ct);
+
+            await _email.SendTemplatedEmailAsync(
+                user.Email,
+                "Your OgaLandLord® Security Verification Code",
+                "otp-verification.html",
+                new Dictionary<string, string>
+                {
+                    ["RecipientName"] = profile is not null ? $"{profile.FirstName} {profile.LastName}" : user.Email,
+                    ["Purpose"] = req.Purpose,
+                    ["OtpCode"] = otp,
+                    ["ExpiryMinutes"] = "15"
+                }, ct);
         }
 
-        var profile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == user.Id, ct);
-        string otp = GenerateSixDigitOtp();
-        user.EmailVerificationCode = _tokens.ComputeSha256(otp);
-        user.VerificationCodeExpiresAtUtc = DateTime.UtcNow.AddMinutes(15);
-        await _db.SaveChangesAsync(ct);
-
-        var (sent, resp) = await _email.SendTemplatedEmailAsync(
-            user.Email,
-            $"Your OgaLandLord® OTP Code: {otp}",
-            "otp-verification.html",
-            new Dictionary<string, string>
-            {
-                ["RecipientName"] = profile is not null ? $"{profile.FirstName} {profile.LastName}" : user.Email,
-                ["Purpose"] = req.Purpose,
-                ["OtpCode"] = otp,
-                ["ExpiryMinutes"] = "15"
-            }, ct);
-
-        return Ok(new ApiEnvelope<object>(true, new { EmailSent = sent, SmtpStatus = resp }, "OTP dispatched to your email address."));
+        // Uniform response shape and text to prevent account enumeration
+        return Ok(new ApiEnvelope<object>(
+            true,
+            new { EmailSent = true },
+            "If an account exists for that email address, a verification code has been dispatched."));
     }
 
     [AllowAnonymous]
@@ -378,27 +541,34 @@ public class IdentityAndOrganisationController : ControllerBase
         // Return consistent response to prevent email enumeration while sending reset token if user exists
         if (user is not null)
         {
-            var profile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == user.Id, ct);
-            string resetCode = GenerateSixDigitOtp();
-            user.PasswordResetToken = _tokens.ComputeSha256(resetCode);
-            user.PasswordResetExpiresAtUtc = DateTime.UtcNow.AddMinutes(30);
-            user.PasswordResetFailedAttempts = 0;
-            _audit.EnqueueAudit("User.PasswordResetRequested", nameof(User), user.Id.ToString(), null, user.Id);
-            await _db.SaveChangesAsync(ct);
+            // Prevent rapid ForgotPassword loop from resetting PasswordResetFailedAttempts brute-force counter
+            bool activeRecentCooldown = user.PasswordResetExpiresAtUtc.HasValue &&
+                                        user.PasswordResetExpiresAtUtc.Value > DateTime.UtcNow.AddMinutes(15) &&
+                                        user.PasswordResetFailedAttempts >= 5;
+            if (!activeRecentCooldown)
+            {
+                var profile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == user.Id, ct);
+                string resetCode = GenerateStrongResetCode();
+                user.PasswordResetToken = _tokens.ComputeSha256(resetCode);
+                user.PasswordResetExpiresAtUtc = DateTime.UtcNow.AddMinutes(30);
+                user.PasswordResetFailedAttempts = 0;
+                _audit.EnqueueAudit("User.PasswordResetRequested", nameof(User), user.Id.ToString(), null, user.Id);
+                await _db.SaveChangesAsync(ct);
 
-            string webBase = (_config?["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173").TrimEnd('/');
-            await _email.SendTemplatedEmailAsync(
-                user.Email,
-                "Reset Your OgaLandLord® Password",
-                "forgot-password.html",
-                new Dictionary<string, string>
-                {
-                    ["RecipientName"] = profile is not null ? $"{profile.FirstName} {profile.LastName}" : user.Email,
-                    ["RecipientEmail"] = user.Email,
-                    ["ResetToken"] = resetCode,
-                    ["ExpiryMinutes"] = "30",
-                    ["ActionUrl"] = $"{webBase}/login?mode=reset&email={Uri.EscapeDataString(user.Email)}"
-                }, ct);
+                string webBase = ResolveWebBaseUrl();
+                await _email.SendTemplatedEmailAsync(
+                    user.Email,
+                    "Reset Your OgaLandLord® Password",
+                    "forgot-password.html",
+                    new Dictionary<string, string>
+                    {
+                        ["RecipientName"] = profile is not null ? $"{profile.FirstName} {profile.LastName}" : user.Email,
+                        ["RecipientEmail"] = user.Email,
+                        ["ResetToken"] = resetCode,
+                        ["ExpiryMinutes"] = "30",
+                        ["ActionUrl"] = $"{webBase}/login?mode=reset&email={Uri.EscapeDataString(user.Email)}"
+                    }, ct);
+            }
         }
 
         return Ok(new ApiEnvelope<object>(true, null, "If an account exists for that email, a password reset code has been sent."));
@@ -409,10 +579,9 @@ public class IdentityAndOrganisationController : ControllerBase
     [HttpPost("auth/reset-password")]
     public async Task<ActionResult<ApiEnvelope<object>>> ResetPassword([FromBody] ResetPasswordRequest req, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(req.NewPassword) || req.NewPassword.Length < 8)
-            throw new InvalidOperationException("New password must be at least 8 characters.");
-
         var email = req.Email.Trim().ToLowerInvariant();
+        ValidatePasswordPolicy(req.NewPassword, email);
+
         var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == email, ct)
                    ?? throw new InvalidOperationException("Invalid or expired password reset code.");
 
@@ -459,9 +628,10 @@ public class IdentityAndOrganisationController : ControllerBase
 
         _audit.EnqueueAudit("User.PasswordResetCompleted", nameof(User), user.Id.ToString(), null, user.Id);
         await _db.SaveChangesAsync(ct);
+        AuthSessionSecurityTracker.InvalidateUser(user.Id);
 
         var profile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == user.Id, ct);
-        string webBase = (_config?["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173").TrimEnd('/');
+        string webBase = ResolveWebBaseUrl();
         await _email.SendTemplatedEmailAsync(
             user.Email,
             "OgaLandLord® Security Confirmation — Password Changed",
@@ -481,10 +651,9 @@ public class IdentityAndOrganisationController : ControllerBase
     [HttpPost("auth/change-password")]
     public async Task<ActionResult<ApiEnvelope<object>>> ChangePassword([FromBody] ChangePasswordRequest req, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(req.NewPassword) || req.NewPassword.Length < 8)
-            throw new InvalidOperationException("New password must be at least 8 characters.");
-
         var user = await _db.Users.FirstAsync(u => u.Id == _currentUser.UserId!.Value, ct);
+        ValidatePasswordPolicy(req.NewPassword, user.Email);
+
         if (!_hasher.VerifyPassword(req.CurrentPassword, user.PasswordHash))
             throw new InvalidOperationException("Current password is incorrect.");
 
@@ -500,8 +669,10 @@ public class IdentityAndOrganisationController : ControllerBase
 
         _audit.EnqueueAudit("User.PasswordChanged", nameof(User), user.Id.ToString(), null, user.Id);
         await _db.SaveChangesAsync(ct);
+        AuthSessionSecurityTracker.InvalidateUser(user.Id);
 
         var profile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == user.Id, ct);
+        string webBase = ResolveWebBaseUrl();
         await _email.SendTemplatedEmailAsync(
             user.Email,
             "OgaLandLord® Security Confirmation — Password Changed",
@@ -511,14 +682,15 @@ public class IdentityAndOrganisationController : ControllerBase
                 ["RecipientName"] = profile is not null ? $"{profile.FirstName} {profile.LastName}" : user.Email,
                 ["RecipientEmail"] = user.Email,
                 ["ChangedAtUtc"] = DateTime.UtcNow.ToString("dd MMM yyyy HH:mm:ss"),
-                ["ActionUrl"] = "http://127.0.0.1:5173/login?mode=forgot"
+                ["ActionUrl"] = $"{webBase}/login?mode=forgot"
             }, ct);
 
         return Ok(new ApiEnvelope<object>(true, null, "Password changed successfully and confirmation email dispatched."));
     }
 
-    private static readonly HashSet<string> SeededNonAdminDemoEmails = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly HashSet<string> SeededDemoEmails = new(StringComparer.OrdinalIgnoreCase)
     {
+        "abiola.sheikh+1@gmail.com",
         "abiola.sheikh+2@gmail.com",
         "abiola.sheikh+3@gmail.com",
         "abiola.sheikh+4@gmail.com",
@@ -526,8 +698,9 @@ public class IdentityAndOrganisationController : ControllerBase
         "abiola.sheikh+past@gmail.com"
     };
 
-    private static readonly HashSet<string> SeededNonAdminDemoPhones = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly HashSet<string> SeededDemoPhones = new(StringComparer.OrdinalIgnoreCase)
     {
+        "+2348010000001",
         "+2348020000002",
         "+2348030000003",
         "+2348040000004",
@@ -539,13 +712,17 @@ public class IdentityAndOrganisationController : ControllerBase
     [HttpPost("auth/login")]
     public async Task<ActionResult<ApiEnvelope<AuthTokensDto>>> Login([FromBody] LoginRequest req, CancellationToken ct)
     {
-        var key = req.EmailOrPhone.Trim().ToLowerInvariant();
+        var key = (req.EmailOrPhone ?? string.Empty).Trim().ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(key) || string.IsNullOrEmpty(req.Password) || req.Password.Length > 256)
+            return Unauthorized(new ApiEnvelope<AuthTokensDto>(false, null, "Invalid credentials.", "INVALID_CREDENTIALS", _currentUser.CorrelationId));
+
         var runtime = await _db.PlatformRuntimeSettings.AsNoTracking()
             .OrderByDescending(x => x.UpdatedAtUtc)
             .FirstOrDefaultAsync(ct);
         bool isLiveMode = runtime?.IsLiveMode == true;
+        bool isProdHost = _env?.IsProduction() == true;
 
-        var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == key || u.PhoneNumber == req.EmailOrPhone.Trim(), ct);
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == key || u.PhoneNumber == req.EmailOrPhone!.Trim(), ct);
 
         if (user is not null && user.LockedOutUntilUtc.HasValue && user.LockedOutUntilUtc.Value > DateTime.UtcNow)
         {
@@ -559,26 +736,32 @@ public class IdentityAndOrganisationController : ControllerBase
                 _currentUser.CorrelationId));
         }
 
-        if (isLiveMode && user is not null)
+        if ((isLiveMode || isProdHost) && user is not null)
         {
-            bool isPlatformAdmin = await _db.UserRoleAssignments.AsNoTracking()
-                .AnyAsync(r => r.UserId == user.Id && r.Role == SystemRole.PlatformAdministrator, ct);
+            bool isNonAdminDemo = SeededDemoEmails.Contains(user.Email) && !string.Equals(user.Email, "abiola.sheikh+1@gmail.com", StringComparison.OrdinalIgnoreCase);
+            bool isDemoPhone = SeededDemoPhones.Contains(user.PhoneNumber) && !string.Equals(user.PhoneNumber, "+2348010000001", StringComparison.OrdinalIgnoreCase);
+            bool usesDefaultSeededPassword = (SeededDemoEmails.Contains(user.Email) || SeededDemoPhones.Contains(user.PhoneNumber)) &&
+                                             _hasher.VerifyPassword("password", user.PasswordHash);
 
-            if (!isPlatformAdmin &&
-                (SeededNonAdminDemoEmails.Contains(user.Email) || SeededNonAdminDemoPhones.Contains(user.PhoneNumber)))
+            if (isNonAdminDemo || isDemoPhone || (isProdHost && usesDefaultSeededPassword))
             {
-                _audit.LogSecurityEvent("DemoLoginBlockedInLive", "Warning", $"Blocked demo persona login attempt for {user.Email} in Live mode.", user.Id);
+                _audit.LogSecurityEvent("DemoLoginBlockedInLive", "Warning", $"Blocked demo/default-credential login attempt for {user.Email} in Live/Production mode.", user.Id);
                 await _db.SaveChangesAsync(ct);
                 return StatusCode(403, new ApiEnvelope<AuthTokensDto>(
                     false,
                     null,
-                    "Demo accounts are disabled while OgaLandLord is in Live mode. Please sign in with your registered account or create a new account.",
+                    "Demo accounts and default bootstrap passwords are disabled in Live/Production mode. Please sign in with a verified production account or reset the bootstrap password.",
                     "DEMO_DISABLED_IN_LIVE",
                     _currentUser.CorrelationId));
             }
         }
 
-        if (user is null || !_hasher.VerifyPassword(req.Password, user.PasswordHash))
+        // Equalize BCrypt timing when user does not exist to prevent timing-oracle account enumeration
+        bool passwordMatches = user is not null
+            ? _hasher.VerifyPassword(req.Password, user.PasswordHash)
+            : (_hasher.VerifyPassword(req.Password, DummyTimingBcryptHash) && false);
+
+        if (user is null || !passwordMatches)
         {
             if (user is not null)
             {
@@ -607,12 +790,14 @@ public class IdentityAndOrganisationController : ControllerBase
                 return Unauthorized(new ApiEnvelope<AuthTokensDto>(false, null, "Multi-factor authentication code is required for this account.", "MFA_REQUIRED", _currentUser.CorrelationId));
             }
 
-            bool allowDevSandboxMfa = !isLiveMode && (_config?.GetValue("Security:AllowSandboxTestCodesInDev", true) ?? true);
+            bool allowDevSandboxMfa = IsSandboxTestCodeAllowed(isLiveMode);
             bool validDevMfa = allowDevSandboxMfa && FixedTimeStringEquals(mfaInput, "123456");
-            bool validIssuedOtp = (!user.VerificationCodeExpiresAtUtc.HasValue || user.VerificationCodeExpiresAtUtc.Value >= DateTime.UtcNow) &&
+            bool validTotp = VerifyRfc6238Totp(user.MfaSecret, mfaInput);
+            bool validIssuedOtp = user.VerificationCodeExpiresAtUtc.HasValue &&
+                                  user.VerificationCodeExpiresAtUtc.Value >= DateTime.UtcNow &&
                                   MatchesStoredOtpCode(user.EmailVerificationCode, mfaInput);
 
-            if (!validDevMfa && !validIssuedOtp)
+            if (!validDevMfa && !validTotp && !validIssuedOtp)
             {
                 user.FailedLoginAttempts += 1;
                 if (user.FailedLoginAttempts >= 5)
@@ -626,6 +811,7 @@ public class IdentityAndOrganisationController : ControllerBase
             {
                 user.EmailVerificationCode = null;
                 user.VerificationCodeExpiresAtUtc = null;
+                user.VerificationFailedAttempts = 0;
             }
         }
 
@@ -660,18 +846,90 @@ public class IdentityAndOrganisationController : ControllerBase
         }
 
         var tokens = await IssueSessionTokensAsync(user, req.PkceCodeChallenge, deviceId, req.DeviceName, req.Platform, ct);
-        return Ok(new ApiEnvelope<AuthTokensDto>(true, tokens, "Login successful.", null, _currentUser.CorrelationId));
+        return Ok(new ApiEnvelope<AuthTokensDto>(true, ApplyRefreshTransport(tokens), "Login successful.", null, _currentUser.CorrelationId));
     }
 
     [EnableRateLimiting("auth-strict")]
     [HttpPost("auth/refresh")]
-    public async Task<ActionResult<ApiEnvelope<AuthTokensDto>>> Refresh([FromBody] RefreshTokenRequest req, CancellationToken ct)
+    public async Task<ActionResult<ApiEnvelope<AuthTokensDto>>> Refresh([FromBody] RefreshTokenRequest? req, CancellationToken ct)
     {
-        var hash = _tokens.ComputeSha256(req.RefreshToken.Trim());
+        req ??= new RefreshTokenRequest();
+        // Web SPA: the refresh token arrives in the HttpOnly cookie instead of the body.
+        string presentedToken = !string.IsNullOrWhiteSpace(req.RefreshToken)
+            ? req.RefreshToken
+            : AuthCookieTransport.Read(Request) ?? string.Empty;
+        var hash = _tokens.ComputeSha256(presentedToken.Trim());
         var session = await _db.UserSessions.FirstOrDefaultAsync(s => s.RefreshTokenHash == hash, ct);
 
-        if (session is null || session.IsRevoked || session.ExpiresAtUtc <= DateTime.UtcNow)
+        if (session is null)
             return Unauthorized(new ApiEnvelope<AuthTokensDto>(false, null, "Refresh token is invalid or expired.", "SESSION_EXPIRED", _currentUser.CorrelationId));
+
+        // Refresh Token Reuse Detection (RFC 6819 / OAuth 2.0 Security BCP):
+        // If an already-rotated token is replayed, revoke ALL active sessions for this user immediately!
+        // Exception: a replay within a short grace window right after rotation is treated as a benign race
+        // (e.g. two browser tabs sharing the HttpOnly cookie refresh at the same moment).
+        int reuseGraceSeconds = HttpContext?.RequestServices?.GetService<IConfiguration>()
+            ?.GetValue("Auth:RefreshReuseGraceSeconds", 20) ?? 20;
+        bool withinRotationGrace = AuthCookieTransport.WantsCookie(Request) &&
+                                   string.IsNullOrWhiteSpace(session.PkceCodeChallenge) &&
+                                   session.IsRevoked &&
+                                   string.Equals(session.RevocationReason, "Rotated", StringComparison.OrdinalIgnoreCase) &&
+                                   session.RevokedAtUtc.HasValue &&
+                                   session.RevokedAtUtc.Value > DateTime.UtcNow.AddSeconds(-reuseGraceSeconds) &&
+                                   session.ExpiresAtUtc > DateTime.UtcNow;
+        if (withinRotationGrace)
+        {
+            var graceUser = await _db.Users.FirstAsync(u => u.Id == session.UserId, ct);
+            if (graceUser.IsSuspended)
+                return StatusCode(403, new ApiEnvelope<AuthTokensDto>(false, null, "Account suspended.", "ACCOUNT_SUSPENDED", _currentUser.CorrelationId));
+            var graceTokens = await IssueSessionTokensAsync(graceUser, session.PkceCodeChallenge, session.DeviceId, session.UserAgent, session.UserAgent ?? "web", ct);
+            await _db.SaveChangesAsync(ct);
+            return Ok(new ApiEnvelope<AuthTokensDto>(true, ApplyRefreshTransport(graceTokens), "Token rotated.", null, _currentUser.CorrelationId));
+        }
+
+        if (session.IsRevoked)
+        {
+            if (string.Equals(session.RevocationReason, "Rotated", StringComparison.OrdinalIgnoreCase))
+            {
+                var activeFamilySessions = await _db.UserSessions
+                    .Where(s => s.UserId == session.UserId && !s.IsRevoked)
+                    .ToListAsync(ct);
+                var now = DateTime.UtcNow;
+                foreach (var active in activeFamilySessions)
+                {
+                    active.IsRevoked = true;
+                    active.RevokedAtUtc = now;
+                    active.RevocationReason = "CompromisedTokenReuse";
+                }
+                _audit.LogSecurityEvent(
+                    "RefreshTokenReuseDetected",
+                    "Critical",
+                    $"Rotated refresh token replay detected for user {session.UserId}. Revoked {activeFamilySessions.Count} active session(s).",
+                    session.UserId);
+                await _db.SaveChangesAsync(ct);
+                AuthSessionSecurityTracker.InvalidateUser(session.UserId);
+            }
+
+            return Unauthorized(new ApiEnvelope<AuthTokensDto>(false, null, "Refresh token has been revoked.", "SESSION_REVOKED", _currentUser.CorrelationId));
+        }
+
+        if (session.ExpiresAtUtc <= DateTime.UtcNow)
+            return Unauthorized(new ApiEnvelope<AuthTokensDto>(false, null, "Refresh token is invalid or expired.", "SESSION_EXPIRED", _currentUser.CorrelationId));
+
+        if (session.DeviceId.HasValue)
+        {
+            bool deviceRevoked = await _db.UserDevices.AsNoTracking()
+                .AnyAsync(d => d.Id == session.DeviceId.Value && d.IsRevoked, ct);
+            if (deviceRevoked)
+            {
+                session.IsRevoked = true;
+                session.RevokedAtUtc = DateTime.UtcNow;
+                session.RevocationReason = "DeviceRevoked";
+                await _db.SaveChangesAsync(ct);
+                AuthSessionSecurityTracker.InvalidateUser(session.UserId);
+                return Unauthorized(new ApiEnvelope<AuthTokensDto>(false, null, "Device access has been revoked.", "DEVICE_REVOKED", _currentUser.CorrelationId));
+            }
+        }
 
         if (!string.IsNullOrWhiteSpace(session.PkceCodeChallenge))
         {
@@ -687,11 +945,12 @@ public class IdentityAndOrganisationController : ControllerBase
         session.RevokedAtUtc = DateTime.UtcNow;
         session.RevocationReason = "Rotated";
 
-        var tokens = await IssueSessionTokensAsync(user, null, session.DeviceId, null, "web", ct);
+        // Preserve PKCE binding & device/platform metadata across rotations
+        var tokens = await IssueSessionTokensAsync(user, session.PkceCodeChallenge, session.DeviceId, session.UserAgent, session.UserAgent ?? "web", ct);
         session.ReplacedByTokenHash = _tokens.ComputeSha256(tokens.RefreshToken);
         await _db.SaveChangesAsync(ct);
 
-        return Ok(new ApiEnvelope<AuthTokensDto>(true, tokens, "Token rotated.", null, _currentUser.CorrelationId));
+        return Ok(new ApiEnvelope<AuthTokensDto>(true, ApplyRefreshTransport(tokens), "Token rotated.", null, _currentUser.CorrelationId));
     }
 
     [Authorize]
@@ -700,8 +959,9 @@ public class IdentityAndOrganisationController : ControllerBase
     {
         if (_currentUser.UserId.HasValue)
         {
+            var uid = _currentUser.UserId.Value;
             var activeSessions = await _db.UserSessions
-                .Where(s => s.UserId == _currentUser.UserId.Value && !s.IsRevoked)
+                .Where(s => s.UserId == uid && !s.IsRevoked)
                 .ToListAsync(ct);
             foreach (var s in activeSessions)
             {
@@ -710,7 +970,9 @@ public class IdentityAndOrganisationController : ControllerBase
                 s.RevocationReason = "UserLogout";
             }
             await _db.SaveChangesAsync(ct);
+            AuthSessionSecurityTracker.InvalidateUser(uid);
         }
+        AuthCookieTransport.Clear(HttpContext);
         return Ok(new ApiEnvelope<object>(true, null, "Logged out and sessions revoked."));
     }
 
@@ -727,30 +989,61 @@ public class IdentityAndOrganisationController : ControllerBase
             .OrderByDescending(x => x.UpdatedAtUtc)
             .FirstOrDefaultAsync(ct);
         bool isLiveMode = runtime?.IsLiveMode == true;
-        bool allowDevSandboxCode = !isLiveMode && (_config?.GetValue("Security:AllowSandboxTestCodesInDev", true) ?? true);
+        bool allowDevSandboxCode = IsSandboxTestCodeAllowed(isLiveMode);
 
         var user = await _db.Users.FirstAsync(u => u.Id == _currentUser.UserId!.Value, ct);
-        bool notExpired = !user.VerificationCodeExpiresAtUtc.HasValue || user.VerificationCodeExpiresAtUtc.Value >= DateTime.UtcNow;
+        if (user.VerificationFailedAttempts >= 5)
+        {
+            user.EmailVerificationCode = null;
+            user.PhoneVerificationCode = null;
+            user.VerificationCodeExpiresAtUtc = null;
+            await _db.SaveChangesAsync(ct);
+            throw new InvalidOperationException("Too many incorrect verification attempts. Please request a new verification code.");
+        }
+
+        bool notExpired = user.VerificationCodeExpiresAtUtc.HasValue && user.VerificationCodeExpiresAtUtc.Value >= DateTime.UtcNow;
 
         if (string.Equals(req.Channel, "email", StringComparison.OrdinalIgnoreCase))
         {
             bool validDev = allowDevSandboxCode && FixedTimeStringEquals(code, "246810");
             bool validStored = notExpired && MatchesStoredOtpCode(user.EmailVerificationCode, code);
             if (!validDev && !validStored)
+            {
+                user.VerificationFailedAttempts += 1;
+                if (user.VerificationFailedAttempts >= 5)
+                {
+                    user.EmailVerificationCode = null;
+                    user.VerificationCodeExpiresAtUtc = null;
+                    _audit.LogSecurityEvent("ContactOtpBruteForceBlocked", "Warning", $"Invalidated email verification code after 5 failed attempts for {user.Email}.", user.Id);
+                }
+                await _db.SaveChangesAsync(ct);
                 throw new InvalidOperationException("Invalid or expired email verification OTP.");
+            }
 
             user.EmailVerified = true;
             user.EmailVerificationCode = null;
+            user.VerificationFailedAttempts = 0;
         }
         else if (string.Equals(req.Channel, "phone", StringComparison.OrdinalIgnoreCase))
         {
             bool validDev = allowDevSandboxCode && FixedTimeStringEquals(code, "246810");
             bool validStored = notExpired && MatchesStoredOtpCode(user.PhoneVerificationCode, code);
             if (!validDev && !validStored)
+            {
+                user.VerificationFailedAttempts += 1;
+                if (user.VerificationFailedAttempts >= 5)
+                {
+                    user.PhoneVerificationCode = null;
+                    user.VerificationCodeExpiresAtUtc = null;
+                    _audit.LogSecurityEvent("ContactOtpBruteForceBlocked", "Warning", $"Invalidated phone verification code after 5 failed attempts for {user.Email}.", user.Id);
+                }
+                await _db.SaveChangesAsync(ct);
                 throw new InvalidOperationException("Invalid or expired phone verification OTP.");
+            }
 
             user.PhoneVerified = true;
             user.PhoneVerificationCode = null;
+            user.VerificationFailedAttempts = 0;
         }
         else
         {
@@ -815,12 +1108,25 @@ public class IdentityAndOrganisationController : ControllerBase
     [HttpDelete("devices/{id:guid}")]
     public async Task<ActionResult<ApiEnvelope<object>>> RevokeDevice(Guid id, CancellationToken ct)
     {
-        var dev = await _db.UserDevices.FirstOrDefaultAsync(d => d.Id == id && d.UserId == _currentUser.UserId!.Value, ct)
+        var uid = _currentUser.UserId!.Value;
+        var dev = await _db.UserDevices.FirstOrDefaultAsync(d => d.Id == id && d.UserId == uid, ct)
                   ?? throw new KeyNotFoundException("Device not found.");
         dev.IsRevoked = true;
         dev.RevokedAtUtc = DateTime.UtcNow;
+
+        var deviceSessions = await _db.UserSessions
+            .Where(s => s.UserId == uid && s.DeviceId == dev.Id && !s.IsRevoked)
+            .ToListAsync(ct);
+        foreach (var s in deviceSessions)
+        {
+            s.IsRevoked = true;
+            s.RevokedAtUtc = DateTime.UtcNow;
+            s.RevocationReason = "DeviceRevoked";
+        }
+
         await _db.SaveChangesAsync(ct);
-        return Ok(new ApiEnvelope<object>(true, null, "Device revoked."));
+        AuthSessionSecurityTracker.InvalidateUser(uid);
+        return Ok(new ApiEnvelope<object>(true, null, "Device and associated sessions revoked."));
     }
 
     [Authorize]
@@ -831,7 +1137,7 @@ public class IdentityAndOrganisationController : ControllerBase
         var orgs = await (
             from m in _db.UserOrganisationMemberships.AsNoTracking()
             join o in _db.Organisations.AsNoTracking() on m.OrganisationId equals o.Id
-            where m.UserId == uid && m.IsActive
+            where m.UserId == uid && m.IsActive && o.IsActive
             select new
             {
                 o.Id,
@@ -853,10 +1159,27 @@ public class IdentityAndOrganisationController : ControllerBase
     }
 
     [Authorize]
+    [EnableRateLimiting("auth-strict")]
     [HttpPost("organisations")]
     public async Task<ActionResult<ApiEnvelope<object>>> CreateOrganisation([FromBody] CreateOrganisationRequest req, CancellationToken ct)
     {
         var uid = _currentUser.UserId!.Value;
+        if (!_currentUser.IsPlatformAdmin)
+        {
+            bool isLandlordUser = await _db.UserRoleAssignments.AsNoTracking()
+                .AnyAsync(r => r.UserId == uid && r.Role == SystemRole.OrganisationOwner, ct);
+            if (!isLandlordUser)
+                throw new UnauthorizedAccessException("Only registered landlord accounts may create landlord organisations.");
+
+            int ownedCount = await _db.Organisations.AsNoTracking()
+                .CountAsync(o => o.OwnerUserId == uid && o.IsActive, ct);
+            if (ownedCount >= 5)
+                throw new InvalidOperationException("Maximum active landlord organisations per account (5) reached.");
+        }
+
+        if (string.IsNullOrWhiteSpace(req.Name))
+            throw new InvalidOperationException("Organisation name is required.");
+
         var org = new Organisation
         {
             Name = req.Name.Trim(),
@@ -890,7 +1213,8 @@ public class IdentityAndOrganisationController : ControllerBase
     [HttpGet("organisations/{id:guid}/staff")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetOrganisationStaff(Guid id, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, id, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.OwnerAndAdmin, id, ct: ct);
+        var orgId = access.OrganisationId;
         var staff = await (
             from m in _db.UserOrganisationMemberships.AsNoTracking()
             join u in _db.Users.AsNoTracking() on m.UserId equals u.Id
@@ -912,6 +1236,17 @@ public class IdentityAndOrganisationController : ControllerBase
 
         var pendingInvites = await _db.OrganisationStaffInvitations.AsNoTracking()
             .Where(i => i.OrganisationId == orgId && !i.IsAccepted)
+            .Select(i => new
+            {
+                i.Id,
+                i.OrganisationId,
+                i.Email,
+                i.FullName,
+                Role = i.Role.ToString(),
+                i.CanAccessAllProperties,
+                i.ExpiresAtUtc,
+                i.CreatedAtUtc
+            })
             .ToListAsync(ct);
 
         return Ok(new ApiEnvelope<object>(true, new { Staff = staff, PendingInvitations = pendingInvites }));
@@ -921,7 +1256,23 @@ public class IdentityAndOrganisationController : ControllerBase
     [HttpPost("organisations/{id:guid}/staff")]
     public async Task<ActionResult<ApiEnvelope<object>>> InviteStaff(Guid id, [FromBody] InviteStaffRequest req, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, id, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.OwnerAndAdmin, id, ct: ct);
+        var orgId = access.OrganisationId;
+
+        if (!AllowedDelegatedStaffRoles.Contains(req.Role))
+        {
+            throw new InvalidOperationException(
+                "Invalid staff role. Delegated staff invitations must use OrganisationAdministrator, PropertyManager, FinanceOfficer, MaintenanceOfficer, or PropertyAgent.");
+        }
+
+        if (!req.CanAccessAllProperties && req.AssignedPropertyIds is { Count: > 0 })
+        {
+            int ownedMatches = await _db.Properties.AsNoTracking()
+                .CountAsync(p => p.OrganisationId == orgId && !p.IsDeleted && req.AssignedPropertyIds.Contains(p.Id), ct);
+            if (ownedMatches != req.AssignedPropertyIds.Distinct().Count())
+                throw new UnauthorizedAccessException("One or more assigned PropertyIds do not belong to this organisation.");
+        }
+
         var ent = await SubscriptionAccessGuard.RequireLandlordFeatureAsync(
             _db, _currentUser, orgId, SubscriptionFeatureCatalog.TeamStaffAccounts, ct);
         if (!_currentUser.IsPlatformAdmin && ent.Usage.UsedStaffAccounts >= ent.Limits.MaxStaffAccounts)
@@ -940,7 +1291,7 @@ public class IdentityAndOrganisationController : ControllerBase
             Role = req.Role,
             TokenHash = _tokens.ComputeSha256(rawToken),
             CanAccessAllProperties = req.CanAccessAllProperties,
-            AssignedPropertyIdsJson = req.AssignedPropertyIds is null ? null : JsonSerializer.Serialize(req.AssignedPropertyIds),
+            AssignedPropertyIdsJson = req.AssignedPropertyIds is null ? null : JsonSerializer.Serialize(req.AssignedPropertyIds.Distinct().ToList()),
             InvitedByUserId = _currentUser.UserId!.Value,
             ExpiresAtUtc = DateTime.UtcNow.AddDays(7)
         };
@@ -948,6 +1299,7 @@ public class IdentityAndOrganisationController : ControllerBase
         _audit.EnqueueAudit("Staff.Invited", nameof(OrganisationStaffInvitation), inv.Id.ToString(), orgId);
         await _db.SaveChangesAsync(ct);
 
+        string webBase = ResolveWebBaseUrl();
         await _email.SendTemplatedEmailAsync(
             inv.Email,
             $"You're Invited to Join {org.Name} on OgaLandLord®",
@@ -958,24 +1310,124 @@ public class IdentityAndOrganisationController : ControllerBase
                 ["OrganisationName"] = org.Name,
                 ["RoleName"] = req.Role.ToString(),
                 ["InvitationToken"] = rawToken,
-                ["ActionUrl"] = "http://127.0.0.1:5173/login"
+                ["ActionUrl"] = $"{webBase}/login"
             }, ct);
 
-        return Ok(new ApiEnvelope<object>(true, new { Invitation = inv, OneTimeInviteToken = rawToken }, "Staff invitation created and emailed."));
+        return Ok(new ApiEnvelope<object>(
+            true,
+            new { InvitationId = inv.Id, inv.Email, Role = inv.Role.ToString(), inv.ExpiresAtUtc },
+            "Staff invitation created and emailed."));
+    }
+
+    public sealed record AcceptStaffInvitationRequest(string InvitationToken);
+
+    [Authorize]
+    [EnableRateLimiting("auth-strict")]
+    [HttpPost("organisations/staff-invitations/accept")]
+    public async Task<ActionResult<ApiEnvelope<object>>> AcceptStaffInvitation([FromBody] AcceptStaffInvitationRequest req, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(req.InvitationToken))
+            throw new InvalidOperationException("Invitation token is required.");
+
+        var uid = _currentUser.UserId!.Value;
+        var user = await _db.Users.AsNoTracking().FirstAsync(u => u.Id == uid, ct);
+        string tokenHash = _tokens.ComputeSha256(req.InvitationToken.Trim());
+
+        var inv = await _db.OrganisationStaffInvitations
+            .FirstOrDefaultAsync(i => i.TokenHash == tokenHash && !i.IsAccepted, ct)
+            ?? throw new InvalidOperationException("Invalid or already accepted staff invitation token.");
+
+        if (inv.ExpiresAtUtc < DateTime.UtcNow)
+            throw new InvalidOperationException("This staff invitation has expired. Please ask the organisation administrator to resend it.");
+
+        if (!string.Equals(inv.Email.Trim(), user.Email.Trim(), StringComparison.OrdinalIgnoreCase))
+            throw new UnauthorizedAccessException("This staff invitation was issued to a different email address.");
+
+        if (!AllowedDelegatedStaffRoles.Contains(inv.Role))
+            throw new InvalidOperationException("Invitation contains an unsupported staff role.");
+
+        var existingMembership = await _db.UserOrganisationMemberships
+            .FirstOrDefaultAsync(m => m.OrganisationId == inv.OrganisationId && m.UserId == uid, ct);
+
+        if (existingMembership is null)
+        {
+            _db.UserOrganisationMemberships.Add(new UserOrganisationMembership
+            {
+                OrganisationId = inv.OrganisationId,
+                UserId = uid,
+                Role = inv.Role,
+                IsActive = true,
+                CanAccessAllProperties = inv.CanAccessAllProperties,
+                AssignedPropertyIdsJson = inv.AssignedPropertyIdsJson
+            });
+        }
+        else
+        {
+            existingMembership.Role = inv.Role;
+            existingMembership.IsActive = true;
+            existingMembership.CanAccessAllProperties = inv.CanAccessAllProperties;
+            existingMembership.AssignedPropertyIdsJson = inv.AssignedPropertyIdsJson;
+        }
+
+        if (!await _db.UserRoleAssignments.AnyAsync(r => r.UserId == uid && r.OrganisationId == inv.OrganisationId && r.Role == inv.Role, ct))
+        {
+            _db.UserRoleAssignments.Add(new UserRoleAssignment
+            {
+                UserId = uid,
+                OrganisationId = inv.OrganisationId,
+                Role = inv.Role,
+                AssignedByUserId = inv.InvitedByUserId
+            });
+        }
+
+        inv.IsAccepted = true;
+        inv.AcceptedAtUtc = DateTime.UtcNow;
+        _audit.EnqueueAudit("Staff.InvitationAccepted", nameof(OrganisationStaffInvitation), inv.Id.ToString(), inv.OrganisationId, uid);
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(
+            true,
+            new { inv.OrganisationId, Role = inv.Role.ToString(), inv.CanAccessAllProperties },
+            "Staff invitation accepted."));
+    }
+
+    [Authorize]
+    [HttpDelete("organisations/{id:guid}/staff/{membershipId:guid}")]
+    public async Task<ActionResult<ApiEnvelope<object>>> RemoveOrganisationStaff(Guid id, Guid membershipId, CancellationToken ct)
+    {
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.OwnerAndAdmin, id, ct: ct);
+        var membership = await _db.UserOrganisationMemberships
+            .FirstOrDefaultAsync(m => m.Id == membershipId && m.OrganisationId == access.OrganisationId, ct)
+            ?? throw new KeyNotFoundException("Staff membership not found.");
+
+        if (membership.Role == SystemRole.OrganisationOwner)
+            throw new InvalidOperationException("The primary OrganisationOwner cannot be removed via staff management.");
+
+        membership.IsActive = false;
+        _audit.EnqueueAudit("Staff.Removed", nameof(UserOrganisationMembership), membership.Id.ToString(), access.OrganisationId);
+        await _db.SaveChangesAsync(ct);
+        AuthSessionSecurityTracker.InvalidateUser(membership.UserId);
+
+        return Ok(new ApiEnvelope<object>(true, null, "Staff member access revoked."));
+    }
+
+    /// <summary>For cookie-transport clients, moves the refresh token into an HttpOnly cookie and blanks it in the body.</summary>
+    private AuthTokensDto ApplyRefreshTransport(AuthTokensDto tokens)
+    {
+        if (!AuthCookieTransport.WantsCookie(Request))
+            return tokens;
+        AuthCookieTransport.Write(HttpContext, tokens.RefreshToken);
+        return tokens with { RefreshToken = string.Empty };
     }
 
     private async Task<AuthTokensDto> IssueSessionTokensAsync(
         User user, string? pkceChallenge, Guid? deviceId, string? userAgent, string platform, CancellationToken ct)
     {
         var summary = await BuildUserSummaryAsync(user, ct);
-        var (accessToken, expiresAt) = _tokens.GenerateAccessToken(
-            user,
-            summary.GlobalRoles,
-            summary.Organisations.Select(o => o.OrganisationId));
-
         string rawRefresh = _tokens.GenerateSecureRandomToken(32);
-        _db.UserSessions.Add(new UserSession
+        var session = new UserSession
         {
+            Id = Guid.NewGuid(),
             UserId = user.Id,
             RefreshTokenHash = _tokens.ComputeSha256(rawRefresh),
             PkceCodeChallenge = pkceChallenge,
@@ -983,7 +1435,15 @@ public class IdentityAndOrganisationController : ControllerBase
             IpAddress = _currentUser.IpAddress,
             UserAgent = userAgent ?? platform,
             ExpiresAtUtc = DateTime.UtcNow.AddDays(30)
-        });
+        };
+        _db.UserSessions.Add(session);
+
+        var (accessToken, expiresAt) = _tokens.GenerateAccessToken(
+            user,
+            summary.GlobalRoles,
+            summary.Organisations.Select(o => o.OrganisationId),
+            sessionId: session.Id);
+
         await _db.SaveChangesAsync(ct);
 
         return new AuthTokensDto(accessToken, rawRefresh, expiresAt, summary);
@@ -1001,7 +1461,7 @@ public class IdentityAndOrganisationController : ControllerBase
         var orgMemberships = await (
             from m in _db.UserOrganisationMemberships.AsNoTracking()
             join o in _db.Organisations.AsNoTracking() on m.OrganisationId equals o.Id
-            where m.UserId == user.Id && m.IsActive
+            where m.UserId == user.Id && m.IsActive && o.IsActive
             select new OrganisationMembershipDto(o.Id, o.Name, m.Role, m.CanAccessAllProperties)
         ).ToListAsync(ct);
 

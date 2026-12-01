@@ -1,3 +1,4 @@
+using Hangfire;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using OgaLandLord.Application.Common;
@@ -7,13 +8,13 @@ using OgaLandLord.Domain.Common;
 namespace OgaLandLord.Infrastructure.Jobs;
 
 /// <summary>
-/// Hangfire Scheduled & Recurring Jobs Coordinator (SRS §11):
+/// Hangfire Scheduled &amp; Recurring Jobs Coordinator (SRS §11):
 /// - Daily house-hunting discovery
 /// - House-hunting entitlement expiry
 /// - Subscription expiry checks
-/// - Overdue rent & reminder checks
-/// - Tenancy & agreement expiry notifications
-/// - Listing freshness checks
+/// - Overdue rent &amp; reminder checks
+/// - Tenancy &amp; agreement expiry notifications
+/// -Abandoned PendingUpload cleanup
 /// </summary>
 public class ScheduledPlatformJobs
 {
@@ -22,21 +23,26 @@ public class ScheduledPlatformJobs
     private readonly INotificationService _notifications;
     private readonly ILogger<ScheduledPlatformJobs> _logger;
     private readonly IOandaExchangeRateService? _oandaFx;
+    private readonly IFileStorageService? _storage;
 
     public ScheduledPlatformJobs(
         IAppDbContext db,
         HouseHuntingDiscoveryService discovery,
         INotificationService notifications,
         ILogger<ScheduledPlatformJobs> logger,
-        IOandaExchangeRateService? oandaFx = null)
+        IOandaExchangeRateService? oandaFx = null,
+        IFileStorageService? storage = null)
     {
         _db = db;
         _discovery = discovery;
         _notifications = notifications;
         _logger = logger;
         _oandaFx = oandaFx;
+        _storage = storage;
     }
 
+    [DisableConcurrentExecution(timeoutInSeconds: 180)]
+    [AutomaticRetry(Attempts = 2)]
     public async Task SyncDailyOandaExchangeRateAsync()
     {
         if (_oandaFx is null)
@@ -49,6 +55,8 @@ public class ScheduledPlatformJobs
         }
     }
 
+    [DisableConcurrentExecution(timeoutInSeconds: 600)]
+    [AutomaticRetry(Attempts = 1)]
     public async Task RunDailyHouseHuntingDiscoveryAsync()
     {
         await _discovery.ExpireElapsedEntitlementsJobAsync();
@@ -73,6 +81,8 @@ public class ScheduledPlatformJobs
         }
     }
 
+    [DisableConcurrentExecution(timeoutInSeconds: 300)]
+    [AutomaticRetry(Attempts = 2)]
     public async Task RunRentAndExpiryChecksAsync()
     {
         var now = DateTime.UtcNow;
@@ -114,11 +124,50 @@ public class ScheduledPlatformJobs
         }
     }
 
+    [DisableConcurrentExecution(timeoutInSeconds: 300)]
+    [AutomaticRetry(Attempts = 2)]
+    public async Task<int> CleanupAbandonedPendingUploadsAsync(CancellationToken ct = default)
+    {
+        var cutoff = DateTime.UtcNow.AddHours(-24);
+        var staleUploads = await _db.StoredFiles
+            .Where(f => f.Status == "PendingUpload" && f.CreatedAtUtc < cutoff)
+            .Take(200)
+            .ToListAsync(ct);
+
+        if (staleUploads.Count == 0)
+            return 0;
+
+        if (_storage is not null)
+        {
+            try
+            {
+                await _storage.DeleteObjectsAsync(
+                    staleUploads.Select(f => f.ObjectKey),
+                    null,
+                    ct);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Best-effort cleanup of stale PendingUpload objects in storage.");
+            }
+        }
+
+        foreach (var stale in staleUploads)
+        {
+            stale.Status = "ExpiredPendingUpload";
+        }
+
+        await _db.SaveChangesAsync(ct);
+        return staleUploads.Count;
+    }
+
     /// <summary>
     /// Dispatches an email notification AT MOST ONCE per chat conversation when a message has gone
     /// unanswered by another participant for at least 30 minutes. Once sent once for a conversation,
     /// it is permanently marked and never resent again for that conversation.
     /// </summary>
+    [DisableConcurrentExecution(timeoutInSeconds: 120)]
+    [AutomaticRetry(Attempts = 1)]
     public async Task<int> DispatchUnansweredChatEmailsAsync(DateTime? nowOverrideUtc = null, CancellationToken ct = default)
     {
         var now = nowOverrideUtc ?? DateTime.UtcNow;

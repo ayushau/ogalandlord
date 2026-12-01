@@ -48,16 +48,82 @@ public class PropertiesAndTenancyController : ControllerBase
         _storage = storage;
     }
 
+    private static string SanitiseOwnedOrHttpsImageUrl(Guid orgId, string rawUrl)
+    {
+        string trimmed = rawUrl.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed) || trimmed.EndsWith('/'))
+            throw new InvalidOperationException("Invalid image reference: trailing directory prefixes are not permitted.");
+
+        if (trimmed.Contains("..", StringComparison.Ordinal))
+            throw new InvalidOperationException("Invalid image reference: path traversal sequences are not permitted.");
+
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+        {
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("External image URLs must use HTTPS.");
+            return trimmed;
+        }
+
+        string expectedPrefix = $"organisations/{orgId:N}/";
+        if (!trimmed.StartsWith(expectedPrefix, StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("Access denied: Image storage object key does not belong to your organisation.");
+
+        return trimmed;
+    }
+
+    private static bool IsAnnouncementVisibleToTenant(
+        Domain.Modules.Communications.Announcement a,
+        IReadOnlySet<Guid> activePropertyIds,
+        IReadOnlySet<Guid> activeUnitIds,
+        IReadOnlySet<Guid> activeTenantIds,
+        Guid currentUserId)
+    {
+        if (a.TargetType == AnnouncementTargetType.AllTenants)
+            return true;
+
+        if (string.IsNullOrWhiteSpace(a.TargetIdsJson))
+            return false;
+
+        List<Guid>? targetIds;
+        try
+        {
+            targetIds = System.Text.Json.JsonSerializer.Deserialize<List<Guid>>(a.TargetIdsJson);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (targetIds is null || targetIds.Count == 0)
+            return false;
+
+        return a.TargetType switch
+        {
+            AnnouncementTargetType.SelectedProperties => targetIds.Any(activePropertyIds.Contains),
+            AnnouncementTargetType.SelectedUnits => targetIds.Any(activeUnitIds.Contains),
+            AnnouncementTargetType.IndividualTenants => targetIds.Any(id => activeTenantIds.Contains(id) || id == currentUserId),
+            _ => false
+        };
+    }
+
     [HttpGet("properties")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetProperties(CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgAccessAsync(_db, _currentUser, null, null, null, ct);
+        var orgId = access.OrganisationId;
         var now = DateTime.UtcNow;
         var activeStatuses = new[] { TenancyStatus.Active, TenancyStatus.ExpiringSoon };
 
-        var props = await _db.Properties.AsNoTracking()
-            .Where(p => p.OrganisationId == orgId && !p.IsDeleted)
+        var propsQuery = _db.Properties.AsNoTracking()
+            .Where(p => p.OrganisationId == orgId && !p.IsDeleted);
+        if (!access.CanAccessAllProperties && access.AllowedPropertyIds is not null)
+        {
+            propsQuery = propsQuery.Where(p => access.AllowedPropertyIds.Contains(p.Id));
+        }
+
+        var props = await propsQuery
             .OrderByDescending(p => p.CreatedAtUtc)
+            .Take(500)
             .ToListAsync(ct);
 
         var propIds = props.Select(p => p.Id).ToList();
@@ -124,7 +190,8 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpPost("properties")]
     public async Task<ActionResult<ApiEnvelope<object>>> CreateProperty([FromBody] CreatePropertyRequest req, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, null, ct);
+        var orgId = access.OrganisationId;
         var ent = await SubscriptionAccessGuard.RequireLandlordFeatureAsync(
             _db, _currentUser, orgId, SubscriptionFeatureCatalog.PropertyManagement, ct);
         if (!_currentUser.IsPlatformAdmin && ent.Usage.UsedProperties >= ent.Limits.MaxProperties)
@@ -170,11 +237,12 @@ public class PropertiesAndTenancyController : ControllerBase
             int idx = 0;
             foreach (var url in req.ImageUrls.Where(x => !string.IsNullOrWhiteSpace(x)))
             {
+                string safeUrl = SanitiseOwnedOrHttpsImageUrl(orgId, url);
                 _db.PropertyImages.Add(new PropertyImage
                 {
                     OrganisationId = orgId,
                     PropertyId = prop.Id,
-                    Url = url.Trim(),
+                    Url = safeUrl,
                     IsPrimary = idx == 0,
                     SortOrder = ++idx
                 });
@@ -191,7 +259,8 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpPut("properties/{id:guid}")]
     public async Task<ActionResult<ApiEnvelope<object>>> UpdateProperty(Guid id, [FromBody] UpdatePropertyRequest req, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, id, ct);
+        var orgId = access.OrganisationId;
         var prop = await _db.Properties.FirstOrDefaultAsync(p => p.Id == id && p.OrganisationId == orgId && !p.IsDeleted, ct)
                    ?? throw new KeyNotFoundException("Property not found.");
 
@@ -221,7 +290,8 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpGet("properties/{id:guid}")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetPropertyById(Guid id, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgAccessAsync(_db, _currentUser, null, null, id, ct);
+        var orgId = access.OrganisationId;
         var prop = await _db.Properties.AsNoTracking()
             .Include(p => p.Buildings)
             .Include(p => p.Units.Where(u => !u.IsDeleted))
@@ -240,9 +310,21 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpDelete("properties/{id:guid}")]
     public async Task<ActionResult<ApiEnvelope<object>>> ArchiveProperty(Guid id, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.OwnerAndAdmin, null, id, ct);
+        var orgId = access.OrganisationId;
         var prop = await _db.Properties.FirstOrDefaultAsync(p => p.Id == id && p.OrganisationId == orgId, ct)
                    ?? throw new KeyNotFoundException("Property not found.");
+
+        bool hasOccupiedTenancy = await _db.Tenancies.AsNoTracking()
+            .AnyAsync(t => t.PropertyId == prop.Id && t.OrganisationId == orgId &&
+                           (t.Status == TenancyStatus.Active || t.Status == TenancyStatus.ExpiringSoon), ct);
+        if (hasOccupiedTenancy)
+            throw new InvalidOperationException("Cannot permanently delete a property with active occupied tenancies. End active tenancies or set the property status to Inactive instead.");
+
+        bool hasLedgerEntries = await _db.FinancialTransactions.AsNoTracking()
+            .AnyAsync(ft => ft.OrganisationId == orgId && ft.PropertyId == prop.Id, ct);
+        if (hasLedgerEntries)
+            throw new InvalidOperationException("Cannot permanently delete a property with historical financial ledger transactions. Set the property status to Inactive/Archived to preserve statutory audit records.");
 
         string propName = prop.Name;
 
@@ -585,7 +667,8 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpGet("units")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetUnits([FromQuery] Guid? propertyId, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgAccessAsync(_db, _currentUser, null, null, propertyId, ct);
+        var orgId = access.OrganisationId;
         var now = DateTime.UtcNow;
         var activeStatuses = new[] { TenancyStatus.Active, TenancyStatus.ExpiringSoon };
 
@@ -594,9 +677,12 @@ public class PropertiesAndTenancyController : ControllerBase
             .Include(u => u.Bills)
             .Where(u => u.OrganisationId == orgId && !u.IsDeleted);
 
+        if (!access.CanAccessAllProperties && access.AllowedPropertyIds is not null)
+            query = query.Where(u => access.AllowedPropertyIds.Contains(u.PropertyId));
+
         if (propertyId.HasValue) query = query.Where(u => u.PropertyId == propertyId.Value);
 
-        var units = await query.OrderBy(u => u.UnitNumber).ToListAsync(ct);
+        var units = await query.OrderBy(u => u.UnitNumber).Take(1000).ToListAsync(ct);
         var unitPhotosByUnitId = await LoadSignedUnitPhotosMapAsync(orgId, units.Select(u => u.Id).ToList(), ct);
         var occupiedSet = (await _db.Tenancies.AsNoTracking()
             .Where(t => t.OrganisationId == orgId && activeStatuses.Contains(t.Status) && t.StartDateUtc <= now && t.EndDateUtc >= now)
@@ -618,7 +704,8 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpPost("units")]
     public async Task<ActionResult<ApiEnvelope<object>>> CreateUnit([FromBody] CreateUnitRequest req, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, req.PropertyId, ct);
+        var orgId = access.OrganisationId;
         var ent = await SubscriptionAccessGuard.RequireLandlordFeatureAsync(
             _db, _currentUser, orgId, SubscriptionFeatureCatalog.PropertyManagement, ct);
         if (!_currentUser.IsPlatformAdmin && ent.Usage.UsedUnits >= ent.Limits.MaxUnits)
@@ -638,6 +725,19 @@ public class PropertiesAndTenancyController : ControllerBase
         }
         var prop = await _db.Properties.FirstOrDefaultAsync(p => p.Id == req.PropertyId && p.OrganisationId == orgId && !p.IsDeleted, ct)
                    ?? throw new KeyNotFoundException("Property not found.");
+
+        if (req.BuildingId.HasValue)
+        {
+            bool validBuilding = await _db.Buildings.AsNoTracking()
+                .AnyAsync(b => b.Id == req.BuildingId.Value && b.PropertyId == prop.Id && b.OrganisationId == orgId, ct);
+            if (!validBuilding)
+                throw new UnauthorizedAccessException("Access denied: Selected building does not belong to this property.");
+        }
+
+        string safeCoverUrl = string.IsNullOrWhiteSpace(req.CoverImageUrl)
+            ? "https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?auto=format&fit=crop&w=900&q=80"
+            : SanitiseOwnedOrHttpsImageUrl(orgId, req.CoverImageUrl);
+
         var org = await _db.Organisations.AsNoTracking().FirstAsync(o => o.Id == orgId, ct);
 
         var unit = new Unit
@@ -667,7 +767,7 @@ public class PropertiesAndTenancyController : ControllerBase
             VacantDateUtc = req.VacantDateUtc.HasValue
                 ? DateTime.SpecifyKind(req.VacantDateUtc.Value, DateTimeKind.Utc)
                 : (req.IsMarkedVacant ? DateTime.UtcNow.Date : null),
-            CoverImageUrl = req.CoverImageUrl ?? "https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?auto=format&fit=crop&w=900&q=80"
+            CoverImageUrl = safeCoverUrl
         };
         _db.Units.Add(unit);
 
@@ -941,11 +1041,13 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpPut("units/{id:guid}")]
     public async Task<ActionResult<ApiEnvelope<object>>> UpdateUnit(Guid id, [FromBody] UpdateUnitRequest req, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, null, ct);
+        var orgId = access.OrganisationId;
         var unit = await _db.Units
             .Include(u => u.OtherCharges)
             .FirstOrDefaultAsync(u => u.Id == id && u.OrganisationId == orgId && !u.IsDeleted, ct)
             ?? throw new KeyNotFoundException("Apartment not found.");
+        access.EnsurePropertyAccess(unit.PropertyId);
 
         unit.UnitNumber = req.UnitNumber.Trim();
         unit.UnitType = req.UnitType;
@@ -1009,9 +1111,11 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpDelete("units/{id:guid}")]
     public async Task<ActionResult<ApiEnvelope<object>>> DeleteUnit(Guid id, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.OwnerAndAdmin, null, null, ct);
+        var orgId = access.OrganisationId;
         var unit = await _db.Units.FirstOrDefaultAsync(u => u.Id == id && u.OrganisationId == orgId && !u.IsDeleted, ct)
                    ?? throw new KeyNotFoundException("Apartment not found.");
+        access.EnsurePropertyAccess(unit.PropertyId);
 
         var now = DateTime.UtcNow;
         bool hasActiveTenancy = await _db.Tenancies.AnyAsync(t =>
@@ -1373,11 +1477,11 @@ public class PropertiesAndTenancyController : ControllerBase
                 int order = 1;
                 foreach (var ph in orderedPhotos.Take(MaxUnitPhotos))
                 {
-                    string displayUrl = await _storage.SignObjectReadUrlAsync(ph.Url, 240, ct);
+                    // Persist canonical ObjectKey rather than an expiring signed URL; sign dynamically on read!
                     _db.ListingImages.Add(new ListingImage
                     {
                         PropertyListingId = listing.Id,
-                        Url = displayUrl,
+                        Url = ph.Url,
                         Caption = ph.Caption ?? listing.Title,
                         IsCover = order == 1,
                         SortOrder = order++
@@ -1419,6 +1523,7 @@ public class PropertiesAndTenancyController : ControllerBase
         }));
     }
 
+    [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting(OgaLandLord.Api.Infrastructure.RateLimitingSetup.Uploads)]
     [HttpPost("units/{unitId:guid}/photos")]
     [RequestSizeLimit(25_000_000)]
     public async Task<ActionResult<ApiEnvelope<object>>> UploadUnitPhotos(
@@ -1504,7 +1609,7 @@ public class PropertiesAndTenancyController : ControllerBase
             existingPhotos[i].IsPrimary = i == 0;
         }
 
-        unit.CoverImageUrl = await _storage.SignObjectReadUrlAsync(existingPhotos[0].Url, 240, ct);
+        unit.CoverImageUrl = existingPhotos[0].Url;
         await SyncLinkedMarketplaceListingImagesAsync(orgId, unit, existingPhotos, ct);
 
         _audit.EnqueueAudit("UnitPhoto.Uploaded", nameof(Unit), unit.Id.ToString(), orgId, uid,
@@ -1578,7 +1683,7 @@ public class PropertiesAndTenancyController : ControllerBase
 
         if (photos.Count > 0)
         {
-            unit.CoverImageUrl = await _storage.SignObjectReadUrlAsync(photos[0].Url, 240, ct);
+            unit.CoverImageUrl = photos[0].Url;
         }
         await SyncLinkedMarketplaceListingImagesAsync(orgId, unit, photos, ct);
         await _db.SaveChangesAsync(ct);
@@ -1647,7 +1752,7 @@ public class PropertiesAndTenancyController : ControllerBase
         }
 
         unit.CoverImageUrl = remaining.Count > 0
-            ? await _storage.SignObjectReadUrlAsync(remaining[0].Url, 240, ct)
+            ? remaining[0].Url
             : "https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?auto=format&fit=crop&w=900&q=80";
 
         await SyncLinkedMarketplaceListingImagesAsync(orgId, unit, remaining, ct);
@@ -2249,6 +2354,7 @@ public class PropertiesAndTenancyController : ControllerBase
         }));
     }
 
+    [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting(OgaLandLord.Api.Infrastructure.RateLimitingSetup.Uploads)]
     [HttpPost("tenancies/{id:guid}/documents")]
     [RequestSizeLimit(52_428_800)]
     public async Task<ActionResult<ApiEnvelope<object>>> UploadTenancyDocument(
@@ -2448,14 +2554,27 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpDelete("tenancies/{tenancyId:guid}/documents/{docId:guid}")]
     public async Task<ActionResult<ApiEnvelope<object>>> DeleteTenancyDocument(Guid tenancyId, Guid docId, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, null, ct);
+        var orgId = access.OrganisationId;
         var uid = _currentUser.UserId!.Value;
 
         var doc = await _db.TenancyDocuments
             .FirstOrDefaultAsync(d => d.Id == docId && d.TenancyId == tenancyId && d.OrganisationId == orgId, ct)
             ?? throw new KeyNotFoundException("Tenancy document not found.");
+        access.EnsurePropertyAccess(doc.PropertyId);
 
         string removedTitle = doc.Title;
+        var storedFile = await _db.StoredFiles
+            .FirstOrDefaultAsync(f => f.Id == doc.StoredFileId && f.OrganisationId == orgId, ct);
+        if (storedFile is not null)
+        {
+            storedFile.Status = "Deleted";
+            if (!string.IsNullOrWhiteSpace(storedFile.ObjectKey))
+            {
+                await _storage.DeleteObjectsAsync(new[] { storedFile.ObjectKey }, null, ct);
+            }
+        }
+
         _db.TenancyDocuments.Remove(doc);
         _audit.EnqueueAudit(
             "TenancyDocument.Removed",
@@ -2473,7 +2592,8 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpPost("tenancies/rent-out")]
     public async Task<ActionResult<ApiEnvelope<object>>> RentOutApartment([FromBody] RentOutApartmentRequest req, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, req.PropertyId, ct);
+        var orgId = access.OrganisationId;
         await SubscriptionAccessGuard.RequireLandlordFeatureAsync(_db, _currentUser, orgId, SubscriptionFeatureCatalog.RentOutTenancy, ct);
         var targetUnit = await _db.Units.AsNoTracking()
             .FirstOrDefaultAsync(u => u.Id == req.UnitId && u.OrganisationId == orgId && !u.IsDeleted, ct)
@@ -2524,7 +2644,8 @@ public class PropertiesAndTenancyController : ControllerBase
                 "Please upload the Tenancy Agreement document (PDF, Word, or image) before creating the tenancy.");
         }
 
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, propertyId, ct);
+        var orgId = access.OrganisationId;
         await SubscriptionAccessGuard.RequireLandlordFeatureAsync(_db, _currentUser, orgId, SubscriptionFeatureCatalog.RentOutTenancy, ct);
         var uid = _currentUser.UserId!.Value;
 
@@ -2585,7 +2706,15 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpPost("tenancies/{id:guid}/end")]
     public async Task<ActionResult<ApiEnvelope<object>>> EndTenancy(Guid id, [FromBody] EndTenancyRequest req, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, null, ct);
+        var orgId = access.OrganisationId;
+        var tenancyProp = await _db.Tenancies.AsNoTracking()
+            .Where(t => t.Id == id && t.OrganisationId == orgId)
+            .Select(t => (Guid?)t.PropertyId)
+            .FirstOrDefaultAsync(ct);
+        if (tenancyProp.HasValue)
+            access.EnsurePropertyAccess(tenancyProp.Value);
+
         var ended = await _tenancyService.EndTenancyAsync(orgId, id, _currentUser.UserId!.Value, req, ct);
         return Ok(new ApiEnvelope<object>(true, ended, "Tenancy closed and apartment marked available."));
     }
@@ -2593,7 +2722,8 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpPost("tenant-invitations")]
     public async Task<ActionResult<ApiEnvelope<object>>> CreateTenantInvitation([FromBody] CreateTenantInvitationRequest req, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, req.PropertyId, ct);
+        var orgId = access.OrganisationId;
         var (tenant, tenancy, inv, rawToken) = await _tenancyService.InviteTenantAndCreatePendingTenancyAsync(
             orgId, _currentUser.UserId!.Value, req, ct);
 
@@ -2607,6 +2737,7 @@ public class PropertiesAndTenancyController : ControllerBase
         }, "One-time expiring tenant invitation generated. Tenancy portal activates only after explicit tenant consent."));
     }
 
+    [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("auth-strict")]
     [HttpPost("tenant-invitations/preview")]
     public async Task<ActionResult<ApiEnvelope<object>>> PreviewTenantInvitation(
         [FromBody] PreviewTenantInvitationRequest req,
@@ -2616,6 +2747,7 @@ public class PropertiesAndTenancyController : ControllerBase
         return Ok(new ApiEnvelope<object>(true, preview, "Invitation code verified. Review your tenancy details and confirm consent to activate."));
     }
 
+    [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("auth-strict")]
     [HttpPost("tenant-invitations/accept")]
     public async Task<ActionResult<ApiEnvelope<object>>> AcceptTenantInvitation([FromBody] AcceptTenantInvitationRequest req, CancellationToken ct)
     {
@@ -2669,7 +2801,15 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpPost("tenancies/{id:guid}/renew")]
     public async Task<ActionResult<ApiEnvelope<object>>> RenewTenancy(Guid id, [FromBody] RenewTenancyRequest req, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, null, ct);
+        var orgId = access.OrganisationId;
+        var tenancyProp = await _db.Tenancies.AsNoTracking()
+            .Where(t => t.Id == id && t.OrganisationId == orgId)
+            .Select(t => (Guid?)t.PropertyId)
+            .FirstOrDefaultAsync(ct);
+        if (tenancyProp.HasValue)
+            access.EnsurePropertyAccess(tenancyProp.Value);
+
         var renewed = await _tenancyService.RenewTenancyAsync(orgId, id, _currentUser.UserId!.Value, req, ct);
         return Ok(new ApiEnvelope<object>(true, renewed, $"Tenancy renewed to Term v{renewed.CurrentTermVersion}. Historical terms preserved."));
     }
@@ -2885,6 +3025,13 @@ public class PropertiesAndTenancyController : ControllerBase
                 .Where(att => mntIds.Contains(att.MaintenanceRequestId))
                 .ToListAsync(ct))
             .ToLookup(x => x.MaintenanceRequestId);
+        var mntUpdatesLookup = (mntIds.Count == 0
+            ? new List<Domain.Modules.Maintenance.MaintenanceUpdate>()
+            : await _db.MaintenanceUpdates.AsNoTracking()
+                .Where(up => mntIds.Contains(up.MaintenanceRequestId))
+                .OrderBy(up => up.CreatedAtUtc)
+                .ToListAsync(ct))
+            .ToLookup(x => x.MaintenanceRequestId);
 
         var maintenance = new List<object>(rawMaint.Count);
         foreach (var m in rawMaint)
@@ -2896,6 +3043,21 @@ public class PropertiesAndTenancyController : ControllerBase
                 string signed = await _storage.SignObjectReadUrlAsync(att.FileUrl, 120, ct);
                 photos.Add(new { att.Id, Url = signed, att.Caption });
             }
+            // Tenant portal: repair costs are landlord-only, so cost adjustments are hidden and amounts redacted.
+            var updates = mntUpdatesLookup[m.Id]
+                .Where(u => !MaintenanceCostPrivacy.IsCostOnlyUpdate(u.Note))
+                .Select(u => (object)new
+                {
+                    u.Id,
+                    FromStatus = u.FromStatus.ToString(),
+                    ToStatus = u.ToStatus.ToString(),
+                    Note = MaintenanceCostPrivacy.RedactNoteForTenant(u.Note),
+                    u.CreatedAtUtc
+                })
+                .ToList();
+            string initiatedBy = (m.SubmittedByUserId != Guid.Empty && m.SubmittedByUserId != uid)
+                ? "Landlord"
+                : "Tenant";
             maintenance.Add(new
             {
                 m.Id,
@@ -2903,25 +3065,38 @@ public class PropertiesAndTenancyController : ControllerBase
                 m.TenancyId,
                 PropertyName = tncInfo?.PropertyName ?? "",
                 UnitNumber = tncInfo?.UnitNumber ?? "",
+                InitiatedBy = initiatedBy,
                 Category = m.Category.ToString(),
                 Priority = m.Priority.ToString(),
                 Status = m.Status.ToString(),
                 m.Title,
                 m.Description,
-                m.ResolutionNotes,
+                ResolutionNotes = MaintenanceCostPrivacy.RedactNoteForTenant(m.ResolutionNotes),
+                m.ResolvedAtUtc,
                 m.AssignedContractorOrStaffName,
+                m.AssignedContractorPhone,
                 m.IsSafetyCriticalEscalated,
                 Photos = photos,
+                Updates = updates,
                 m.CreatedAtUtc
             });
         }
 
-        var announcements = !hasActiveTenancy || orgIds.Count == 0
+        var activePropertyIdsSet = tenancies.Select(t => t.PropertyId).ToHashSet();
+        var activeUnitIdsSet = tenancies.Select(t => t.UnitId).ToHashSet();
+        var activeTenantIdsSet = tenancies.Select(t => t.TenantId).ToHashSet();
+
+        var rawAnnouncements = !hasActiveTenancy || orgIds.Count == 0
             ? new List<Domain.Modules.Communications.Announcement>()
             : await _db.Announcements.AsNoTracking()
                 .Where(a => orgIds.Contains(a.OrganisationId) && (a.ExpiresAtUtc == null || a.ExpiresAtUtc > DateTime.UtcNow))
                 .OrderByDescending(a => a.PublishAtUtc)
+                .Take(100)
                 .ToListAsync(ct);
+
+        var announcements = rawAnnouncements
+            .Where(a => IsAnnouncementVisibleToTenant(a, activePropertyIdsSet, activeUnitIdsSet, activeTenantIdsSet, uid))
+            .ToList();
 
         string? currentEmail = (await _db.Users.AsNoTracking()
             .Where(u => u.Id == uid)
@@ -3060,6 +3235,7 @@ public class PropertiesAndTenancyController : ControllerBase
         return Ok(new ApiEnvelope<object>(true, enriched));
     }
 
+    [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting(OgaLandLord.Api.Infrastructure.RateLimitingSetup.Uploads)]
     [HttpPost("agreements/upload")]
     [RequestSizeLimit(52_428_800)]
     public async Task<ActionResult<ApiEnvelope<object>>> UploadTenancyAgreement(
@@ -3072,12 +3248,14 @@ public class PropertiesAndTenancyController : ControllerBase
         if (file is null || file.Length == 0)
             throw new InvalidOperationException("Please select an agreement document (PDF, Word, or image) to upload.");
 
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, null, ct);
+        var orgId = access.OrganisationId;
         await SubscriptionAccessGuard.RequireLandlordFeatureAsync(_db, _currentUser, orgId, SubscriptionFeatureCatalog.TenancyAgreements, ct);
         var uid = _currentUser.UserId!.Value;
 
         var tenancy = await _db.Tenancies.FirstOrDefaultAsync(t => t.Id == tenancyId && t.OrganisationId == orgId, ct)
                       ?? throw new KeyNotFoundException("Tenancy not found.");
+        access.EnsurePropertyAccess(tenancy.PropertyId);
         var prop = await _db.Properties.AsNoTracking().FirstAsync(p => p.Id == tenancy.PropertyId, ct);
         var unit = await _db.Units.AsNoTracking().FirstAsync(u => u.Id == tenancy.UnitId, ct);
 
@@ -3213,7 +3391,8 @@ public class PropertiesAndTenancyController : ControllerBase
     [HttpPost("agreements/generate")]
     public async Task<ActionResult<ApiEnvelope<object>>> GenerateAgreement([FromBody] GenerateAgreementRequest req, CancellationToken ct)
     {
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, null, ct);
+        var orgId = access.OrganisationId;
         var agr = await _tenancyService.GenerateOrVersionAgreementAsync(orgId, _currentUser.UserId!.Value, req, ct);
         return Ok(new ApiEnvelope<object>(true, agr, "Agreement generated from reviewed state-aligned template."));
     }
@@ -3225,9 +3404,15 @@ public class PropertiesAndTenancyController : ControllerBase
         var agr = await _db.Agreements.FirstOrDefaultAsync(a => a.Id == id, ct)
                   ?? throw new KeyNotFoundException("Agreement not found.");
 
-        bool isOrgStaff = await _db.UserOrganisationMemberships.AnyAsync(m => m.OrganisationId == agr.OrganisationId && m.UserId == uid && m.IsActive, ct);
         bool isTenant = await TenancyDomainService.IsTenancyActivatedForTenantUserAsync(_db, agr.TenancyId, uid, ct);
-        if (!isTenant && !isOrgStaff)
+        bool isAuthorisedLandlordSigner = false;
+        if (!isTenant)
+        {
+            var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, agr.OrganisationId, agr.PropertyId, ct);
+            isAuthorisedLandlordSigner = access.OrganisationId == agr.OrganisationId;
+        }
+
+        if (!isTenant && !isAuthorisedLandlordSigner)
             throw new UnauthorizedAccessException("Confirming tenancy agreements is locked until an active tenancy is activated on your account.");
 
         _db.AgreementAcknowledgements.Add(new AgreementAcknowledgement

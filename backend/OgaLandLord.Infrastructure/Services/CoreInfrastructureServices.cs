@@ -29,21 +29,32 @@ public class JwtAndPkceTokenService : ITokenService
         _config = config;
     }
 
+    private const string DefaultDevJwtSecret = "OgaLandLord-Super-Secure-JWT-Signing-Key-2026-Nigeria-PropTech!";
+
     public (string AccessToken, DateTime ExpiresAtUtc) GenerateAccessToken(
         User user,
         IEnumerable<SystemRole> roles,
-        IEnumerable<Guid> orgIds)
+        IEnumerable<Guid> orgIds,
+        Guid? sessionId = null)
     {
-        var secret = !string.IsNullOrWhiteSpace(_config["Jwt:SecretKey"])
-            ? _config["Jwt:SecretKey"]!
-            : "OgaLandLord-Super-Secure-JWT-Signing-Key-2026-Nigeria-PropTech!";
+        var configuredSecret = _config["Jwt:SecretKey"];
+        string envName = _config["ASPNETCORE_ENVIRONMENT"] ?? Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") ?? "Development";
+        if (string.Equals(envName, "Production", StringComparison.OrdinalIgnoreCase) &&
+            (string.IsNullOrWhiteSpace(configuredSecret) || configuredSecret == DefaultDevJwtSecret || configuredSecret.Length < 32))
+        {
+            throw new InvalidOperationException("Production JWT secret key must be explicitly configured (>= 32 characters) and must not use the development default.");
+        }
+
+        var secret = !string.IsNullOrWhiteSpace(configuredSecret)
+            ? configuredSecret
+            : DefaultDevJwtSecret;
         var issuer = !string.IsNullOrWhiteSpace(_config["Jwt:Issuer"])
             ? _config["Jwt:Issuer"]!
             : "https://api.ogalandlord.ng";
         var audience = !string.IsNullOrWhiteSpace(_config["Jwt:Audience"])
             ? _config["Jwt:Audience"]!
             : "ogalandlord-clients";
-        int expiryMinutes = int.TryParse(_config["Jwt:AccessTokenMinutes"], out int m) ? m : 30;
+        int expiryMinutes = int.TryParse(_config["Jwt:AccessTokenMinutes"], out int m) && m is >= 1 and <= 60 ? m : 15;
 
         var expiresAt = DateTime.UtcNow.AddMinutes(expiryMinutes);
         var claims = new List<Claim>
@@ -53,6 +64,11 @@ public class JwtAndPkceTokenService : ITokenService
             new(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString()),
             new("phone", user.PhoneNumber)
         };
+
+        if (sessionId.HasValue && sessionId.Value != Guid.Empty)
+        {
+            claims.Add(new Claim("sid", sessionId.Value.ToString()));
+        }
 
         foreach (var role in roles.Distinct())
         {
@@ -127,7 +143,7 @@ public class AuditAndOutboxService : IAuditService
         _db.AuditLogs.Add(new AuditLog
         {
             ActorUserId = actorId ?? _currentUser.UserId,
-            OrganisationId = orgId ?? _currentUser.ActiveOrganisationId,
+            OrganisationId = orgId ?? _currentUser.VerifiedOrganisationId,
             Action = action,
             EntityType = entityType,
             EntityId = entityId,
@@ -142,7 +158,7 @@ public class AuditAndOutboxService : IAuditService
         var envelope = new IntegrationEventEnvelope(
             Guid.NewGuid(),
             routingKey,
-            orgId ?? _currentUser.ActiveOrganisationId,
+            orgId ?? _currentUser.VerifiedOrganisationId,
             actorId ?? _currentUser.UserId,
             resourceId,
             DateTime.UtcNow,
@@ -175,12 +191,24 @@ public class NotificationDispatchService : INotificationService
     private readonly IAppDbContext _db;
     private readonly IRealtimeMessenger _realtime;
     private readonly IEmailService? _email;
+    private readonly IConfiguration? _config;
+    private readonly IPushNotificationSender? _push;
+    private readonly ISmsSender? _sms;
 
-    public NotificationDispatchService(IAppDbContext db, IRealtimeMessenger realtime, IEmailService? email = null)
+    public NotificationDispatchService(
+        IAppDbContext db,
+        IRealtimeMessenger realtime,
+        IEmailService? email = null,
+        IConfiguration? config = null,
+        IPushNotificationSender? push = null,
+        ISmsSender? sms = null)
     {
         _db = db;
         _realtime = realtime;
         _email = email;
+        _config = config;
+        _push = push;
+        _sms = sms;
     }
 
     public async Task NotifyUserAsync(
@@ -239,9 +267,12 @@ public class NotificationDispatchService : INotificationService
                 if (recipient is not null && !string.IsNullOrWhiteSpace(recipient.Email))
                 {
                     string templateFile = ResolveNotificationTemplateFile(eventType);
+                    string webBaseUrl = (_config?["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173").TrimEnd('/');
                     string actionUrl = string.IsNullOrWhiteSpace(actionRoute)
-                        ? "http://127.0.0.1:5173"
-                        : $"http://127.0.0.1:5173{actionRoute}";
+                        ? webBaseUrl
+                        : (actionRoute.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || actionRoute.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                            ? actionRoute
+                            : $"{webBaseUrl}{(actionRoute.StartsWith('/') ? actionRoute : "/" + actionRoute)}");
 
                     var (ok, resp) = await _email.SendTemplatedEmailAsync(
                         recipient.Email,
@@ -271,13 +302,35 @@ public class NotificationDispatchService : INotificationService
         }
         if (pref.PushEnabled)
         {
+            // Real delivery through Expo Push (FCM/APNs). Only the privacy-safe preview is sent.
+            var push = _push is null
+                ? new OutboundDeliveryResult(OutboundDeliveryStatus.NotConfigured, "Push sender not registered")
+                : await _push.SendAsync(userId, title, safePushPreviewText, actionRoute, notification.Id, ct);
             _db.NotificationDeliveries.Add(new NotificationDelivery
             {
                 NotificationId = notification.Id,
                 Channel = NotificationChannel.Push,
-                Status = "Delivered",
-                ProviderResponse = "Dispatched privacy-safe push preview",
-                DeliveredAtUtc = DateTime.UtcNow
+                Status = push.Status.ToString(),
+                ProviderResponse = push.ProviderResponse,
+                DeliveredAtUtc = push.Status == OutboundDeliveryStatus.Delivered ? DateTime.UtcNow : null
+            });
+        }
+        if (pref.SmsEnabled && _sms is not null)
+        {
+            var phone = await _db.Users.AsNoTracking()
+                .Where(u => u.Id == userId)
+                .Select(u => u.PhoneNumber)
+                .FirstOrDefaultAsync(ct);
+            var sms = string.IsNullOrWhiteSpace(phone)
+                ? new OutboundDeliveryResult(OutboundDeliveryStatus.Skipped, "No phone number on account")
+                : await _sms.SendAsync(phone, $"OgaLandLord: {title}. {safePushPreviewText}", ct);
+            _db.NotificationDeliveries.Add(new NotificationDelivery
+            {
+                NotificationId = notification.Id,
+                Channel = NotificationChannel.Sms,
+                Status = sms.Status.ToString(),
+                ProviderResponse = sms.ProviderResponse,
+                DeliveredAtUtc = sms.Status == OutboundDeliveryStatus.Delivered ? DateTime.UtcNow : null
             });
         }
 
@@ -314,24 +367,27 @@ public class PaystackFlutterwaveGatewayService : IPaymentGatewayService
     private readonly IConfiguration _config;
     private readonly IAppDbContext? _db;
     private readonly ISecretVaultService? _secretVault;
-    private readonly HttpClient _http;
+    private readonly PaymentEnvironmentResolver _resolver;
+    private readonly PaystackPaymentProvider _paystack;
+    private readonly FlutterwavePaymentProvider _flutterwave;
 
     public PaystackFlutterwaveGatewayService(IConfiguration config)
+        : this(SharedFallbackHttpClient, config, null, null)
     {
-        _config = config;
-        _http = SharedFallbackHttpClient;
     }
 
     public PaystackFlutterwaveGatewayService(
         HttpClient httpClient,
         IConfiguration config,
-        IAppDbContext db,
+        IAppDbContext? db = null,
         ISecretVaultService? secretVault = null)
     {
-        _http = httpClient;
         _config = config;
         _db = db;
         _secretVault = secretVault;
+        _resolver = new PaymentEnvironmentResolver(config, secretVault);
+        _paystack = new PaystackPaymentProvider(httpClient);
+        _flutterwave = new FlutterwavePaymentProvider(httpClient);
     }
 
     private async Task<PlatformRuntimeSettings?> GetRuntimeSettingsAsync(CancellationToken ct = default)
@@ -342,67 +398,25 @@ public class PaystackFlutterwaveGatewayService : IPaymentGatewayService
             .FirstOrDefaultAsync(ct);
     }
 
-    private string? ResolveLivePaystackSecret(PlatformRuntimeSettings? settings)
+    private IPaymentProvider SelectProviderImpl(string normalizedProvider) =>
+        string.Equals(normalizedProvider, "Flutterwave", StringComparison.OrdinalIgnoreCase)
+            ? _flutterwave
+            : _paystack;
+
+    public async Task<ResolvedPaymentEnvironment> ResolveProviderEnvironmentAsync(string? provider, CancellationToken ct = default)
     {
-        if (!string.IsNullOrWhiteSpace(settings?.PaystackLiveSecretKey))
-        {
-            if (GoogleSecretManagerVaultService.IsVaultReference(settings.PaystackLiveSecretKey))
-            {
-                string secretId = GoogleSecretManagerVaultService.ExtractSecretIdFromReference(settings.PaystackLiveSecretKey)
-                                  ?? GoogleSecretCatalog.PaystackLiveSecretKey;
-                var vaulted = _secretVault?.GetCachedOrConfiguredSecret(secretId, "Payments:PaystackLiveSecretKey");
-                if (!string.IsNullOrWhiteSpace(vaulted))
-                    return vaulted.Trim();
-            }
-            else
-            {
-                return settings.PaystackLiveSecretKey.Trim();
-            }
-        }
-
-        var vaultLive = _secretVault?.GetCachedOrConfiguredSecret(GoogleSecretCatalog.PaystackLiveSecretKey, "Payments:PaystackLiveSecretKey");
-        if (!string.IsNullOrWhiteSpace(vaultLive))
-            return vaultLive.Trim();
-
-        var cfgLive = _config["Payments:PaystackLiveSecretKey"];
-        if (!string.IsNullOrWhiteSpace(cfgLive) && !GoogleSecretManagerVaultService.IsVaultReference(cfgLive))
-            return cfgLive.Trim();
-
-        var cfgKey = _secretVault?.GetCachedOrConfiguredSecret(GoogleSecretCatalog.PaystackSecretKey, "Payments:PaystackSecretKey")
-                     ?? _config["Payments:PaystackSecretKey"];
-        if (!string.IsNullOrWhiteSpace(cfgKey) && cfgKey.StartsWith("sk_live_", StringComparison.OrdinalIgnoreCase))
-            return cfgKey.Trim();
-
-        return null;
+        var runtime = await GetRuntimeSettingsAsync(ct);
+        return _resolver.Resolve(provider, runtime).PublicSummary;
     }
 
-    private string? ResolveLiveFlutterwaveSecret(PlatformRuntimeSettings? settings)
+    public async Task<IReadOnlyList<ResolvedPaymentEnvironment>> GetAllProviderEnvironmentsAsync(CancellationToken ct = default)
     {
-        if (!string.IsNullOrWhiteSpace(settings?.FlutterwaveLiveSecretKey))
+        var runtime = await GetRuntimeSettingsAsync(ct);
+        return new[]
         {
-            if (GoogleSecretManagerVaultService.IsVaultReference(settings.FlutterwaveLiveSecretKey))
-            {
-                string secretId = GoogleSecretManagerVaultService.ExtractSecretIdFromReference(settings.FlutterwaveLiveSecretKey)
-                                  ?? GoogleSecretCatalog.FlutterwaveLiveSecretKey;
-                var vaulted = _secretVault?.GetCachedOrConfiguredSecret(secretId, "Payments:FlutterwaveLiveSecretKey");
-                if (!string.IsNullOrWhiteSpace(vaulted))
-                    return vaulted.Trim();
-            }
-            else
-            {
-                return settings.FlutterwaveLiveSecretKey.Trim();
-            }
-        }
-
-        var vaultLive = _secretVault?.GetCachedOrConfiguredSecret(GoogleSecretCatalog.FlutterwaveLiveSecretKey, "Payments:FlutterwaveLiveSecretKey");
-        if (!string.IsNullOrWhiteSpace(vaultLive))
-            return vaultLive.Trim();
-
-        var cfgLive = _config["Payments:FlutterwaveLiveSecretKey"];
-        if (!string.IsNullOrWhiteSpace(cfgLive) && !GoogleSecretManagerVaultService.IsVaultReference(cfgLive))
-            return cfgLive.Trim();
-
-        return null;
+            _resolver.Resolve("Paystack", runtime).PublicSummary,
+            _resolver.Resolve("Flutterwave", runtime).PublicSummary
+        };
     }
 
     public async Task<GatewayCheckoutSession> InitiateCheckoutAsync(
@@ -412,239 +426,271 @@ public class PaystackFlutterwaveGatewayService : IPaymentGatewayService
         string reference,
         PaymentPurpose purpose,
         CancellationToken ct = default,
-        Guid? subscriptionPlanId = null)
+        Guid? subscriptionPlanId = null,
+        string clientPlatform = "Web",
+        string? customerName = null,
+        Guid? paymentId = null,
+        Guid? payerUserId = null)
     {
         var runtime = await GetRuntimeSettingsAsync(ct);
-        bool isLive = runtime?.IsLiveMode == true;
+        var resolved = _resolver.Resolve(provider, runtime);
+        var summary = resolved.PublicSummary;
 
-        string effectiveProvider = string.IsNullOrWhiteSpace(provider)
-            ? (runtime?.ActivePaymentProvider ?? "Paystack")
-            : provider;
-        string normProvider = string.Equals(effectiveProvider, "Flutterwave", StringComparison.OrdinalIgnoreCase)
-            ? "Flutterwave"
-            : "Paystack";
-
-        if (!isLive)
+        if (!summary.CanProceed || string.IsNullOrWhiteSpace(resolved.SelectedSecretKey))
         {
-            string checkoutUrl = $"/checkout/gateway-simulator?provider={normProvider.ToLowerInvariant()}&ref={Uri.EscapeDataString(reference)}&amount={amountNgn:0.00}&purpose={purpose}";
-            return new GatewayCheckoutSession(
-                normProvider,
-                reference,
-                checkoutUrl,
-                decimal.Round(amountNgn, 2),
-                "NGN",
-                IsLiveMode: false);
+            throw new InvalidOperationException(
+                summary.ConfigurationError ??
+                $"Payment checkout is unavailable because {summary.Provider} credentials are not configured.");
         }
 
-        // LIVE MODE: Real HTTPS Gateway Initialization — simulator is strictly disabled!
-        string baseCallback = !string.IsNullOrWhiteSpace(runtime?.PaymentCallbackUrl)
-            ? runtime!.PaymentCallbackUrl!.Trim()
-            : $"{(_config["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173").TrimEnd('/')}/payment-callback";
+        string normalizedPlatform = NormalizeClientPlatform(clientPlatform);
+        string callbackUrl = BuildCallbackUrl(runtime, summary.Provider, reference, purpose, subscriptionPlanId, normalizedPlatform);
 
-        string callbackWithMeta =
-            $"{baseCallback}{(baseCallback.Contains('?') ? "&" : "?")}provider={normProvider}&reference={Uri.EscapeDataString(reference)}&purpose={purpose}" +
-            (subscriptionPlanId.HasValue ? $"&subscriptionPlanId={subscriptionPlanId.Value}" : "");
-
-        if (normProvider == "Flutterwave")
-        {
-            string? flwSecret = ResolveLiveFlutterwaveSecret(runtime);
-            if (string.IsNullOrWhiteSpace(flwSecret))
-            {
-                throw new InvalidOperationException(
-                    "Live mode is active: Live Flutterwave Secret Key has not been configured yet. Please add your Live Flutterwave API keys in Super Admin → Environment & Live Payments.");
-            }
-
-            using var reqMsg = new HttpRequestMessage(HttpMethod.Post, "https://api.flutterwave.com/v3/payments");
-            reqMsg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", flwSecret);
-            reqMsg.Content = new StringContent(JsonSerializer.Serialize(new
-            {
-                tx_ref = reference,
-                amount = decimal.Round(amountNgn, 2),
-                currency = "NGN",
-                redirect_url = callbackWithMeta,
-                customer = new { email }
-            }), Encoding.UTF8, "application/json");
-
-            using var resp = await _http.SendAsync(reqMsg, ct);
-            var body = await resp.Content.ReadAsStringAsync(ct);
-            if (!resp.IsSuccessStatusCode)
-                throw new InvalidOperationException($"Live Flutterwave checkout initialization failed ({(int)resp.StatusCode}). Verify your Live API keys.");
-
-            using var doc = JsonDocument.Parse(body);
-            string link = doc.RootElement.GetProperty("data").GetProperty("link").GetString()
-                          ?? throw new InvalidOperationException("Flutterwave did not return a hosted payment URL.");
-
-            return new GatewayCheckoutSession(
-                "Flutterwave",
-                reference,
-                link,
-                decimal.Round(amountNgn, 2),
-                "NGN",
-                IsLiveMode: true,
-                PublicKey: runtime?.FlutterwaveLivePublicKey);
-        }
-        else
-        {
-            string? pskSecret = ResolveLivePaystackSecret(runtime);
-            if (string.IsNullOrWhiteSpace(pskSecret))
-            {
-                throw new InvalidOperationException(
-                    "Live mode is active: Live Paystack Secret Key has not been configured yet. Please add your Live Paystack API keys in Super Admin → Environment & Live Payments.");
-            }
-
-            long amountKobo = (long)decimal.Round(amountNgn * 100m, 0);
-            using var reqMsg = new HttpRequestMessage(HttpMethod.Post, "https://api.paystack.co/transaction/initialize");
-            reqMsg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", pskSecret);
-            reqMsg.Content = new StringContent(JsonSerializer.Serialize(new
-            {
-                email,
-                amount = amountKobo,
-                currency = "NGN",
-                reference,
-                callback_url = callbackWithMeta
-            }), Encoding.UTF8, "application/json");
-
-            using var resp = await _http.SendAsync(reqMsg, ct);
-            var body = await resp.Content.ReadAsStringAsync(ct);
-            if (!resp.IsSuccessStatusCode)
-                throw new InvalidOperationException($"Live Paystack checkout initialization failed ({(int)resp.StatusCode}). Verify your Live API keys.");
-
-            using var doc = JsonDocument.Parse(body);
-            var dataEl = doc.RootElement.GetProperty("data");
-            string authUrl = dataEl.GetProperty("authorization_url").GetString()
-                             ?? throw new InvalidOperationException("Paystack did not return an authorization URL.");
-            string? accessCode = dataEl.TryGetProperty("access_code", out var ac) ? ac.GetString() : null;
-
-            return new GatewayCheckoutSession(
-                "Paystack",
-                reference,
-                authUrl,
-                decimal.Round(amountNgn, 2),
-                "NGN",
-                IsLiveMode: true,
-                PublicKey: runtime?.PaystackLivePublicKey,
-                AccessCode: accessCode);
-        }
+        var providerImpl = SelectProviderImpl(summary.Provider);
+        return await providerImpl.CreateHostedCheckoutSessionAsync(
+            email: email,
+            customerName: customerName,
+            amountNgn: amountNgn,
+            currency: "NGN",
+            reference: reference,
+            purpose: purpose,
+            callbackUrl: callbackUrl,
+            applicationMode: summary.ApplicationMode,
+            actualProviderMode: summary.ActualProviderMode,
+            isFallbackToTest: summary.IsFallbackToTest,
+            fallbackReason: summary.FallbackReason,
+            secretKey: resolved.SelectedSecretKey,
+            publicKey: summary.ResolvedPublicKey,
+            paymentId: paymentId,
+            payerUserId: payerUserId,
+            ct: ct);
     }
 
-    public bool VerifyWebhookSignature(string provider, string rawBody, string? signatureHeader)
+    public bool VerifyWebhookSignature(string provider, string rawBody, string? signatureHeader, string? expectedActualMode = null) =>
+        VerifyWebhookSignatureCore(
+            provider,
+            rawBody,
+            signatureHeader,
+            expectedActualMode,
+            runtime: _db?.PlatformRuntimeSettings.AsNoTracking().OrderByDescending(s => s.UpdatedAtUtc).FirstOrDefault(),
+            inferredMode: string.IsNullOrWhiteSpace(expectedActualMode) && !string.IsNullOrWhiteSpace(rawBody)
+                ? TryInferEnvironmentFromWebhookOrDb(rawBody)
+                : null);
+
+    public async Task<bool> VerifyWebhookSignatureAsync(
+        string provider,
+        string rawBody,
+        string? signatureHeader,
+        string? expectedActualMode = null,
+        CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(signatureHeader))
             return false;
 
-        var runtime = _db?.PlatformRuntimeSettings.AsNoTracking()
-            .OrderByDescending(s => s.UpdatedAtUtc)
-            .FirstOrDefault();
-        bool isLive = runtime?.IsLiveMode == true;
-
-        if (string.Equals(provider, "Flutterwave", StringComparison.OrdinalIgnoreCase))
+        var runtime = await GetRuntimeSettingsAsync(ct);
+        string? inferredMode = null;
+        if (NormalizeModeOrNull(expectedActualMode) is null && !string.IsNullOrWhiteSpace(rawBody))
         {
-            string? liveHash = null;
-            if (isLive && !string.IsNullOrWhiteSpace(runtime?.FlutterwaveLiveWebhookHash))
-            {
-                liveHash = GoogleSecretManagerVaultService.IsVaultReference(runtime.FlutterwaveLiveWebhookHash)
-                    ? _secretVault?.GetCachedOrConfiguredSecret(
-                        GoogleSecretManagerVaultService.ExtractSecretIdFromReference(runtime.FlutterwaveLiveWebhookHash) ?? GoogleSecretCatalog.FlutterwaveLiveWebhookHash,
-                        "Payments:FlutterwaveLiveWebhookHash")
-                    : runtime.FlutterwaveLiveWebhookHash.Trim();
-            }
-
-            string? defaultFlwHash = _secretVault?.GetCachedOrConfiguredSecret(GoogleSecretCatalog.FlutterwaveWebhookHash, "Payments:FlutterwaveWebhookSecretHash")
-                                     ?? _config["Payments:FlutterwaveWebhookSecretHash"];
-            string flwSecretHash = !string.IsNullOrWhiteSpace(liveHash)
-                ? liveHash
-                : (!string.IsNullOrWhiteSpace(defaultFlwHash) ? defaultFlwHash : "ogl_flw_webhook_secret_2026");
-
-            return CryptographicOperations.FixedTimeEquals(
-                Encoding.UTF8.GetBytes(signatureHeader),
-                Encoding.UTF8.GetBytes(flwSecretHash));
+            inferredMode = await TryInferEnvironmentFromWebhookOrDbAsync(rawBody, ct);
         }
 
-        // Paystack uses HMAC-SHA512 over raw request body with secret key
-        string? defaultPskKey = _secretVault?.GetCachedOrConfiguredSecret(GoogleSecretCatalog.PaystackSecretKey, "Payments:PaystackSecretKey")
-                                ?? _config["Payments:PaystackSecretKey"];
-        string paystackSecret = (isLive ? ResolveLivePaystackSecret(runtime) : null)
-                                ?? (!string.IsNullOrWhiteSpace(defaultPskKey) ? defaultPskKey : "ogl_paystack_secret_2026");
-        using var hmac = new HMACSHA512(Encoding.UTF8.GetBytes(paystackSecret));
-        var computed = Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(rawBody))).ToLowerInvariant();
-        return CryptographicOperations.FixedTimeEquals(
-            Encoding.ASCII.GetBytes(computed),
-            Encoding.ASCII.GetBytes(signatureHeader.Trim().ToLowerInvariant()));
+        return VerifyWebhookSignatureCore(provider, rawBody, signatureHeader, expectedActualMode, runtime, inferredMode);
+    }
+
+    private bool VerifyWebhookSignatureCore(
+        string provider,
+        string rawBody,
+        string? signatureHeader,
+        string? expectedActualMode,
+        PlatformRuntimeSettings? runtime,
+        string? inferredMode)
+    {
+        if (string.IsNullOrWhiteSpace(signatureHeader))
+            return false;
+
+        string normProvider;
+        try
+        {
+            normProvider = PaymentEnvironmentResolver.NormalizeProviderName(provider);
+        }
+        catch
+        {
+            return false;
+        }
+
+        var resolved = _resolver.Resolve(normProvider, runtime);
+        var providerImpl = SelectProviderImpl(normProvider);
+
+        string? targetMode = NormalizeModeOrNull(expectedActualMode) ?? inferredMode;
+
+        if (targetMode == "LIVE")
+        {
+            return !string.IsNullOrWhiteSpace(resolved.LiveWebhookSecret) &&
+                   providerImpl.VerifyWebhookSignature(rawBody, signatureHeader, resolved.LiveWebhookSecret);
+        }
+
+        if (targetMode == "TEST")
+        {
+            return !string.IsNullOrWhiteSpace(resolved.TestWebhookSecret) &&
+                   providerImpl.VerifyWebhookSignature(rawBody, signatureHeader, resolved.TestWebhookSecret);
+        }
+
+        return !string.IsNullOrWhiteSpace(resolved.SelectedWebhookSecret) &&
+               providerImpl.VerifyWebhookSignature(rawBody, signatureHeader, resolved.SelectedWebhookSecret);
+    }
+
+    public async Task<ProviderVerificationResult> InspectTransactionServerSideAsync(
+        string provider,
+        string reference,
+        string? expectedActualMode = null,
+        CancellationToken ct = default)
+    {
+        string normProvider = PaymentEnvironmentResolver.NormalizeProviderName(provider);
+        var runtime = await GetRuntimeSettingsAsync(ct);
+        var resolved = _resolver.Resolve(normProvider, runtime);
+
+        string? persistedMode = NormalizeModeOrNull(expectedActualMode);
+        if (persistedMode is null && _db is not null)
+        {
+            var tx = await _db.Payments.AsNoTracking()
+                .FirstOrDefaultAsync(p => p.PaymentReference == reference, ct);
+            persistedMode = NormalizeModeOrNull(tx?.ActualProviderMode);
+        }
+
+        string effectiveMode = persistedMode ?? (resolved.PublicSummary.ActualProviderMode == "LIVE" ? "LIVE" : "TEST");
+        string? secretToUse = effectiveMode == "LIVE" ? resolved.LiveSecretKey : resolved.TestSecretKey;
+
+        if (string.IsNullOrWhiteSpace(secretToUse))
+        {
+            throw new InvalidOperationException(
+                $"{normProvider} {effectiveMode} secret key is not configured to verify transaction '{reference}'.");
+        }
+
+        var providerImpl = SelectProviderImpl(normProvider);
+        return await providerImpl.VerifyTransactionAsync(reference, effectiveMode, secretToUse, ct);
     }
 
     public async Task<(bool Verified, decimal AmountNgn, string Currency, string ProviderTxId)> VerifyTransactionServerSideAsync(
-        string provider, string reference, CancellationToken ct = default)
+        string provider,
+        string reference,
+        CancellationToken ct = default)
     {
-        var runtime = await GetRuntimeSettingsAsync(ct);
-        bool isLive = runtime?.IsLiveMode == true;
+        var outcome = await InspectTransactionServerSideAsync(provider, reference, null, ct);
+        return (outcome.Verified, outcome.AmountNgn, outcome.Currency, outcome.ProviderTransactionId);
+    }
 
-        if (!isLive)
+    public static string NormalizeClientPlatform(string? rawPlatform)
+    {
+        if (string.Equals(rawPlatform?.Trim(), "Android", StringComparison.OrdinalIgnoreCase))
+            return "Android";
+        if (string.Equals(rawPlatform?.Trim(), "iOS", StringComparison.OrdinalIgnoreCase))
+            return "iOS";
+        return "Web";
+    }
+
+    private string BuildCallbackUrl(
+        PlatformRuntimeSettings? runtime,
+        string normProvider,
+        string reference,
+        PaymentPurpose purpose,
+        Guid? subscriptionPlanId,
+        string normalizedPlatform)
+    {
+        if (normalizedPlatform is "Android" or "iOS")
         {
-            // Development / Sandbox verification mode
-            string txId = $"{provider.ToUpperInvariant()}-SANDBOX-{Guid.NewGuid().ToString("N")[..10].ToUpperInvariant()}";
-            return (true, 0m, "NGN", txId);
+            string apiPublicBase = (_config["Backend:PublicBaseUrl"] ?? _config["Jwt:Issuer"] ?? "http://localhost:5088").TrimEnd('/');
+            if (apiPublicBase.Contains("api.ogalandlord.ng", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(runtime?.PaymentCallbackUrl) &&
+                runtime!.PaymentCallbackUrl!.Contains("127.0.0.1", StringComparison.OrdinalIgnoreCase))
+            {
+                apiPublicBase = "http://localhost:5088";
+            }
+
+            return $"{apiPublicBase}/api/v1/payments/mobile-return?provider={Uri.EscapeDataString(normProvider)}&reference={Uri.EscapeDataString(reference)}&purpose={purpose}&platform={normalizedPlatform}";
         }
 
-        // LIVE MODE: Strictly verify transaction against live gateway API — simulated approval is disabled!
-        if (string.Equals(provider, "Flutterwave", StringComparison.OrdinalIgnoreCase))
+        string baseCallback = !string.IsNullOrWhiteSpace(runtime?.PaymentCallbackUrl)
+            ? runtime!.PaymentCallbackUrl!.Trim()
+            : $"{(_config["Frontend:WebBaseUrl"] ?? "http://127.0.0.1:5173").TrimEnd('/')}/payment-callback";
+
+        return $"{baseCallback}{(baseCallback.Contains('?') ? "&" : "?")}provider={Uri.EscapeDataString(normProvider)}&reference={Uri.EscapeDataString(reference)}&purpose={purpose}" +
+               (subscriptionPlanId.HasValue ? $"&subscriptionPlanId={subscriptionPlanId.Value}" : "");
+    }
+
+    private async Task<string?> TryInferEnvironmentFromWebhookOrDbAsync(string rawBody, CancellationToken ct)
+    {
+        try
         {
-            string? flwSecret = ResolveLiveFlutterwaveSecret(runtime);
-            if (string.IsNullOrWhiteSpace(flwSecret))
-                throw new InvalidOperationException("Live Flutterwave Secret Key is not configured.");
+            using var doc = JsonDocument.Parse(rawBody);
+            if (doc.RootElement.TryGetProperty("data", out var dataEl) && dataEl.ValueKind == JsonValueKind.Object)
+            {
+                if (dataEl.TryGetProperty("domain", out var domEl))
+                {
+                    string? dom = domEl.GetString()?.Trim().ToLowerInvariant();
+                    if (dom == "live") return "LIVE";
+                    if (dom == "test") return "TEST";
+                }
 
-            using var reqMsg = new HttpRequestMessage(
-                HttpMethod.Get,
-                $"https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref={Uri.EscapeDataString(reference)}");
-            reqMsg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", flwSecret);
+                string? txRef = dataEl.TryGetProperty("reference", out var rEl)
+                    ? rEl.GetString()
+                    : (dataEl.TryGetProperty("tx_ref", out var flwRef) ? flwRef.GetString() : null);
 
-            using var resp = await _http.SendAsync(reqMsg, ct);
-            if (!resp.IsSuccessStatusCode)
-                return (false, 0m, "NGN", string.Empty);
-
-            var body = await resp.Content.ReadAsStringAsync(ct);
-            using var doc = JsonDocument.Parse(body);
-            var root = doc.RootElement;
-            bool ok = root.TryGetProperty("status", out var st) && st.GetString() == "success" &&
-                      root.TryGetProperty("data", out var data) &&
-                      data.TryGetProperty("status", out var txSt) && txSt.GetString() == "successful";
-            if (!ok)
-                return (false, 0m, "NGN", string.Empty);
-
-            var d = root.GetProperty("data");
-            decimal amt = d.GetProperty("amount").GetDecimal();
-            string cur = d.TryGetProperty("currency", out var cEl) ? cEl.GetString() ?? "NGN" : "NGN";
-            string pTxId = d.TryGetProperty("id", out var idEl) ? idEl.ToString() : reference;
-            return (true, decimal.Round(amt, 2), cur, pTxId);
+                if (!string.IsNullOrWhiteSpace(txRef) && _db is not null)
+                {
+                    var payment = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(p => p.PaymentReference == txRef, ct);
+                    if (payment is not null)
+                        return NormalizeModeOrNull(payment.ActualProviderMode);
+                }
+            }
         }
-        else
+        catch
         {
-            string? pskSecret = ResolveLivePaystackSecret(runtime);
-            if (string.IsNullOrWhiteSpace(pskSecret))
-                throw new InvalidOperationException("Live Paystack Secret Key is not configured.");
-
-            using var reqMsg = new HttpRequestMessage(
-                HttpMethod.Get,
-                $"https://api.paystack.co/transaction/verify/{Uri.EscapeDataString(reference)}");
-            reqMsg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", pskSecret);
-
-            using var resp = await _http.SendAsync(reqMsg, ct);
-            if (!resp.IsSuccessStatusCode)
-                return (false, 0m, "NGN", string.Empty);
-
-            var body = await resp.Content.ReadAsStringAsync(ct);
-            using var doc = JsonDocument.Parse(body);
-            var root = doc.RootElement;
-            bool ok = root.TryGetProperty("status", out var st) && st.GetBoolean() &&
-                      root.TryGetProperty("data", out var data) &&
-                      data.TryGetProperty("status", out var txSt) && txSt.GetString() == "success";
-            if (!ok)
-                return (false, 0m, "NGN", string.Empty);
-
-            var d = root.GetProperty("data");
-            decimal amt = decimal.Round(d.GetProperty("amount").GetDecimal() / 100m, 2);
-            string cur = d.TryGetProperty("currency", out var cEl) ? cEl.GetString() ?? "NGN" : "NGN";
-            string pTxId = d.TryGetProperty("id", out var idEl) ? idEl.ToString() : reference;
-            return (true, amt, cur, pTxId);
+            // Ignore malformed JSON during pre-signature environment lookup
         }
+
+        return null;
+    }
+
+    private string? TryInferEnvironmentFromWebhookOrDb(string rawBody)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(rawBody);
+            if (doc.RootElement.TryGetProperty("data", out var dataEl) && dataEl.ValueKind == JsonValueKind.Object)
+            {
+                if (dataEl.TryGetProperty("domain", out var domEl))
+                {
+                    string? dom = domEl.GetString()?.Trim().ToLowerInvariant();
+                    if (dom == "live") return "LIVE";
+                    if (dom == "test") return "TEST";
+                }
+
+                string? txRef = dataEl.TryGetProperty("reference", out var rEl)
+                    ? rEl.GetString()
+                    : (dataEl.TryGetProperty("tx_ref", out var flwRef) ? flwRef.GetString() : null);
+
+                if (!string.IsNullOrWhiteSpace(txRef) && _db is not null)
+                {
+                    var payment = _db.Payments.AsNoTracking().FirstOrDefault(p => p.PaymentReference == txRef);
+                    if (payment is not null)
+                        return NormalizeModeOrNull(payment.ActualProviderMode);
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed JSON during pre-signature environment lookup
+        }
+
+        return null;
+    }
+
+    private static string? NormalizeModeOrNull(string? mode)
+    {
+        if (string.Equals(mode?.Trim(), "LIVE", StringComparison.OrdinalIgnoreCase))
+            return "LIVE";
+        if (string.Equals(mode?.Trim(), "TEST", StringComparison.OrdinalIgnoreCase))
+            return "TEST";
+        return null;
     }
 }

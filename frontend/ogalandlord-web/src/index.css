@@ -3,12 +3,39 @@
 @source "../../shared-ui";
 @import "../../shared-ui/tokens.css";
 
+@theme {
+  --radius-sm: 4px;
+  --radius-md: 5px;
+  --radius-lg: 6px;
+  --radius-xl: 6px;
+  --radius-2xl: 8px;
+  --radius-3xl: 10px;
+}
+
 html {
   scroll-behavior: smooth;
+  max-width: 100%;
+  overflow-x: clip;
 }
 
 body {
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   background-color: #F6F7F3;
   color: #17211D;
+  max-width: 100%;
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Shared estate banner — same photograph + brand forest gradient as the mobile
+   landing screen and the mobile landlord / tenant home heroes. */
+.ogl-estate-hero {
+  background-color: #123D32;
+  background-image:
+    linear-gradient(90deg, rgba(18, 61, 50, 0.6) 0%, rgba(18, 61, 50, 0) 70%),
+    linear-gradient(180deg, rgba(18, 61, 50, 0.35) 0%, rgba(18, 61, 50, 0.72) 35%, rgba(18, 61, 50, 0.9) 70%, #123D32 100%),
+    url('/images/estate-hero.jpg');
+  background-size: cover, cover, cover;
+  background-position: center, center, center 35%;
+  background-repeat: no-repeat;
 }

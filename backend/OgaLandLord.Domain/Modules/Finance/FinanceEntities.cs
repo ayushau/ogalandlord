@@ -46,10 +46,20 @@ public class Payment : BaseEntity
     public PaymentPurpose Purpose { get; set; } = PaymentPurpose.RentalPayment;
     public PaymentSourceType SourceType { get; set; } = PaymentSourceType.GatewayVerified;
     public PaymentStatus Status { get; set; } = PaymentStatus.Initiated;
-    public string Provider { get; set; } = "Paystack"; // Paystack, Flutterwave, BankTransferManual
+    public string Provider { get; set; } = "Paystack"; // Paystack, Flutterwave, ManualLedger
     public string PaymentMethod { get; set; } = "Card/Transfer";
     public string PaymentReference { get; set; } = string.Empty; // Unique idempotency key
+    public string? IdempotencyKey { get; set; } // Optional client initiation idempotency token
     public string? ProviderTransactionId { get; set; }
+    public string ApplicationMode { get; set; } = "TEST"; // TEST | LIVE (resolved server-side at initiation)
+    public string ActualProviderMode { get; set; } = "TEST"; // TEST | LIVE (never represent TEST as LIVE!)
+    public bool IsFallbackToTest { get; set; }
+    public string? FallbackReason { get; set; }
+    public string FulfilmentStatus { get; set; } = "Pending"; // Pending, Fulfilled, TestFulfilled, TestOnlyNoLiveEntitlement, Failed, NotApplicable, Reversed
+    public DateTime? FulfilledAtUtc { get; set; }
+    public string ClientPlatform { get; set; } = "Web"; // Web | Android | iOS
+    public string? CheckoutUrl { get; set; }
+    public string? FailureReason { get; set; }
     public decimal Amount { get; set; } // NUMERIC(18,2)
     public decimal AllocatedAmount { get; set; } // NUMERIC(18,2)
     public string Currency { get; set; } = "NGN";
@@ -154,6 +164,7 @@ public class PaymentReconciliation : BaseEntity
     public string Provider { get; set; } = "Paystack";
     public string PaymentReference { get; set; } = string.Empty;
     public string EventId { get; set; } = string.Empty; // Idempotent webhook event ID
+    public string ActualProviderMode { get; set; } = "TEST"; // TEST | LIVE
     public decimal ExpectedAmount { get; set; }
     public decimal ProviderReportedAmount { get; set; }
     public string Currency { get; set; } = "NGN";

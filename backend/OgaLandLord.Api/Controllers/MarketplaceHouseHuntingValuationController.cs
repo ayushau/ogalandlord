@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using OgaLandLord.Api.Infrastructure;
 using OgaLandLord.Application.Common;
@@ -28,6 +29,7 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
     private readonly GroundedAIOrchestrator _ai;
     private readonly IAuditService _audit;
     private readonly OgaLandLord.Infrastructure.Connectors.ILiveConnectorWebScraperService? _liveScraper;
+    private readonly IFileStorageService? _storage;
 
     public MarketplaceHouseHuntingValuationController(
         IAppDbContext db,
@@ -36,7 +38,8 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
         HouseHuntingDiscoveryService houseHunting,
         GroundedAIOrchestrator ai,
         IAuditService audit,
-        OgaLandLord.Infrastructure.Connectors.ILiveConnectorWebScraperService? liveScraper = null)
+        OgaLandLord.Infrastructure.Connectors.ILiveConnectorWebScraperService? liveScraper = null,
+        IFileStorageService? storage = null)
     {
         _db = db;
         _currentUser = currentUser;
@@ -45,6 +48,17 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
         _ai = ai;
         _audit = audit;
         _liveScraper = liveScraper;
+        _storage = storage;
+    }
+
+    private async Task<string> ResolveListingImageReadUrlAsync(string rawUrl, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl) || _storage is null)
+            return rawUrl;
+        if (rawUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            rawUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            return rawUrl;
+        return await _storage.SignObjectReadUrlAsync(rawUrl, 120, ct);
     }
 
     // --- Registered-Tenant & Landlord Rental Directory (Restricted from Anonymous Public) ---
@@ -275,13 +289,17 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
             .ToListAsync(ct);
 
         var pageListingIds = pageListings.Select(l => l.Id).ToList();
-        var imagesLookup = (pageListingIds.Count == 0
+        var pageImagesList = pageListingIds.Count == 0
             ? new List<ListingImage>()
             : await _db.ListingImages.AsNoTracking()
                 .Where(img => pageListingIds.Contains(img.PropertyListingId))
                 .OrderBy(img => img.SortOrder)
-                .ToListAsync(ct))
-            .ToLookup(img => img.PropertyListingId);
+                .ToListAsync(ct);
+        foreach (var img in pageImagesList)
+        {
+            img.Url = await ResolveListingImageReadUrlAsync(img.Url, ct);
+        }
+        var imagesLookup = pageImagesList.ToLookup(img => img.PropertyListingId);
 
         var valIds = pageListings.Where(l => l.LatestValuationId.HasValue).Select(l => l.LatestValuationId!.Value).Distinct().ToList();
         var valuationsMap = valIds.Count == 0
@@ -399,12 +417,29 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
     [HttpGet("listings/{idOrSlug}")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetListingDetail(string idOrSlug, CancellationToken ct)
     {
+        var uid = _currentUser.UserId!.Value;
+        await SubscriptionAccessGuard.RequireTenantFeatureAsync(
+            _db, _currentUser, uid, SubscriptionFeatureCatalog.TenantMarketplaceSearch, ct);
+
         PropertyListing? listing = Guid.TryParse(idOrSlug, out var gid)
             ? await _db.PropertyListings.AsNoTracking().Include(l => l.Images).FirstOrDefaultAsync(l => l.Id == gid, ct)
             : await _db.PropertyListings.AsNoTracking().Include(l => l.Images).FirstOrDefaultAsync(l => l.Slug == idOrSlug, ct);
 
         if (listing is null)
             throw new KeyNotFoundException("Listing not found.");
+
+        if (listing.Status != ListingStatus.Published && !_currentUser.IsAdminOrSupport)
+        {
+            bool isOrgMember = await _db.UserOrganisationMemberships.AsNoTracking()
+                .AnyAsync(m => m.OrganisationId == listing.OrganisationId && m.UserId == uid && m.IsActive, ct);
+            if (!isOrgMember)
+                throw new KeyNotFoundException("Listing not found.");
+        }
+
+        foreach (var img in listing.Images)
+        {
+            img.Url = await ResolveListingImageReadUrlAsync(img.Url, ct);
+        }
 
         PropertyValuation? val = null;
         if (listing.LatestValuationId.HasValue)
@@ -429,7 +464,10 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
         if (req.AskingRent <= 0)
             throw new InvalidOperationException("Asking rent must be greater than zero.");
 
-        var orgId = await OrgAccessGuard.RequireOrgMembershipAsync(_db, _currentUser, null, ct);
+        Guid? targetPropId = req.PropertyId.HasValue && req.PropertyId.Value != Guid.Empty ? req.PropertyId : null;
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.ListingStaff, null, targetPropId, ct);
+        var orgId = access.OrganisationId;
+        await SubscriptionAccessGuard.RequireLandlordFeatureAsync(_db, _currentUser, orgId, SubscriptionFeatureCatalog.MarketplacePublishing, ct);
         var org = await _db.Organisations.AsNoTracking().FirstAsync(o => o.Id == orgId, ct);
 
         if (req.PropertyId.HasValue && req.PropertyId.Value != Guid.Empty)
@@ -495,10 +533,23 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
             int idx = 0;
             foreach (var img in req.ImageUrls.Where(x => !string.IsNullOrWhiteSpace(x)))
             {
+                string trimmed = img.Trim();
+                if (trimmed.EndsWith('/') || trimmed.Contains("..", StringComparison.Ordinal))
+                    throw new InvalidOperationException("Invalid listing image URL or storage key.");
+                if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var imgUri))
+                {
+                    if (!trimmed.StartsWith($"organisations/{orgId:N}/", StringComparison.Ordinal))
+                        throw new UnauthorizedAccessException("Access denied: Listing image key does not belong to your organisation.");
+                }
+                else if (!string.Equals(imgUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("External listing image URLs must use HTTPS.");
+                }
+
                 _db.ListingImages.Add(new ListingImage
                 {
                     PropertyListingId = listing.Id,
-                    Url = img.Trim(),
+                    Url = trimmed,
                     Caption = listing.Title,
                     IsCover = idx == 0,
                     SortOrder = ++idx
@@ -525,7 +576,8 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
     [HttpPost("listings/{id:guid}/enquiries")]
     public async Task<ActionResult<ApiEnvelope<object>>> SubmitEnquiry(Guid id, [FromBody] CreateListingEnquiryRequest req, CancellationToken ct)
     {
-        var listing = await _db.PropertyListings.AsNoTracking().FirstOrDefaultAsync(l => l.Id == id, ct)
+        var listing = await _db.PropertyListings.AsNoTracking()
+                          .FirstOrDefaultAsync(l => l.Id == id && l.Status == ListingStatus.Published, ct)
                       ?? throw new KeyNotFoundException("Listing not found.");
 
         var enq = new ListingEnquiry
@@ -561,6 +613,7 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
 
     // --- Tenant Pay-As-You-Go AI Credits & AI House Hunting ---
     [AllowAnonymous]
+    [Microsoft.AspNetCore.OutputCaching.OutputCache(PolicyName = OgaLandLord.Api.Infrastructure.PublicCachePolicies.PublicReference)]
     [HttpGet("ai-credits/config")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetTenantAiCreditConfig(CancellationToken ct)
     {
@@ -589,6 +642,11 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
         var uid = _currentUser.UserId!.Value;
         var (pricePerCredit, minCredits) = await _houseHunting.GetTenantAiCreditPricingAsync(ct);
 
+        var runtime = await _db.PlatformRuntimeSettings.AsNoTracking()
+            .OrderByDescending(x => x.UpdatedAtUtc)
+            .FirstOrDefaultAsync(ct);
+        bool isLiveMode = runtime?.IsLiveMode == true;
+
         var wallet = await _db.TenantAiCreditWallets.AsNoTracking()
             .FirstOrDefaultAsync(w => w.UserId == uid, ct);
 
@@ -605,6 +663,9 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
                 p.PricePerCreditNgn,
                 p.AmountPaidNgn,
                 p.Currency,
+                p.ApplicationMode,
+                p.ActualProviderMode,
+                p.IsTestEntitlement,
                 Status = p.PaymentStatus.ToString(),
                 CompletedAtUtc = p.VerifiedAtUtc,
                 p.VerifiedAtUtc,
@@ -645,12 +706,22 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
             };
         }).ToList();
 
+        decimal effectiveBalance = wallet is null
+            ? 0m
+            : (isLiveMode
+                ? (wallet.LiveBalanceCredits > 0m || wallet.TestBalanceCredits > 0m ? wallet.LiveBalanceCredits : wallet.BalanceCredits)
+                : wallet.BalanceCredits);
+
         return Ok(new ApiEnvelope<object>(true, new
         {
-            BalanceCredits = wallet?.BalanceCredits ?? 0m,
+            BalanceCredits = effectiveBalance,
+            LiveBalanceCredits = wallet?.LiveBalanceCredits ?? 0m,
+            TestBalanceCredits = wallet?.TestBalanceCredits ?? 0m,
+            ActiveEnvironmentMode = isLiveMode ? "LIVE" : "TEST",
             TotalCreditsPurchased = wallet?.TotalCreditsPurchased ?? 0m,
             TotalCreditsUsed = wallet?.TotalCreditsUsed ?? usageLogs.Sum(x => x.CreditsUsed),
-            TotalAmountSpentNgn = wallet?.TotalAmountSpentNgn ?? 0m,
+            TotalAmountSpentNgn = isLiveMode ? (wallet?.TotalLiveAmountSpentNgn ?? 0m) : (wallet?.TotalAmountSpentNgn ?? 0m),
+            TotalLiveAmountSpentNgn = wallet?.TotalLiveAmountSpentNgn ?? 0m,
             LastTopUpAtUtc = wallet?.LastTopUpAtUtc,
             LastUsedAtUtc = wallet?.LastUsedAtUtc,
             TotalRequests = usageLogs.Count,
@@ -663,6 +734,7 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
     }
 
     [AllowAnonymous]
+    [Microsoft.AspNetCore.OutputCaching.OutputCache(PolicyName = OgaLandLord.Api.Infrastructure.PublicCachePolicies.PublicReference)]
     [HttpGet("house-hunting/fee-config")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetUniformFeeConfig(CancellationToken ct)
     {
@@ -747,6 +819,7 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
             .Include(r => r.Matches)
             .Where(r => r.UserId == uid)
             .OrderByDescending(r => r.CreatedAtUtc)
+            .Take(100)
             .ToListAsync(ct);
         return Ok(new ApiEnvelope<object>(true, list));
     }
@@ -756,8 +829,15 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
     public async Task<ActionResult<ApiEnvelope<object>>> CreateHouseHuntingRequest([FromBody] CreateHouseHuntingRequestDto dto, CancellationToken ct)
     {
         var uid = _currentUser.UserId!.Value;
+        var runtime = await _db.PlatformRuntimeSettings.AsNoTracking()
+            .OrderByDescending(x => x.UpdatedAtUtc)
+            .FirstOrDefaultAsync(ct);
+        bool isLiveMode = runtime?.IsLiveMode == true;
+
         var wallet = await _db.TenantAiCreditWallets.AsNoTracking().FirstOrDefaultAsync(w => w.UserId == uid, ct);
-        bool hasCredits = (wallet?.BalanceCredits ?? 0m) > 0m;
+        bool hasCredits = isLiveMode
+            ? (wallet?.LiveBalanceCredits ?? 0m) > 0m
+            : (wallet?.BalanceCredits ?? 0m) > 0m;
 
         var req = new HouseHuntingRequest
         {
@@ -1108,22 +1188,40 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
     [HttpGet("valuations/{id:guid}")]
     public async Task<ActionResult<ApiEnvelope<object>>> GetValuationById(Guid id, CancellationToken ct)
     {
+        var uid = _currentUser.UserId!.Value;
         var val = await _db.PropertyValuations.AsNoTracking()
             .Include(v => v.Comparables)
             .FirstOrDefaultAsync(v => v.Id == id, ct)
             ?? throw new KeyNotFoundException("Valuation not found.");
 
-        if (!_currentUser.IsPlatformAdmin && val.PropertyId.HasValue && !val.InternalListingId.HasValue)
+        if (!_currentUser.IsAdminOrSupport)
         {
-            var propOrgId = await _db.Properties.AsNoTracking()
-                .Where(p => p.Id == val.PropertyId.Value)
-                .Select(p => (Guid?)p.OrganisationId)
-                .FirstOrDefaultAsync(ct);
-
-            if (propOrgId.HasValue)
+            if (val.InternalListingId.HasValue)
             {
+                var listingMeta = await _db.PropertyListings.AsNoTracking()
+                    .Where(l => l.Id == val.InternalListingId.Value)
+                    .Select(l => new { l.OrganisationId, l.Status })
+                    .FirstOrDefaultAsync(ct);
+                if (listingMeta is null)
+                    throw new KeyNotFoundException("Valuation not found.");
+                if (listingMeta.Status != ListingStatus.Published)
+                {
+                    bool isMember = await _db.UserOrganisationMemberships.AsNoTracking()
+                        .AnyAsync(m => m.OrganisationId == listingMeta.OrganisationId && m.UserId == uid && m.IsActive, ct);
+                    if (!isMember)
+                        throw new UnauthorizedAccessException("Not authorised to view valuation for an unpublished listing.");
+                }
+            }
+            else if (val.PropertyId.HasValue)
+            {
+                var propOrgId = await _db.Properties.AsNoTracking()
+                    .Where(p => p.Id == val.PropertyId.Value)
+                    .Select(p => (Guid?)p.OrganisationId)
+                    .FirstOrDefaultAsync(ct);
+                if (!propOrgId.HasValue)
+                    throw new KeyNotFoundException("Valuation not found.");
                 bool isMember = await _db.UserOrganisationMemberships.AsNoTracking()
-                    .AnyAsync(m => m.OrganisationId == propOrgId.Value && m.UserId == _currentUser.UserId!.Value && m.IsActive, ct);
+                    .AnyAsync(m => m.OrganisationId == propOrgId.Value && m.UserId == uid && m.IsActive, ct);
                 if (!isMember)
                     throw new UnauthorizedAccessException("Not authorised to view this private property valuation.");
             }
@@ -1133,6 +1231,7 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
     }
 
     [Authorize]
+    [EnableRateLimiting("ai-strict")]
     [HttpPost("valuations/compare")]
     [HttpPost("ai/property-comparison")]
     public async Task<ActionResult<ApiEnvelope<PropertyComparisonResultDto>>> CompareProperties([FromBody] ComparePropertiesRequest req, CancellationToken ct)
@@ -1413,7 +1512,7 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
             req with { AssistantDomain = "HouseHunting", State = effectiveSearchState },
             ct,
             liveAds,
-            bypassPaidHouseHuntingCheck: true,
+            bypassPaidHouseHuntingCheck: _currentUser.IsPlatformAdmin,
             extraPromptTokens: scraperPromptTokens,
             extraCompletionTokens: scraperCompletionTokens,
             preParsedPrompt: nanoPrompt);
@@ -1425,17 +1524,21 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
     }
 
     [Authorize]
+    [EnableRateLimiting("ai-strict")]
     [HttpPost("house-hunting/ai-assistant/chat")]
     [HttpPost("ai/chat")]
     public async Task<ActionResult<ApiEnvelope<AIChatResponseDto>>> ChatWithAi([FromBody] AIChatRequest req, CancellationToken ct)
     {
         var uid = _currentUser.UserId!.Value;
         bool isHouseHuntingRoute = HttpContext?.Request.Path.Value?.Contains("house-hunting/ai-assistant", StringComparison.OrdinalIgnoreCase) == true;
-        var reply = await ExecuteChatWithAiInternalAsync(uid, req, isHouseHuntingRoute, null, ct);
+        using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadlineCts.CancelAfter(TimeSpan.FromSeconds(65));
+        var reply = await ExecuteChatWithAiInternalAsync(uid, req, isHouseHuntingRoute, null, deadlineCts.Token);
         return Ok(new ApiEnvelope<AIChatResponseDto>(true, reply));
     }
 
     [Authorize]
+    [EnableRateLimiting("ai-strict")]
     [HttpPost("ai/chat/stream")]
     public async Task StreamChatWithAi([FromBody] AIChatRequest req, CancellationToken ct)
     {
@@ -1469,37 +1572,46 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
         try
         {
             var uid = _currentUser.UserId!.Value;
+            using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadlineCts.CancelAfter(TimeSpan.FromSeconds(65));
+
             var reply = await ExecuteChatWithAiInternalAsync(
                 uid,
                 req,
                 isHouseHuntingRoute: string.Equals(req.AssistantDomain, "HouseHunting", StringComparison.OrdinalIgnoreCase),
                 async statusMsg => await WriteSseAsync("status", new { message = statusMsg }),
-                ct);
+                deadlineCts.Token);
 
-            // Stream words over SSE in crisp word-boundary tokens for ChatGPT word-by-word rendering
+            // Emit chunks immediately without artificial per-word Task.Delay thread/connection holding
             var wordMatches = System.Text.RegularExpressions.Regex.Matches(reply.ReplyMarkdown ?? string.Empty, @"\S+\s*");
             int idx = 0;
             while (idx < wordMatches.Count && !ct.IsCancellationRequested)
             {
-                int take = wordMatches.Count > 240 ? 2 : 1;
+                const int chunkWords = 8;
                 var sbChunk = new System.Text.StringBuilder();
-                for (int k = 0; k < take && idx < wordMatches.Count; k++, idx++)
+                for (int k = 0; k < chunkWords && idx < wordMatches.Count; k++, idx++)
                 {
                     sbChunk.Append(wordMatches[idx].Value);
                 }
                 await WriteSseAsync("delta", new { token = sbChunk.ToString() });
-                await Task.Delay(20, ct);
             }
 
             await WriteSseAsync("complete", reply);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // Client disconnected cleanly
         }
+        catch (OperationCanceledException)
+        {
+            await WriteSseAsync("error", new { message = "The AI assistant timed out while gathering data. Please try a narrower request." });
+        }
         catch (Exception ex)
         {
-            await WriteSseAsync("error", new { message = ex.Message });
+            string safeMessage = ex is InvalidOperationException or UnauthorizedAccessException
+                ? ex.Message
+                : "The AI assistant encountered an error while processing your request. Please try again.";
+            await WriteSseAsync("error", new { message = safeMessage });
         }
     }
 

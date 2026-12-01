@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
-  Modal,
   Platform,
   ScrollView,
   StyleSheet,
@@ -13,18 +12,18 @@ import {
   View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { COLORS, formatNaira } from '../../theme/colors';
+import { COLORS, FLAT_GLOSS, formatNaira } from '../../theme/colors';
 import { NIGERIA_STATES } from '../../constants/nigeriaStates';
 import { mobileApiFetch } from '../../lib/api';
 import { MobileMarkdownStream } from '../../components/MobileMarkdownStream';
 import {
   StateSelectorDropdown,
-  TypingIndicatorRow,
   openExternalUrlSafely,
 } from '../../components/CommonUI';
 import { usePreferences } from '../../i18n/translations';
 import {
   AiInlineChartCard,
+  AppIcon,
   EmptyStateCard,
   FormField,
   ImageLightboxModal,
@@ -188,25 +187,79 @@ export const LandlordAiWorkspaceView: React.FC<{
     }
   };
 
+  if (threadModalOpen) {
+    return (
+      <View style={{ gap: 12 }}>
+        <View style={styles.headerBetween}>
+          <SecondaryButton
+            icon="arrow-left"
+            label="Back"
+            onPress={() => setThreadModalOpen(false)}
+          />
+          <PrimaryButton
+            icon="plus"
+            label="New Thread"
+            onPress={() => {
+              createNewThread();
+              setThreadModalOpen(false);
+            }}
+          />
+        </View>
+        <View style={styles.aiReplyCard}>
+          <Text style={[styles.heading, { fontSize: fs(17) }]}>Conversation Threads</Text>
+          <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
+            Select an existing AI thread or start a new portfolio conversation.
+          </Text>
+          <View style={{ gap: 8, marginTop: 8 }}>
+            {threads.map((th) => (
+              <TouchableOpacity
+                key={th.id}
+                onPress={() => {
+                  setActiveThreadId(th.id);
+                  setThreadModalOpen(false);
+                }}
+                style={[
+                  styles.compCard,
+                  th.id === activeThreadId && { borderColor: COLORS.emerald, borderWidth: 1.5 },
+                ]}
+              >
+                <Text style={{ fontWeight: '800', fontSize: fs(14), color: COLORS.charcoal }}>
+                  {th.title}
+                </Text>
+                <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
+                  {th.turns.length} message{th.turns.length === 1 ? '' : 's'}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        </View>
+      </View>
+    );
+  }
+
   return (
     <View style={{ gap: 14 }}>
       {/* Header & Thread Switcher */}
       <View style={styles.headerBetween}>
-        <View style={{ flex: 1 }}>
-          <Text style={[styles.heading, { fontSize: fs(19) }]}>🤖 Landlord AI Assistant</Text>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <AppIcon name="cpu" size={18} color={COLORS.forest} />
+            <Text style={[styles.heading, { fontSize: fs(18) }]}>Landlord AI Assistant</Text>
+          </View>
           <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
-            Authorised portfolio answers &amp; anonymised peer benchmarks
+            Portfolio analytics, tenant bills, repairs &amp; peer benchmarks
           </Text>
         </View>
         <SecondaryButton
-          label={`🗂️ Threads (${threads.length})`}
+          icon="layers"
+          label={`Threads (${threads.length})`}
           onPress={() => setThreadModalOpen(true)}
         />
       </View>
 
       {/* Response Style (Brief/Simple vs Detailed) + Include Charts Toggle */}
       <View style={styles.controlsCard}>
-        <View style={{ flexDirection: 'row', gap: 8 }}>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
           <TouchableOpacity
             onPress={() => setResponseStyle('simple')}
             style={[
@@ -214,7 +267,7 @@ export const LandlordAiWorkspaceView: React.FC<{
               responseStyle === 'simple' && styles.styleChipActive,
             ]}
           >
-            <Text style={styles.styleChipText}>⚡ Brief / Simple</Text>
+            <Text style={styles.styleChipText}>Brief / Simple</Text>
           </TouchableOpacity>
           <TouchableOpacity
             onPress={() => setResponseStyle('analysis')}
@@ -223,13 +276,13 @@ export const LandlordAiWorkspaceView: React.FC<{
               responseStyle === 'analysis' && styles.styleChipActive,
             ]}
           >
-            <Text style={styles.styleChipText}>📑 Detailed Analysis</Text>
+            <Text style={styles.styleChipText}>Detailed Analysis</Text>
           </TouchableOpacity>
         </View>
 
         <View style={styles.headerBetween}>
-          <Text style={{ fontSize: fs(13), fontWeight: '700', color: COLORS.charcoal }}>
-            📊 Include Inline Donut &amp; Bar Charts
+          <Text style={{ flex: 1, fontSize: fs(13), fontWeight: '700', color: COLORS.charcoal }}>
+            Include Inline Donut &amp; Bar Charts
           </Text>
           <Switch
             value={includeCharts}
@@ -239,13 +292,13 @@ export const LandlordAiWorkspaceView: React.FC<{
         </View>
       </View>
 
-      {/* Quick Portfolio & Anonymised Peer Benchmarking Prompts */}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+      {/* Quick Portfolio, Tenant Bills, Repairs & Benchmark Prompts */}
+      <View style={{ gap: 6, width: '100%' }}>
         {[
+          'How much bills have my tenants paid in the last 6 months?',
+          'Analyse my repairs and total repair costs',
           'Which apartments are vacant?',
           'Who owes rent?',
-          'Which agreements expire in the next 60 days?',
-          'How much rent have I collected?',
           'Compare my occupancy, rent & service charges with peer landlords',
         ].map((q) => (
           <TouchableOpacity
@@ -253,24 +306,24 @@ export const LandlordAiWorkspaceView: React.FC<{
             onPress={() => askPortfolioAi(q)}
             style={styles.promptPill}
           >
-            <Text style={{ fontSize: fs(12), fontWeight: '700', color: COLORS.forest }}>
+            <Text style={{ flex: 1, flexShrink: 1, fontSize: fs(12), fontWeight: '600', color: COLORS.forest }}>
               {q}
             </Text>
           </TouchableOpacity>
         ))}
-      </ScrollView>
+      </View>
 
       {error ? (
         <View style={styles.errCard}>
           <Text style={{ color: '#9F2D2D', fontWeight: '700', fontSize: fs(12.5) }}>
-            ⚠ {error}
+            {error}
           </Text>
         </View>
       ) : null}
 
       {/* Conversation Turns */}
       {(activeThread?.turns || []).map((turn) => (
-        <View key={turn.id} style={{ gap: 8 }}>
+        <View key={turn.id} style={{ gap: 8, width: '100%' }}>
           <View style={styles.userPromptBubble}>
             <Text style={{ color: COLORS.white, fontWeight: '700', fontSize: fs(13.5) }}>
               {turn.question}
@@ -279,12 +332,12 @@ export const LandlordAiWorkspaceView: React.FC<{
 
           <View style={styles.aiReplyCard}>
             <View style={styles.headerBetween}>
-              <StatusBadge label="Portfolio Intelligence" tone="success" icon="🤖" />
+              <StatusBadge label="Portfolio Intelligence" tone="success" icon="cpu" />
               <ReadAloudButton speechText={turn.reply} />
             </View>
             <MobileMarkdownStream
               content={turn.reply}
-              animate={turn.id === latestTurnId}
+              animate={false}
             />
 
             {/* Inline Donut / Bar Charts */}
@@ -313,20 +366,35 @@ export const LandlordAiWorkspaceView: React.FC<{
               </View>
             ) : null}
 
-            {/* Follow-Up Prompts */}
+            {/* Follow-Up Prompts — Full-Width Wrapping Cards (Never Clipped) */}
             {(turn.followUpPrompts || []).length > 0 ? (
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
-                {(turn.followUpPrompts || []).map((fp, idx) => (
-                  <TouchableOpacity
-                    key={idx}
-                    onPress={() => askPortfolioAi(fp)}
-                    style={styles.followUpChip}
-                  >
-                    <Text style={{ fontSize: fs(11.5), fontWeight: '700', color: COLORS.deepGreen }}>
-                      ↳ {fp}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
+              <View style={{ gap: 6, marginTop: 6, width: '100%', alignSelf: 'stretch' }}>
+                {(turn.followUpPrompts || []).map((rawFp, idx) => {
+                  const fp = String(rawFp || '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').trim();
+                  return (
+                    <TouchableOpacity
+                      key={idx}
+                      onPress={() => askPortfolioAi(fp)}
+                      style={styles.followUpChip}
+                    >
+                      <Text style={{ fontSize: fs(11.5), fontWeight: '800', color: COLORS.deepGreen }}>
+                        ↳
+                      </Text>
+                      <Text
+                        style={{
+                          flex: 1,
+                          flexShrink: 1,
+                          fontSize: fs(11.5),
+                          lineHeight: fs(16.5),
+                          fontWeight: '700',
+                          color: COLORS.deepGreen,
+                        }}
+                      >
+                        {fp}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
               </View>
             ) : null}
           </View>
@@ -342,16 +410,6 @@ export const LandlordAiWorkspaceView: React.FC<{
         </View>
       ) : null}
 
-      <TypingIndicatorRow
-        customLabel={
-          loading
-            ? 'Landlord AI Assistant is typing…'
-            : userTyping
-              ? 'Typing… · Press Enter to ask'
-              : undefined
-        }
-      />
-
       {/* Composer */}
       <View style={styles.composerRow}>
         <TextInput
@@ -359,13 +417,6 @@ export const LandlordAiWorkspaceView: React.FC<{
           onChangeText={(txt) => {
             promptRef.current = txt;
             setPrompt(txt);
-            if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
-            if (txt.trim()) {
-              setUserTyping(true);
-              typingTimerRef.current = setTimeout(() => setUserTyping(false), 2600);
-            } else {
-              setUserTyping(false);
-            }
           }}
           returnKeyType="send"
           blurOnSubmit={false}
@@ -382,9 +433,9 @@ export const LandlordAiWorkspaceView: React.FC<{
               void askPortfolioAi();
             }
           }}
-          placeholder="Ask about vacant flats, arrears, renewals, or peer benchmarks…"
+          placeholder="Ask about bills paid, repair costs, arrears, or vacancies…"
           placeholderTextColor={COLORS.mutedText}
-          style={[styles.composerInput, { fontSize: fs(14) }]}
+          style={[styles.composerInput, { fontSize: fs(13.5) }]}
         />
         <TouchableOpacity
           onPress={() => askPortfolioAi()}
@@ -394,43 +445,6 @@ export const LandlordAiWorkspaceView: React.FC<{
           <Text style={{ color: COLORS.white, fontWeight: '800', fontSize: fs(13.5) }}>Ask</Text>
         </TouchableOpacity>
       </View>
-
-      {/* Multi-Thread Modal */}
-      <Modal
-        visible={threadModalOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setThreadModalOpen(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.headerBetween}>
-              <Text style={[styles.heading, { fontSize: fs(17) }]}>Conversation Threads</Text>
-              <PrimaryButton label="＋ New" onPress={createNewThread} />
-            </View>
-            <ScrollView style={{ maxHeight: 340, marginTop: 10 }} contentContainerStyle={{ gap: 8 }}>
-              {threads.map((th) => (
-                <TouchableOpacity
-                  key={th.id}
-                  onPress={() => {
-                    setActiveThreadId(th.id);
-                    setThreadModalOpen(false);
-                  }}
-                  style={[
-                    styles.compCard,
-                    th.id === activeThreadId && { borderColor: COLORS.emerald, borderWidth: 2 },
-                  ]}
-                >
-                  <Text style={{ fontWeight: '800', fontSize: fs(14) }}>{th.title}</Text>
-                  <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
-                    {th.turns.length} message{th.turns.length === 1 ? '' : 's'}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
     </View>
   );
 };
@@ -567,6 +581,70 @@ export const TenantAiHouseHuntingView: React.FC<{
     }
   };
 
+  if (lightboxOpen) {
+    return (
+      <ImageLightboxModal
+        visible
+        images={lightboxImgs}
+        onClose={() => setLightboxOpen(false)}
+      />
+    );
+  }
+
+  if (threadModalOpen) {
+    return (
+      <View style={{ gap: 12 }}>
+        <View style={styles.headerBetween}>
+          <SecondaryButton
+            icon="arrow-left"
+            label="Back"
+            onPress={() => setThreadModalOpen(false)}
+          />
+          <PrimaryButton
+            icon="plus"
+            label="New Search"
+            onPress={async () => {
+              const tNew: AiThread = {
+                id: `hh-th-${Date.now()}`,
+                title: `Search ${threads.length + 1}`,
+                turns: [],
+                updatedAt: new Date().toISOString(),
+              };
+              await saveThreads([tNew, ...threads]);
+              setActiveThreadId(tNew.id);
+              setThreadModalOpen(false);
+            }}
+          />
+        </View>
+        <View style={styles.aiReplyCard}>
+          <Text style={[styles.heading, { fontSize: fs(17) }]}>Saved Search Threads</Text>
+          <View style={{ gap: 8, marginTop: 8 }}>
+            {threads.map((th) => (
+              <TouchableOpacity
+                key={th.id}
+                onPress={() => {
+                  setActiveThreadId(th.id);
+                  setThreadModalOpen(false);
+                }}
+                style={[
+                  styles.compCard,
+                  th.id === activeThreadId && { borderColor: COLORS.emerald, borderWidth: 1.5 },
+                ]}
+              >
+                <Text style={{ fontWeight: '800', fontSize: fs(14), color: COLORS.charcoal }}>
+                  {th.title}
+                </Text>
+                <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
+                  {th.turns.length} search turn{th.turns.length === 1 ? '' : 's'}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        </View>
+      </View>
+    );
+  }
+
   return (
     <View style={{ gap: 12 }}>
       {/* AI HEADER WITH NIGERIAN STATE SELECTOR (#1 of 2 Required Placements — BR-TNT-009) */}
@@ -650,7 +728,7 @@ export const TenantAiHouseHuntingView: React.FC<{
           <View style={styles.aiReplyCard}>
             <MobileMarkdownStream
               content={turn.reply}
-              animate={turn.id === latestTurnId}
+              animate={false}
             />
 
             {/* Matched Property Cards with Gallery Lightbox, Match %, Rent, Beds/Baths, Facilities & Source Link */}
@@ -724,15 +802,27 @@ export const TenantAiHouseHuntingView: React.FC<{
             })}
 
             {(turn.followUpPrompts || []).length > 0 ? (
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              <View style={{ gap: 6, width: '100%', alignSelf: 'stretch' }}>
                 {(turn.followUpPrompts || []).map((fp, i) => (
                   <TouchableOpacity
                     key={i}
                     onPress={() => runSearch(fp)}
                     style={styles.followUpChip}
                   >
-                    <Text style={{ fontSize: fs(11.5), fontWeight: '700', color: COLORS.deepGreen }}>
-                      ↳ {fp}
+                    <Text style={{ fontSize: fs(11.5), fontWeight: '800', color: COLORS.deepGreen }}>
+                      ↳
+                    </Text>
+                    <Text
+                      style={{
+                        flex: 1,
+                        flexShrink: 1,
+                        fontSize: fs(11.5),
+                        lineHeight: fs(16.5),
+                        fontWeight: '700',
+                        color: COLORS.deepGreen,
+                      }}
+                    >
+                      {fp}
                     </Text>
                   </TouchableOpacity>
                 ))}
@@ -750,16 +840,6 @@ export const TenantAiHouseHuntingView: React.FC<{
           </Text>
         </View>
       ) : null}
-
-      <TypingIndicatorRow
-        customLabel={
-          searching
-            ? 'AI House-Hunting Assistant is typing…'
-            : userTyping
-              ? 'Typing… · Press Enter to search'
-              : undefined
-        }
-      />
 
       {/* SEARCH COMPOSER WITH NIGERIAN STATE SELECTOR (#2 of 2 Required Placements — BR-TNT-009) */}
       <View style={styles.composerCard}>
@@ -779,13 +859,6 @@ export const TenantAiHouseHuntingView: React.FC<{
             onChangeText={(txt) => {
               queryRef.current = txt;
               setQuery(txt);
-              if (hhTypingTimerRef.current) clearTimeout(hhTypingTimerRef.current);
-              if (txt.trim()) {
-                setUserTyping(true);
-                hhTypingTimerRef.current = setTimeout(() => setUserTyping(false), 2600);
-              } else {
-                setUserTyping(false);
-              }
             }}
             returnKeyType="send"
             blurOnSubmit={false}
@@ -817,62 +890,6 @@ export const TenantAiHouseHuntingView: React.FC<{
           </TouchableOpacity>
         </View>
       </View>
-
-      {/* Multi-Thread Switcher Modal */}
-      <Modal
-        visible={threadModalOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setThreadModalOpen(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.headerBetween}>
-              <Text style={[styles.heading, { fontSize: fs(17) }]}>Saved Search Threads</Text>
-              <PrimaryButton
-                label="＋ New Search"
-                onPress={async () => {
-                  const tNew: AiThread = {
-                    id: `hh-th-${Date.now()}`,
-                    title: `Search ${threads.length + 1}`,
-                    turns: [],
-                    updatedAt: new Date().toISOString(),
-                  };
-                  await saveThreads([tNew, ...threads]);
-                  setActiveThreadId(tNew.id);
-                  setThreadModalOpen(false);
-                }}
-              />
-            </View>
-            <ScrollView style={{ maxHeight: 320, marginTop: 10 }} contentContainerStyle={{ gap: 8 }}>
-              {threads.map((th) => (
-                <TouchableOpacity
-                  key={th.id}
-                  onPress={() => {
-                    setActiveThreadId(th.id);
-                    setThreadModalOpen(false);
-                  }}
-                  style={[
-                    styles.compCard,
-                    th.id === activeThreadId && { borderColor: COLORS.emerald, borderWidth: 2 },
-                  ]}
-                >
-                  <Text style={{ fontWeight: '800', fontSize: fs(14) }}>{th.title}</Text>
-                  <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
-                    {th.turns.length} search turn{th.turns.length === 1 ? '' : 's'}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
-      <ImageLightboxModal
-        visible={lightboxOpen}
-        images={lightboxImgs}
-        onClose={() => setLightboxOpen(false)}
-      />
     </View>
   );
 };
@@ -920,7 +937,7 @@ export const TenantDirectoryAndFairRentView: React.FC<{
       if (minBeds.trim()) params.set('minBedrooms', minBeds.trim());
       if (maxRent.trim()) params.set('maxRent', maxRent.trim());
       const qs = params.toString() ? `?${params.toString()}` : '';
-      const res = await mobileApiFetch<any>(`/listings${qs}`);
+      const res = await mobileApiFetch<any>(`/listings${qs}`, { skipAuth: true });
       setListings(Array.isArray(res?.items) ? res.items : []);
     } finally {
       setLoadingDir(false);
@@ -956,6 +973,7 @@ export const TenantDirectoryAndFairRentView: React.FC<{
     try {
       const res = await mobileApiFetch<any>('/valuations/evaluate', {
         method: 'POST',
+        skipAuth: true,
         body: {
           state: frState,
           cityOrLga: frLga.trim() || frState,
@@ -983,6 +1001,16 @@ export const TenantDirectoryAndFairRentView: React.FC<{
     if (cls === 'InsufficientData') return 'Insufficient Data';
     return cls || 'Insufficient Data';
   };
+
+  if (lightboxOpen) {
+    return (
+      <ImageLightboxModal
+        visible
+        images={lightboxImgs}
+        onClose={() => setLightboxOpen(false)}
+      />
+    );
+  }
 
   return (
     <View style={{ gap: 14 }}>
@@ -1220,12 +1248,6 @@ export const TenantDirectoryAndFairRentView: React.FC<{
           ) : null}
         </View>
       )}
-
-      <ImageLightboxModal
-        visible={lightboxOpen}
-        images={lightboxImgs}
-        onClose={() => setLightboxOpen(false)}
-      />
     </View>
   );
 };
@@ -1248,26 +1270,21 @@ const styles = StyleSheet.create({
     letterSpacing: 0.4,
   },
   controlsCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 20,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
     padding: 14,
     gap: 10,
+    ...FLAT_GLOSS.card,
   },
   styleChip: {
     flex: 1,
-    minHeight: 46,
-    borderRadius: 14,
-    backgroundColor: COLORS.warmIvory,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
+    minHeight: 44,
     alignItems: 'center',
     justifyContent: 'center',
+    ...FLAT_GLOSS.subCard,
+    borderRadius: 12,
   },
   styleChipActive: {
-    backgroundColor: COLORS.lightMint,
-    borderColor: COLORS.emerald,
+    ...FLAT_GLOSS.pillActive,
+    borderRadius: 12,
   },
   styleChipText: {
     fontSize: 13,
@@ -1275,63 +1292,56 @@ const styles = StyleSheet.create({
     color: COLORS.forest,
   },
   promptPill: {
-    minHeight: 42,
-    paddingHorizontal: 13,
-    paddingVertical: 9,
-    borderRadius: 999,
-    backgroundColor: COLORS.white,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
-    justifyContent: 'center',
+    width: '100%',
+    maxWidth: '100%',
+    minHeight: 38,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    ...FLAT_GLOSS.pill,
   },
   errCard: {
     backgroundColor: COLORS.errorBg,
-    borderRadius: 16,
-    borderWidth: 1.5,
+    borderRadius: 14,
+    borderWidth: 1,
     borderColor: COLORS.error,
     padding: 12,
   },
   userPromptBubble: {
     alignSelf: 'flex-end',
     maxWidth: '86%',
-    backgroundColor: COLORS.forest,
-    borderRadius: 18,
     paddingHorizontal: 14,
     paddingVertical: 10,
+    ...FLAT_GLOSS.darkHero,
+    borderRadius: 16,
   },
   aiReplyCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 20,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
     padding: 14,
     gap: 8,
+    ...FLAT_GLOSS.card,
   },
   compCard: {
-    backgroundColor: COLORS.warmIvory,
-    borderRadius: 14,
     padding: 12,
-    borderWidth: 1,
-    borderColor: COLORS.border,
     gap: 3,
+    ...FLAT_GLOSS.subCard,
   },
   followUpChip: {
+    width: '100%',
+    maxWidth: '100%',
     minHeight: 38,
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 6,
     paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderRadius: 12,
-    backgroundColor: COLORS.softMint,
-    borderWidth: 1,
-    borderColor: COLORS.lightMint,
-    justifyContent: 'center',
+    paddingVertical: 8,
+    ...FLAT_GLOSS.pillActive,
+    borderRadius: 6,
   },
   composerCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 20,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
     padding: 12,
     gap: 8,
+    ...FLAT_GLOSS.card,
   },
   composerRow: {
     flexDirection: 'row',
@@ -1341,51 +1351,43 @@ const styles = StyleSheet.create({
   composerInput: {
     flex: 1,
     minWidth: 0,
-    minHeight: 48,
-    backgroundColor: COLORS.white,
-    borderRadius: 14,
-    borderWidth: 1.5,
-    borderColor: COLORS.inputBorder,
+    minHeight: 46,
     paddingHorizontal: 13,
     color: COLORS.charcoal,
+    ...FLAT_GLOSS.input,
   },
   askBtn: {
-    minHeight: 48,
+    minHeight: 46,
     flexShrink: 0,
     paddingHorizontal: 16,
-    borderRadius: 14,
-    backgroundColor: COLORS.emerald,
     alignItems: 'center',
     justifyContent: 'center',
+    ...FLAT_GLOSS.primaryButton,
   },
   aiHeaderCard: {
-    backgroundColor: COLORS.forest,
-    borderRadius: 22,
     padding: 15,
     gap: 10,
+    ...FLAT_GLOSS.darkHero,
   },
   creditBadgeBtn: {
-    minHeight: 40,
+    minHeight: 38,
     paddingHorizontal: 12,
-    borderRadius: 12,
-    backgroundColor: COLORS.lightMint,
     justifyContent: 'center',
+    ...FLAT_GLOSS.pillActive,
+    borderRadius: 10,
   },
   threadPillLight: {
-    minHeight: 40,
+    minHeight: 38,
     paddingHorizontal: 12,
-    borderRadius: 12,
-    backgroundColor: COLORS.deepGreen,
     justifyContent: 'center',
+    ...FLAT_GLOSS.darkHeaderPill,
+    borderRadius: 10,
   },
   matchCard: {
-    backgroundColor: COLORS.warmIvory,
-    borderRadius: 18,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
     padding: 13,
     gap: 7,
     marginTop: 4,
+    ...FLAT_GLOSS.subCard,
   },
   matchImg: {
     width: '100%',

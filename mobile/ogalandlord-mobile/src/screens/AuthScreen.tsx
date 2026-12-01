@@ -10,7 +10,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { COLORS } from '../theme/colors';
+import { COLORS, FLAT_GLOSS, useResponsiveLayout } from '../theme/colors';
 import {
   ACCESS_TOKEN_KEY,
   ACTIVE_ORG_ID_KEY,
@@ -26,6 +26,7 @@ import {
 import { setSecureItem } from '../lib/storage';
 import { LANGUAGE_OPTIONS, usePreferences } from '../i18n/translations';
 import {
+  AppIcon,
   FormField,
   LanguageAndAccessibilityModal,
   OgaHouseLogo,
@@ -34,20 +35,29 @@ import {
   SecondaryButton,
   StepProgressHeader,
 } from '../design-system/DesignSystem';
+import { registerForPushNotificationsAsync } from '../lib/pushNotifications';
 
 type AuthMode = 'login' | 'register' | 'forgot' | 'reset';
 type RegisterStep = 'details' | 'otp' | 'password';
 type RegisterRole = 'OrganisationOwner' | 'Tenant' | 'ProspectiveTenant';
 
 export const AuthScreen: React.FC<{
+  initialMode?: 'login' | 'register';
+  initialRole?: RegisterRole;
+  onBackToLanding?: () => void;
   onAuthenticated: (
     accessToken: string,
     user: MobileUserSummary,
     activeOrgId: string | null
   ) => void;
-}> = ({ onAuthenticated }) => {
+}> = ({
+  initialMode = 'login',
+  initialRole = 'OrganisationOwner',
+  onBackToLanding,
+  onAuthenticated,
+}) => {
   const { language, textScale, fs, t } = usePreferences();
-  const [mode, setMode] = useState<AuthMode>('login');
+  const [mode, setMode] = useState<AuthMode>(initialMode);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
@@ -72,7 +82,7 @@ export const AuthScreen: React.FC<{
 
   // 3-Step Registration State (BR-SHD-002)
   const [regStep, setRegStep] = useState<RegisterStep>('details');
-  const [regRole, setRegRole] = useState<RegisterRole>('OrganisationOwner');
+  const [regRole, setRegRole] = useState<RegisterRole>(initialRole);
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [regEmail, setRegEmail] = useState('');
@@ -107,16 +117,21 @@ export const AuthScreen: React.FC<{
 
     const platformName =
       Platform.OS === 'ios' ? 'ios' : Platform.OS === 'android' ? 'android' : 'web';
-    mobileApiFetch('/devices', {
-      method: 'POST',
-      body: {
-        deviceIdentifier: `ogl-${platformName}-${user.id.slice(0, 8)}`,
-        deviceName: Platform.OS === 'ios' ? 'OgaLandLord iOS' : 'OgaLandLord Android',
-        platform: platformName,
-        appVersion: '2.0.0',
-        pushToken: `ExponentPushToken[ogl-${platformName}]`,
-      },
-    }).catch(() => {});
+    // Register the real Expo push token (null on simulators/web or if the user declines permission).
+    registerForPushNotificationsAsync()
+      .then((pushToken) =>
+        mobileApiFetch('/devices', {
+          method: 'POST',
+          body: {
+            deviceIdentifier: `ogl-${platformName}-${user.id.slice(0, 8)}`,
+            deviceName: Platform.OS === 'ios' ? 'OgaLandLord iOS' : 'OgaLandLord Android',
+            platform: platformName,
+            appVersion: '2.0.0',
+            pushToken: pushToken ?? undefined,
+          },
+        })
+      )
+      .catch(() => {});
 
     onAuthenticated(accessToken, user, firstOrgId);
   };
@@ -317,6 +332,19 @@ export const AuthScreen: React.FC<{
 
   const activeLangObj = LANGUAGE_OPTIONS.find((l) => l.code === language) || LANGUAGE_OPTIONS[0];
 
+  if (langModalOpen) {
+    return (
+      <SafeAreaView style={styles.safeRoot}>
+        <ScrollView contentContainerStyle={{ padding: 14, paddingBottom: 32 }}>
+          <LanguageAndAccessibilityModal
+            visible
+            onClose={() => setLangModalOpen(false)}
+          />
+        </ScrollView>
+      </SafeAreaView>
+    );
+  }
+
   return (
     <SafeAreaView style={styles.safeRoot}>
       <KeyboardAvoidingView
@@ -331,10 +359,25 @@ export const AuthScreen: React.FC<{
           <View style={styles.heroHeader}>
             <View style={styles.heroTopRow}>
               <View style={styles.brandGroup}>
-                <OgaHouseLogo size={42} />
-                <View>
-                  <Text style={[styles.brandName, { fontSize: fs(18) }]}>OgaLandLord®</Text>
-                  <Text style={[styles.brandTagline, { fontSize: fs(11.5) }]}>
+                {onBackToLanding ? (
+                  <TouchableOpacity
+                    accessibilityRole="button"
+                    accessibilityLabel="Back to landing screen"
+                    onPress={onBackToLanding}
+                    style={styles.langPillBtn}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                      <AppIcon name="arrow-left" size={14} color={COLORS.lightMint} />
+                      <Text style={[styles.langPillText, { fontSize: fs(11.5) }]}>Home</Text>
+                    </View>
+                  </TouchableOpacity>
+                ) : null}
+                <OgaHouseLogo size={38} />
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={[styles.brandName, { fontSize: fs(17) }]} numberOfLines={1}>
+                    OgaLandLord®
+                  </Text>
+                  <Text style={[styles.brandTagline, { fontSize: fs(11) }]} numberOfLines={1}>
                     Trusted Property &amp; Tenancy App
                   </Text>
                 </View>
@@ -347,9 +390,13 @@ export const AuthScreen: React.FC<{
                 onPress={() => setLangModalOpen(true)}
                 style={styles.langPillBtn}
               >
-                <Text style={[styles.langPillText, { fontSize: fs(12) }]}>
-                  🌐 {activeLangObj.shortCode} {textScale === 'large' ? '· Aa+' : ''} ▾
-                </Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                  <AppIcon name="globe" size={14} color={COLORS.white} />
+                  <Text style={[styles.langPillText, { fontSize: fs(12) }]}>
+                    {activeLangObj.shortCode} {textScale === 'large' ? '· Aa+' : ''}
+                  </Text>
+                  <AppIcon name="chevron-down" size={13} color={COLORS.lightMint} />
+                </View>
               </TouchableOpacity>
             </View>
 
@@ -504,7 +551,7 @@ export const AuthScreen: React.FC<{
                   style={styles.inviteHelperCard}
                 >
                   <View style={styles.inviteIconBox}>
-                    <Text style={{ fontSize: 22 }}>🔑</Text>
+                    <OgaHouseLogo size={28} />
                   </View>
                   <View style={{ flex: 1 }}>
                     <Text style={[styles.inviteHelperTitle, { fontSize: fs(13.5) }]}>
@@ -522,16 +569,18 @@ export const AuthScreen: React.FC<{
                     <Text style={[styles.sandboxTitle, { fontSize: fs(11.5) }]}>
                       SANDBOX DEVELOPMENT QUICK-LOGIN (HIDDEN IN LIVE MODE)
                     </Text>
-                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
                       <SecondaryButton
-                        label="🏢 Landlord Demo"
+                        icon="layers"
+                        label="Landlord Demo"
                         onPress={() => handleSignIn('abiola.sheikh+2@gmail.com', 'password')}
-                        style={{ flex: 1 }}
+                        style={{ flex: 1, minWidth: 130 }}
                       />
                       <SecondaryButton
-                        label="👔 Manager Demo"
+                        icon="user-check"
+                        label="Manager Demo"
                         onPress={() => handleSignIn('abiola.sheikh+3@gmail.com', 'password')}
-                        style={{ flex: 1 }}
+                        style={{ flex: 1, minWidth: 130 }}
                       />
                     </View>
                   </View>
@@ -585,19 +634,19 @@ export const AuthScreen: React.FC<{
                       {[
                         {
                           role: 'OrganisationOwner' as RegisterRole,
-                          icon: '🏢',
+                          icon: 'layers',
                           title: t('roleLandlordTitle'),
                           sub: t('roleLandlordSub'),
                         },
                         {
                           role: 'Tenant' as RegisterRole,
-                          icon: '🏠',
+                          icon: 'home',
                           title: t('roleTenantTitle'),
                           sub: t('roleTenantSub'),
                         },
                         {
                           role: 'ProspectiveTenant' as RegisterRole,
-                          icon: '🔎',
+                          icon: 'search',
                           title: t('roleSeekerTitle'),
                           sub: t('roleSeekerSub'),
                         },
@@ -619,9 +668,9 @@ export const AuthScreen: React.FC<{
                                 { backgroundColor: selected ? COLORS.lightMint : COLORS.warmIvory },
                               ]}
                             >
-                              <Text style={{ fontSize: 24 }}>{card.icon}</Text>
+                              <AppIcon name={card.icon} size={20} color={COLORS.forest} />
                             </View>
-                            <View style={{ flex: 1 }}>
+                            <View style={{ flex: 1, minWidth: 0 }}>
                               <Text style={[styles.roleCardTitle, { fontSize: fs(14) }]}>
                                 {card.title}
                               </Text>
@@ -636,9 +685,7 @@ export const AuthScreen: React.FC<{
                               ]}
                             >
                               {selected ? (
-                                <Text style={{ color: COLORS.white, fontWeight: '800', fontSize: 12 }}>
-                                  ✓
-                                </Text>
+                                <AppIcon name="check" size={13} color={COLORS.white} />
                               ) : null}
                             </View>
                           </TouchableOpacity>
@@ -854,11 +901,6 @@ export const AuthScreen: React.FC<{
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
-
-      <LanguageAndAccessibilityModal
-        visible={langModalOpen}
-        onClose={() => setLangModalOpen(false)}
-      />
     </SafeAreaView>
   );
 };
@@ -897,14 +939,11 @@ const styles = StyleSheet.create({
     marginTop: 1,
   },
   langPillBtn: {
-    minHeight: 44,
+    minHeight: 42,
     paddingHorizontal: 12,
     paddingVertical: 8,
-    borderRadius: 13,
-    backgroundColor: COLORS.deepGreen,
-    borderWidth: 1,
-    borderColor: 'rgba(217,242,228,0.24)',
     justifyContent: 'center',
+    ...FLAT_GLOSS.darkHeaderPill,
   },
   langPillText: {
     color: COLORS.lightMint,
@@ -912,20 +951,23 @@ const styles = StyleSheet.create({
   },
   modeSegment: {
     flexDirection: 'row',
-    backgroundColor: COLORS.deepGreen,
+    backgroundColor: '#0A4B35',
+    borderWidth: 1,
+    borderColor: 'rgba(167,243,208,0.28)',
     padding: 4,
-    borderRadius: 16,
+    borderRadius: 14,
     gap: 6,
   },
   modeTab: {
     flex: 1,
-    minHeight: 46,
-    borderRadius: 13,
+    minHeight: 44,
+    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
   modeTabActive: {
-    backgroundColor: COLORS.white,
+    ...FLAT_GLOSS.secondaryButton,
+    borderRadius: 10,
   },
   modeTabText: {
     color: COLORS.lightMint,
@@ -1008,20 +1050,19 @@ const styles = StyleSheet.create({
     color: COLORS.deepGreen,
   },
   inviteHelperCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 18,
     padding: 14,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
+    ...FLAT_GLOSS.card,
   },
   inviteIconBox: {
-    width: 46,
-    height: 46,
-    borderRadius: 14,
+    width: 44,
+    height: 44,
+    borderRadius: 12,
     backgroundColor: COLORS.warningBg,
+    borderWidth: 1,
+    borderColor: '#F6D58E',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1034,11 +1075,8 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   sandboxBox: {
-    backgroundColor: '#EDF4F0',
-    borderRadius: 16,
     padding: 12,
-    borderWidth: 1,
-    borderColor: COLORS.border,
+    ...FLAT_GLOSS.subCard,
   },
   sandboxTitle: {
     fontWeight: '800',
@@ -1046,29 +1084,22 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   devInput: {
-    minHeight: 46,
-    backgroundColor: COLORS.white,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: COLORS.inputBorder,
+    minHeight: 44,
     paddingHorizontal: 10,
     fontSize: 12,
+    ...FLAT_GLOSS.input,
   },
   roleCard: {
-    minHeight: 74,
-    backgroundColor: COLORS.white,
-    borderRadius: 18,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
+    minHeight: 72,
     padding: 13,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
+    ...FLAT_GLOSS.card,
   },
   roleCardActive: {
     borderColor: COLORS.emerald,
-    borderWidth: 2,
-    backgroundColor: '#F2FBF6',
+    backgroundColor: '#EBF8F1',
   },
   roleIconWrap: {
     width: 48,

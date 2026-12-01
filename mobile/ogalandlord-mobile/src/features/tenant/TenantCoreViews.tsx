@@ -10,7 +10,7 @@ import {
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
-import { COLORS, formatNaira, formatShortDate } from '../../theme/colors';
+import { COLORS, FLAT_GLOSS, formatNaira, formatShortDate } from '../../theme/colors';
 import { MAINTENANCE_CATEGORY_CARDS } from '../../constants/domainCatalogs';
 import {
   appendMobileFileToFormData,
@@ -35,6 +35,7 @@ import {
   StatusBadge,
   StepProgressHeader,
 } from '../../design-system/DesignSystem';
+import { hideRepairCost, isRepairCostOnlyUpdate } from '../../lib/tenantPrivacy';
 
 /**
  * 1. GUIDED INVITATION ACTIVATION VIEW (BR-TNT-002)
@@ -798,6 +799,16 @@ export const TenantHelpAndRepairsView: React.FC<{
     (m) => !activeTenancy || m.tenancyId === activeTenancy.id
   );
 
+  if (lightboxOpen) {
+    return (
+      <ImageLightboxModal
+        visible
+        images={lightboxImgs}
+        onClose={() => setLightboxOpen(false)}
+      />
+    );
+  }
+
   return (
     <View style={{ gap: 14 }}>
       <View style={styles.headerBetween}>
@@ -950,24 +961,71 @@ export const TenantHelpAndRepairsView: React.FC<{
           ) : (
             scopedTickets.map((m) => {
               const photos: any[] = Array.isArray(m.photos) ? m.photos : [];
+              const isDone = m.status === 'Resolved' || m.status === 'TenantConfirmation';
+              const stepIdx = isDone
+                ? 3
+                : m.status === 'InProgress'
+                ? 2
+                : m.status === 'Assigned'
+                ? 1
+                : 0;
+              const progressSteps = ['Logged', 'Assigned', 'In Progress', 'Completed'];
+
               return (
                 <View key={m.id} style={styles.card}>
                   <View style={styles.headerBetween}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.microLabel}>#{m.ticketNumber} · {m.category}</Text>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={styles.microLabel}>
+                        #{m.ticketNumber} · {m.category} ·{' '}
+                        {m.initiatedBy === 'Landlord'
+                          ? '🏢 Initiated by Landlord'
+                          : '👤 Reported by You'}
+                      </Text>
                       <Text style={[styles.cardTitle, { fontSize: fs(15.5) }]}>{m.title}</Text>
                     </View>
                     <StatusBadge
-                      label={m.status}
-                      tone={
-                        m.status === 'TenantConfirmation'
-                          ? 'success'
-                          : m.status === 'Resolved'
-                            ? 'warning'
-                            : 'info'
+                      label={
+                        isDone
+                          ? 'Completed'
+                          : m.status === 'InProgress'
+                          ? 'In Progress'
+                          : m.status === 'Assigned'
+                          ? 'Assigned'
+                          : 'New'
                       }
+                      tone={isDone ? 'success' : m.status === 'InProgress' ? 'info' : 'warning'}
                     />
                   </View>
+
+                  {/* 4-Step Glossy Progress Bar */}
+                  <View style={{ flexDirection: 'row', gap: 6, marginVertical: 2 }}>
+                    {progressSteps.map((stepLbl, idx) => {
+                      const reached = idx <= stepIdx;
+                      return (
+                        <View key={stepLbl} style={{ flex: 1, gap: 3 }}>
+                          <View
+                            style={{
+                              height: 6,
+                              borderRadius: 999,
+                              backgroundColor: reached ? COLORS.emerald : '#D8DFDC',
+                            }}
+                          />
+                          <Text
+                            style={{
+                              fontSize: fs(9.5),
+                              fontWeight: '800',
+                              color: reached ? COLORS.deepGreen : COLORS.slate,
+                            }}
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                          >
+                            {stepLbl}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+
                   <Text style={{ fontSize: fs(13), color: COLORS.charcoal }}>{m.description}</Text>
 
                   {photos.length > 0 ? (
@@ -990,27 +1048,38 @@ export const TenantHelpAndRepairsView: React.FC<{
                   ) : null}
 
                   {m.assignedContractorOrStaffName ? (
-                    <Text style={{ fontSize: fs(12), fontWeight: '700', color: COLORS.deepGreen }}>
+                    <Text style={{ fontSize: fs(12), fontWeight: '800', color: COLORS.deepGreen }}>
                       👷 Assigned Technician: {m.assignedContractorOrStaffName}
+                      {m.assignedContractorPhone ? ` (${m.assignedContractorPhone})` : ''}
                     </Text>
                   ) : null}
 
-                  {m.status === 'Resolved' ? (
-                    <View style={{ gap: 8, marginTop: 4 }}>
-                      <Text style={{ fontSize: fs(12.5), fontWeight: '700', color: COLORS.charcoal }}>
-                        Management marked this fixed: "{m.resolutionNotes || 'Completed'}". Is it resolved?
+                  {isDone && m.resolutionNotes ? (
+                    <View
+                      style={{
+                        backgroundColor: '#ECFDF5',
+                        borderRadius: 12,
+                        borderWidth: 1,
+                        borderColor: '#6EE7B7',
+                        padding: 10,
+                      }}
+                    >
+                      <Text style={{ fontSize: fs(12), fontWeight: '800', color: COLORS.deepGreen }}>
+                        ✓ Completed: {hideRepairCost(m.resolutionNotes)}
                       </Text>
-                      <View style={{ flexDirection: 'row', gap: 8 }}>
-                        <PrimaryButton
-                          label="✓ Yes, Fixed!"
-                          onPress={() => handleConfirmOrReopen(m.id, true)}
-                          style={{ flex: 1 }}
-                        />
-                        <DangerButton
-                          label="Still Broken"
-                          onPress={() => handleConfirmOrReopen(m.id, false)}
-                        />
-                      </View>
+                    </View>
+                  ) : null}
+
+                  {Array.isArray(m.updates) && m.updates.length > 0 ? (
+                    <View style={{ borderTopWidth: 1, borderTopColor: '#EEF2EF', paddingTop: 8, gap: 4 }}>
+                      {m.updates
+                        .filter((up: any) => !isRepairCostOnlyUpdate(up.note))
+                        .slice(-3)
+                        .map((up: any) => (
+                        <Text key={up.id} style={{ fontSize: fs(11), color: COLORS.slate }}>
+                          • {hideRepairCost(up.note)}
+                        </Text>
+                      ))}
                     </View>
                   ) : null}
                 </View>
@@ -1054,12 +1123,6 @@ export const TenantHelpAndRepairsView: React.FC<{
           );
         })
       )}
-
-      <ImageLightboxModal
-        visible={lightboxOpen}
-        images={lightboxImgs}
-        onClose={() => setLightboxOpen(false)}
-      />
     </View>
   );
 };
@@ -1081,12 +1144,9 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   card: {
-    backgroundColor: COLORS.white,
-    borderRadius: 20,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
     padding: 15,
     gap: 10,
+    ...FLAT_GLOSS.card,
   },
   cardTitle: {
     fontWeight: '800',
@@ -1094,25 +1154,22 @@ const styles = StyleSheet.create({
   },
   noticeCard: {
     backgroundColor: COLORS.softMint,
-    borderRadius: 16,
-    borderWidth: 1.5,
+    borderRadius: 14,
+    borderWidth: 1,
     borderColor: COLORS.emerald,
     padding: 13,
   },
   errCard: {
     backgroundColor: COLORS.errorBg,
-    borderRadius: 16,
-    borderWidth: 1.5,
+    borderRadius: 14,
+    borderWidth: 1,
     borderColor: COLORS.error,
     padding: 13,
   },
   previewBox: {
-    backgroundColor: COLORS.warmIvory,
-    borderRadius: 16,
     padding: 14,
     gap: 3,
-    borderWidth: 1,
-    borderColor: COLORS.border,
+    ...FLAT_GLOSS.subCard,
   },
   consentCheckRow: {
     minHeight: 58,
@@ -1144,11 +1201,10 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   threeColBox: {
-    backgroundColor: COLORS.warmIvory,
-    borderRadius: 14,
     padding: 11,
     flexDirection: 'row',
     gap: 8,
+    ...FLAT_GLOSS.subCard,
   },
   microLabel: {
     fontSize: 10.5,

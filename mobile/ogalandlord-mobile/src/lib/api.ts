@@ -209,6 +209,20 @@ export async function clearStoredSession(): Promise<void> {
     removeSecureItem(PKCE_VERIFIER_KEY),
     removeSecureItem(ACTIVE_ORG_ID_KEY),
   ]);
+  try {
+    const allKeys = await AsyncStorage.getAllKeys();
+    const scopedKeys = allKeys.filter(
+      (k) =>
+        k.startsWith('ogl_cache_v2:') ||
+        k.startsWith('ogl_mobile_ai_threads_') ||
+        k.startsWith('ogl_mobile_pending_checkout')
+    );
+    if (scopedKeys.length > 0) {
+      await AsyncStorage.multiRemove(scopedKeys);
+    }
+  } catch {
+    // ignore cache cleanup error
+  }
 }
 
 /**
@@ -294,6 +308,22 @@ export async function mobileApiFetch<T = any>(
         timeoutMs
       );
     }
+  }
+
+  // Throttled (429): back off for the server-advised Retry-After (max 8 s, jittered) and
+  // retry idempotent reads up to twice. Writes surface the server's friendly message instead.
+  for (let attempt = 0; res.status === 429 && method === 'GET' && attempt < 2; attempt++) {
+    const header = Number(res.headers.get('Retry-After'));
+    const baseSeconds = Number.isFinite(header) && header > 0 ? header : 1 + attempt;
+    await new Promise<void>((resolve) =>
+      setTimeout(resolve, Math.min(baseSeconds, 8) * 1000 + Math.floor(Math.random() * 400))
+    );
+    const latestToken = options.skipAuth ? null : inMemoryAccessToken || token;
+    res = await fetchWithTimeout(
+      url,
+      { method, headers: buildHeaders(latestToken), body: serializedBody },
+      timeoutMs
+    );
   }
 
   const json = await res.json().catch(() => null);
@@ -461,40 +491,11 @@ export async function uploadMobileChatAttachments(
 /**
  * Strictly restricted to Landlord Annual Subscriptions & Tenant Pay-As-You-Go AI Credits!
  * Rent, service charges, caution deposits, legal/agency fees & utilities are NEVER processed on OgaLandLord.
+ * Direct checkout calls are deprecated in favour of MobilePaymentCheckoutScreen so every mobile checkout
+ * displays the confirmation screen + TEST PAYMENT MODE warning before launching hosted provider checkout.
  */
-export async function performMobilePlatformCheckout(input: {
-  purpose: 'LandlordSubscription' | 'TenantAiCredits';
-  amount: number;
-  provider?: 'Paystack' | 'Flutterwave';
-  organisationId?: string | null;
-  subscriptionPlanId?: string | null;
-  creditsQuantity?: number | null;
-}): Promise<{ redirectedToLiveGateway: boolean; reference: string }> {
-  const init = await mobileApiFetch<any>('/payments/checkout', {
-    method: 'POST',
-    body: {
-      purpose: input.purpose,
-      amount: input.amount,
-      provider: input.provider || 'Paystack',
-      organisationId: input.organisationId || undefined,
-      subscriptionPlanId: input.subscriptionPlanId || undefined,
-      creditsQuantity: input.creditsQuantity || undefined,
-    },
-  });
-
-  const session = init?.session || {};
-  const reference: string = session.paymentReference || session.reference;
-
-  if (session.isLiveMode && session.authorizationUrl) {
-    await Linking.openURL(session.authorizationUrl);
-    return { redirectedToLiveGateway: true, reference };
-  }
-
-  const qs = input.subscriptionPlanId
-    ? `?subscriptionPlanId=${encodeURIComponent(input.subscriptionPlanId)}`
-    : '';
-  await mobileApiFetch(`/payments/verify/${encodeURIComponent(reference)}${qs}`, {
-    method: 'POST',
-  });
-  return { redirectedToLiveGateway: false, reference };
+export async function performMobilePlatformCheckout(): Promise<never> {
+  throw new Error(
+    'Direct silent checkout is disabled. Use MobilePaymentCheckoutScreen for hosted Paystack / Flutterwave checkout.'
+  );
 }

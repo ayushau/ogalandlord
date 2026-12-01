@@ -22,7 +22,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { PublicNavbar } from '../components/PublicNavbar';
-import { PublicFooter, HERO_BUILDING_IMAGE } from '../components/PublicPageShell';
+import { PublicFooter } from '../components/PublicPageShell';
 import { BrandLogo } from '@shared-ui/BrandLogo';
 import { MobileAppStoreBadges } from '@shared-ui/MobileAppStoreBadges';
 import { ValuationBadge, ConfidenceBadge } from '@shared-ui/ValuationBadges';
@@ -31,6 +31,34 @@ import { apiFetch } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { useNigeriaLocations } from '../hooks/useNigeriaLocations';
 import { useRuntimeMode } from '../hooks/useRuntimeMode';
+
+// Distinct colour shade per landlord plan card (cycled in display order).
+const PLAN_SHADES = [
+  {
+    card: 'bg-[#F1FAF4] border-[#16845B]',
+    badge: 'bg-[#D9F2E4] text-[#0E6B47]',
+    accent: 'text-[#16845B]',
+    button: 'border-[#16845B] text-[#0E6B47] hover:bg-[#16845B] hover:text-white',
+  },
+  {
+    card: 'bg-[#EEF5FB] border-[#9CC3DF]',
+    badge: 'bg-[#D6E8F6] text-[#1D5F86]',
+    accent: 'text-[#1D5F86]',
+    button: 'border-[#1D5F86] text-[#1D5F86] hover:bg-[#1D5F86] hover:text-white',
+  },
+  {
+    card: 'bg-[#FDF6E9] border-[#E5C27F]',
+    badge: 'bg-[#F7E4BC] text-[#8A5A12]',
+    accent: 'text-[#8A5A12]',
+    button: 'border-[#8A5A12] text-[#8A5A12] hover:bg-[#8A5A12] hover:text-white',
+  },
+  {
+    card: 'bg-[#F4F1FB] border-[#C2B4E6]',
+    badge: 'bg-[#E5DDF7] text-[#5B3FA0]',
+    accent: 'text-[#5B3FA0]',
+    button: 'border-[#5B3FA0] text-[#5B3FA0] hover:bg-[#5B3FA0] hover:text-white',
+  },
+] as const;
 
 interface PresetScenario {
   label: string;
@@ -187,15 +215,7 @@ export const LandingPage: React.FC = () => {
       <PublicNavbar />
 
       {/* 2. SPACIOUS HERO SECTION */}
-      <section className="relative overflow-hidden ogl-hero-gradient text-white">
-        <div
-          className="hidden lg:block absolute inset-y-0 right-0 w-[46%] bg-cover bg-center opacity-20 pointer-events-none"
-          style={{
-            backgroundImage: `url('${HERO_BUILDING_IMAGE}')`,
-            WebkitMaskImage: 'linear-gradient(to right, transparent 0%, black 75%)',
-            maskImage: 'linear-gradient(to right, transparent 0%, black 75%)',
-          }}
-        />
+      <section className="relative overflow-hidden ogl-estate-hero text-white">
 
         <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20 lg:py-28 grid lg:grid-cols-12 gap-14 items-center">
           <div className="lg:col-span-7 space-y-8">
@@ -1000,8 +1020,8 @@ export const LandingPage: React.FC = () => {
             </p>
           </div>
 
-          <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-6">
-            <div className="rounded-3xl bg-[#123D32] text-white p-7 flex flex-col justify-between">
+          <div className="grid sm:grid-cols-2 xl:grid-cols-4 auto-rows-fr gap-6 items-stretch">
+            <div className="h-full rounded-3xl bg-[#123D32] text-white p-7 flex flex-col justify-between">
               <div className="space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-block px-3 py-1 rounded-full bg-[#16845B] text-xs font-bold">
@@ -1047,15 +1067,15 @@ export const LandingPage: React.FC = () => {
 
             {plans
               .filter((p) => p.audience !== 'Tenant')
-              .map((p) => (
+              .map((p, idx) => {
+                const shade = PLAN_SHADES[idx % PLAN_SHADES.length];
+                return (
                 <div
                   key={p.id}
-                  className={`rounded-3xl bg-white border p-7 flex flex-col justify-between ${
-                    p.isFreemium ? 'border-[#16845B]' : 'border-[#E2E7E4]'
-                  }`}
+                  className={`h-full rounded-3xl border p-7 flex flex-col justify-between ${shade.card}`}
                 >
                   <div className="space-y-4">
-                    <span className="inline-block px-3 py-1 rounded-full bg-[#E9F6EE] text-[#16845B] text-xs font-bold">
+                    <span className={`inline-block px-3 py-1 rounded-full text-xs font-bold ${shade.badge}`}>
                       {p.isFreemium ? 'Landlords · Freemium' : 'Landlords · Annual'}
                     </span>
                     <h3 className="text-xl font-bold text-[#17211D]">{p.name}</h3>
@@ -1063,7 +1083,7 @@ export const LandingPage: React.FC = () => {
                       {p.isFreemium || p.annualPrice === 0 ? (
                         <>
                           Free{' '}
-                          <span className="text-xs font-normal text-[#16845B] whitespace-nowrap">
+                          <span className={`text-xs font-normal whitespace-nowrap ${shade.accent}`}>
                             ₦0
                           </span>
                         </>
@@ -1087,12 +1107,13 @@ export const LandingPage: React.FC = () => {
                   </div>
                   <Link
                     to="/register?role=OrganisationOwner"
-                    className="mt-8 w-full py-3 rounded-xl border border-[#123D32] text-[#123D32] hover:bg-[#123D32] hover:text-white text-center text-sm font-semibold transition-colors"
+                    className={`mt-8 w-full py-3 rounded-xl border text-center text-sm font-semibold transition-colors ${shade.button}`}
                   >
                     {p.isFreemium ? 'Start Free' : `Choose ${p.name}`}
                   </Link>
                 </div>
-              ))}
+                );
+              })}
           </div>
         </div>
       </section>

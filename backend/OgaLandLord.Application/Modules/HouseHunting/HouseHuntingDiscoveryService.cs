@@ -460,6 +460,14 @@ public class HouseHuntingDiscoveryService
         if (verifiedPayment.Status != PaymentStatus.Verified || verifiedPayment.Purpose != PaymentPurpose.TenantAiCredits)
             throw new InvalidOperationException("Credit top-up requires a server-verified TenantAiCredits payment.");
 
+        var runtime = await _db.PlatformRuntimeSettings.AsNoTracking()
+            .OrderByDescending(x => x.UpdatedAtUtc)
+            .FirstOrDefaultAsync(ct);
+        bool isPlatformLive = runtime?.IsLiveMode == true;
+        bool allowTestEntitlements = runtime?.AllowTestPaymentEntitlements ?? true;
+        bool isLivePayment = string.Equals(verifiedPayment.ActualProviderMode, "LIVE", StringComparison.OrdinalIgnoreCase) &&
+                             string.Equals(verifiedPayment.ApplicationMode, "LIVE", StringComparison.OrdinalIgnoreCase);
+
         var (currentPricePerCredit, _) = await GetTenantAiCreditPricingAsync(ct);
         var purchase = await _db.TenantAiCreditPurchases
             .FirstOrDefaultAsync(p => p.PaymentReference == verifiedPayment.PaymentReference, ct);
@@ -476,6 +484,9 @@ public class HouseHuntingDiscoveryService
                 PricePerCreditNgn = currentPricePerCredit,
                 AmountPaidNgn = verifiedPayment.Amount,
                 Currency = verifiedPayment.Currency,
+                ApplicationMode = verifiedPayment.ApplicationMode,
+                ActualProviderMode = isLivePayment ? "LIVE" : "TEST",
+                IsTestEntitlement = !isLivePayment,
                 PaymentStatus = PaymentStatus.Initiated
             };
             _db.TenantAiCreditPurchases.Add(purchase);
@@ -488,9 +499,12 @@ public class HouseHuntingDiscoveryService
             {
                 UserId = userId,
                 BalanceCredits = 0m,
+                LiveBalanceCredits = 0m,
+                TestBalanceCredits = 0m,
                 TotalCreditsPurchased = 0m,
                 TotalCreditsUsed = 0m,
-                TotalAmountSpentNgn = 0m
+                TotalAmountSpentNgn = 0m,
+                TotalLiveAmountSpentNgn = 0m
             };
             _db.TenantAiCreditWallets.Add(wallet);
         }
@@ -504,10 +518,38 @@ public class HouseHuntingDiscoveryService
         }
 
         purchase.PaymentId = verifiedPayment.Id;
+        purchase.ApplicationMode = verifiedPayment.ApplicationMode;
+        purchase.ActualProviderMode = isLivePayment ? "LIVE" : "TEST";
+        purchase.IsTestEntitlement = !isLivePayment;
         purchase.PaymentStatus = PaymentStatus.Verified;
         purchase.VerifiedAtUtc = DateTime.UtcNow;
 
+        // Section 11: A TEST payment MUST NEVER grant a real customer's paid LIVE entitlement!
+        // Test entitlements may ONLY be activated in TEST application mode when AllowTestPaymentEntitlements == true.
+        if (!isLivePayment && (isPlatformLive || string.Equals(verifiedPayment.ApplicationMode, "LIVE", StringComparison.OrdinalIgnoreCase) || !allowTestEntitlements))
+        {
+            verifiedPayment.FulfilmentStatus = "TestOnlyNoLiveEntitlement";
+            verifiedPayment.FulfilledAtUtc = DateTime.UtcNow;
+            _audit.EnqueueAudit("TenantAiCredits.TestTransactionNoLiveEntitlement", nameof(TenantAiCreditWallet), wallet.Id.ToString(), null, userId,
+                new { summary = $"Verified TEST transaction {verifiedPayment.PaymentReference} recorded without granting LIVE paid AI credits." });
+            await _db.SaveChangesAsync(ct);
+            return wallet;
+        }
+
         decimal balanceBefore = wallet.BalanceCredits;
+        if (isLivePayment)
+        {
+            wallet.LiveBalanceCredits = decimal.Round(wallet.LiveBalanceCredits + purchase.CreditsPurchased, 4);
+            wallet.TotalLiveAmountSpentNgn = decimal.Round(wallet.TotalLiveAmountSpentNgn + verifiedPayment.Amount, 2);
+            verifiedPayment.FulfilmentStatus = "Fulfilled";
+        }
+        else
+        {
+            wallet.TestBalanceCredits = decimal.Round(wallet.TestBalanceCredits + purchase.CreditsPurchased, 4);
+            verifiedPayment.FulfilmentStatus = "TestFulfilled";
+        }
+        verifiedPayment.FulfilledAtUtc = DateTime.UtcNow;
+
         decimal balanceAfter = decimal.Round(balanceBefore + purchase.CreditsPurchased, 4);
         wallet.BalanceCredits = balanceAfter;
         wallet.TotalCreditsPurchased = decimal.Round(wallet.TotalCreditsPurchased + purchase.CreditsPurchased, 4);
@@ -526,7 +568,7 @@ public class HouseHuntingDiscoveryService
             ChargedAmountNgn = verifiedPayment.Amount,
             ProviderCostNgn = 0m,
             ProfitNgn = 0m,
-            Description = $"Purchased {purchase.CreditsPurchased:N2} AI credits @ ₦{purchase.PricePerCreditNgn:N2}/credit ({verifiedPayment.PaymentReference})"
+            Description = $"{(isLivePayment ? "" : "[TEST] ")}Purchased {purchase.CreditsPurchased:N2} AI credits @ ₦{purchase.PricePerCreditNgn:N2}/credit ({verifiedPayment.PaymentReference})"
         });
 
         // Activate any pending house-hunting search alerts for this tenant
@@ -747,9 +789,17 @@ public class HouseHuntingDiscoveryService
             .FirstOrDefaultAsync(r => r.Id == requestId, ct)
             ?? throw new InvalidOperationException("House-hunting request not found.");
 
+        var runtime = await _db.PlatformRuntimeSettings.AsNoTracking()
+            .OrderByDescending(x => x.UpdatedAtUtc)
+            .FirstOrDefaultAsync(ct);
+        bool isLiveMode = runtime?.IsLiveMode == true;
+
         var wallet = await _db.TenantAiCreditWallets.AsNoTracking()
             .FirstOrDefaultAsync(w => w.UserId == request.UserId, ct);
-        bool hasPositiveCredits = wallet is not null && wallet.BalanceCredits > 0m;
+        bool hasPositiveCredits = wallet is not null &&
+                                  (isLiveMode
+                                      ? (wallet.LiveBalanceCredits > 0m || (wallet.TestBalanceCredits == 0m && wallet.BalanceCredits > 0m))
+                                      : wallet.BalanceCredits > 0m);
 
         var entitlement = request.EntitlementId.HasValue
             ? await _db.HouseHuntingEntitlements.FirstOrDefaultAsync(e => e.Id == request.EntitlementId.Value, ct)

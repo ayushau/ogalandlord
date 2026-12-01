@@ -1,6 +1,10 @@
 # OgaLandLord® — Native Mobile Application Design and Implementation
 ## Android and iOS | Landlord, Property Manager, Tenant and House-Seeker
 
+> **Document Version:** 3.0 — Production Implementation Baseline (Updated December 2026)  
+> **Runtime:** Expo SDK 52 · React Native 0.76.5 · TypeScript · Android & iOS  
+> **Authoritative Companion Docs:** `PRD.docx` (v3.0), `SRS.docx` (v3.0), `Brand.docx` (v2.0), `documentation/architecture/OgaLandLord-Architecture.pdf`
+
 ### 1. YOUR ROLE
 
 Act as a principal mobile application architect, senior product designer, UX researcher, accessibility specialist and senior mobile software engineer.
@@ -1233,3 +1237,48 @@ Deliver:
 Be rigorous. Do not use mock data to disguise missing backend functionality. Do not fabricate successful API calls. Do not remove working features.
 
 The goal is to produce a commercial-quality OgaLandLord mobile product that an ordinary Nigerian landlord or tenant can confidently use without needing technical assistance.
+
+
+---
+
+### 16. IMPLEMENTED MOBILE APPLICATION STATE (DECEMBER 2026 — PRODUCTION BASELINE)
+
+This section records the exact current state of `mobile/ogalandlord-mobile` as built and verified across Android, iOS, and Expo web preview.
+
+#### 16.1 Technology Stack and Runtime
+- **Framework:** Expo SDK `~52.0.0`, React Native `0.76.5`, React `18.3.1`, TypeScript `~5.3.3`.
+- **UI & Visuals:** `expo-linear-gradient` (estate hero gradients), Executive Gloss design system (`src/theme/colors.ts` — `COLORS`, `FLAT_GLOSS`), responsive breakpoints (`useResponsiveLayout`, `isUltraNarrow`), accessibility text scaling (`A+`), multi-language preferences, and `expo-speech` read-aloud support.
+- **Realtime & Networking:** `@microsoft/signalr` `^8.0.7` (connected to `/hubs/communications` backed by the API's Redis SignalR backplane), `src/lib/api.ts` (`mobileApiFetch`) with automatic single-flight PKCE token refresh on `401`, smart `GET` retry (up to 2x honouring `Retry-After` capped at 8 s + jitter) on HTTP `429`, and AsyncStorage offline read caching.
+- **Security & Native Capabilities:** `expo-secure-store` (chunked at 1,800 chars for Keychain / EncryptedSharedPreferences), `expo-crypto` (PKCE S256), `expo-web-browser` + `expo-linking` (hosted payment checkout & deep-link return), `expo-notifications` + `expo-device` + `expo-constants` (real Expo push registration), `expo-image-picker`, and `expo-document-picker`.
+
+#### 16.2 Full-Screen Navigation Policy (No Modal Popups)
+- Aside from native confirmation alert popups (`Alert.alert`), **all popups and overlay modals have been eliminated** across the mobile application.
+- Every workflow — adding/editing properties and apartments, renting out units, adding bills, uploading receipts, viewing maintenance details, editing repair costs (landlord only), switching tenancies, language/accessibility settings, and payment confirmation — renders as a dedicated full screen with a standard back header (`MobileSubScreenHeader`).
+
+#### 16.3 Professional Mobile Landing Screen & Shared Estate Hero
+- **Landing Screen (`src/screens/MobileLandingScreen.tsx`):**
+  - Displays a full-bleed photorealistic Nigerian residential estate banner (`assets/landing-estate-hero.jpg`) with a dual Forest Green (`#123D32`) linear gradient deepening beneath the headline, lead copy, CTAs, and 3-column institutional metric strip.
+  - Compact primary CTAs: **Sign In** and **Sign Up**.
+  - The Live Rental Price Intelligence preview section has been removed from the landing screen so the page loads immediately without unauthenticated valuation calls.
+  - The Landlord and Tenant value sections are consolidated into a single card with **Landlords | Tenants** tabs (including **Browse Public Rentals** inside the Tenants tab).
+- **Portal Home Heroes (`src/design-system/EstateHeroBackground.tsx`):**
+  - Both `LandlordMobileShell` (Contracted Annual Rent Roll hero) and `TenantMobileShell` (Active Lease & Rent Summary hero) reuse the same estate hero photograph and Forest Green gradient (`EstateHeroCard`) for visual continuity with the web and mobile landing pages.
+
+#### 16.4 Landlord Portfolio Analytics & Upcoming Receivables
+- **Portfolio Analytics (`src/features/landlord/LandlordAnalyticsView.tsx`):** Dedicated Analytics tab with charts, KPI summary cards, and period selector (30 days to 12 months + custom date ranges) separating Tenant Service Bills from Contracted Rent, Repairs & Costs, and Occupancy.
+- **Upcoming Receivables (`src/features/shared/BillsAndReceivablesViews.tsx`):** Tracks tenant service bills due in the next 10 days and overdue items separately from rent. When a bill is paid and confirmed, the next billing due date advances strictly from the **original bill due date + billing interval** (never the paid date).
+
+#### 16.5 Tenant Maintenance Repair-Cost Privacy
+- Maintenance repair costs are strictly private to the landlord organisation.
+- The backend (`MaintenanceCostPrivacy`) omits `TotalRecordedCost`, hides landlord cost-adjustment timeline entries, and redacts any inline `₦` amounts on all tenant-facing endpoints.
+- `TenantCoreViews.tsx` applies a second defensive filter (`src/lib/tenantPrivacy.ts`) so offline-cached or legacy payloads can never reveal repair costs to tenants.
+
+#### 16.6 Unified Paystack & Flutterwave Hosted Checkout
+- Implemented in `src/screens/MobilePaymentCheckoutScreen.tsx` and `src/lib/mobilePayments.ts`.
+- **Permitted purposes only:** Landlord SaaS Subscriptions and Tenant Pay-As-You-Go AI Credits. Rent, caution deposits, and utility bills are never collected in-app.
+- **Genuine hosted checkout:** Opens the provider's official hosted checkout URL via `WebBrowser.openAuthSessionAsync` with deep-link return (`ogalandlord://payment-callback`) and verified Android App Links / iOS Universal Links (`/api/v1/payments/mobile-return`).
+- **Environment & fallback:** Backend determines TEST vs LIVE mode; when LIVE credentials are missing for a provider, checkout automatically falls back to genuine TEST checkout and displays the mandatory **TEST PAYMENT MODE** warning on the confirmation screen before opening checkout. Entitlements are granted strictly after server-side verification (`/payments/status/{ref}` + signed webhooks).
+
+#### 16.7 Real Expo Push Notifications
+- Implemented in `src/lib/pushNotifications.ts` and wired into `App.tsx` (foreground notification handler) and `AuthScreen.tsx` (device registration on login).
+- Requests OS notification permission on physical devices, configures the Android `default` channel, retrieves the genuine `ExpoPushToken` using the EAS `projectId`, and submits it to `POST /api/v1/devices` (replacing the legacy placeholder token). The backend dispatches privacy-safe previews through the Expo Push Service (FCM/APNs) and prunes `DeviceNotRegistered` tokens automatically.

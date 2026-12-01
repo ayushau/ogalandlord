@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   postgres:
     image: postgis/postgis:17-3.5
@@ -8,11 +6,31 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-ogalandlord}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    # Sized for 5,000 concurrent users: (API instances + workers) x Database:MaxPoolSize must stay below max_connections.
+    command:
+      - postgres
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-400}
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-1GB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-3GB}
+      - -c
+      - work_mem=${POSTGRES_WORK_MEM:-8MB}
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - idle_in_transaction_session_timeout=60000
+      - -c
+      - log_min_duration_statement=500
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ../postgres/01-schemas-and-rls.sql:/docker-entrypoint-initdb.d/01-schemas-and-rls.sql:ro
+      - ../postgres/03-audit-remediation-security-and-indexes.sql:/docker-entrypoint-initdb.d/03-audit-remediation-security-and-indexes.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-ogalandlord}"]
       interval: 10s
@@ -30,6 +48,11 @@ services:
       - "127.0.0.1:15672:15672"
     volumes:
       - rabbitmqdata:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
 
   redis:
     image: redis:7.4-alpine
@@ -37,8 +60,14 @@ services:
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
+      - redisdata:/data
       - ../redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
     command: ["redis-server", "/usr/local/etc/redis/redis.conf", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   api:
     build:
@@ -57,14 +86,14 @@ services:
     volumes:
       - ${GCP_SERVICE_ACCOUNT_FILE:-../../backend/OgaLandLord.Infrastructure/Credentials/gcp-service-account.json}:/run/secrets/gcp-service-account.json:ro
     ports:
-      - "5088:8080"
+      - "${BIND_ADDRESS:-127.0.0.1}:5088:8080"
     depends_on:
       postgres:
         condition: service_healthy
       rabbitmq:
-        condition: service_started
+        condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
 
   workers:
     build:
@@ -84,7 +113,7 @@ services:
       postgres:
         condition: service_healthy
       rabbitmq:
-        condition: service_started
+        condition: service_healthy
 
   web:
     build:
@@ -92,7 +121,7 @@ services:
       dockerfile: ../infrastructure/docker/Dockerfile.web
     container_name: ogalandlord-web
     ports:
-      - "5173:80"
+      - "${BIND_ADDRESS:-127.0.0.1}:5173:8080"
     depends_on:
       - api
 
@@ -102,10 +131,11 @@ services:
       dockerfile: ../infrastructure/docker/Dockerfile.admin
     container_name: ogalandlord-admin
     ports:
-      - "5174:80"
+      - "${BIND_ADDRESS:-127.0.0.1}:5174:8080"
     depends_on:
       - api
 
 volumes:
   pgdata:
   rabbitmqdata:
+  redisdata:

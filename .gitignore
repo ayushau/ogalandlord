@@ -13,6 +13,7 @@ TestResults/
 project.lock.json
 project.fragment.lock.json
 artifacts/
+backend/.tools/
 
 # Local & Environment-Specific AppSettings / Secrets
 appsettings.Development.json
@@ -51,6 +52,8 @@ pnpm-debug.log*
 crash.log
 override.tf
 override.tf.json
+*.tfvars
+!*.tfvars.example
 
 # Editors & OS
 .idea/

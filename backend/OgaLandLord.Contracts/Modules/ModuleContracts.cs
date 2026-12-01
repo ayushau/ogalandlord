@@ -39,7 +39,7 @@ public record LoginRequest(
     string Platform = "web");
 
 public record RefreshTokenRequest(
-    string RefreshToken,
+    string? RefreshToken = null, // optional for web clients using the HttpOnly cookie transport
     string? PkceCodeVerifier = null);
 
 public record VerifyContactRequest(
@@ -293,7 +293,7 @@ public record LandlordJoinCommunityChatRoomRequest(
     Guid? PropertyId = null); // null = All-Properties Portfolio Chat Room; PropertyId = Specific Building Chat Room
 
 public record UpdateRuntimeSettingsRequest(
-    string EnvironmentMode, // Development | Live
+    string EnvironmentMode, // Development | TEST | Live | LIVE
     string ActivePaymentProvider = "Paystack",
     string? PaystackLivePublicKey = null,
     string? PaystackLiveSecretKey = null,
@@ -302,7 +302,13 @@ public record UpdateRuntimeSettingsRequest(
     string? FlutterwaveLiveWebhookHash = null,
     string? PaymentCallbackUrl = null,
     string? GooglePlayStoreUrl = null,
-    string? AppleAppStoreUrl = null);
+    string? AppleAppStoreUrl = null,
+    string? PaystackTestPublicKey = null,
+    string? PaystackTestSecretKey = null,
+    string? FlutterwaveTestPublicKey = null,
+    string? FlutterwaveTestSecretKey = null,
+    string? FlutterwaveTestWebhookHash = null,
+    bool? AllowTestPaymentEntitlements = null);
 
 public record UpdateMobileAppLinksRequest(
     string GooglePlayStoreUrl,
@@ -420,7 +426,9 @@ public record InitiateGatewayCheckoutRequest(
     Guid? RentObligationId = null,
     Guid? SubscriptionPlanId = null,
     Guid? HouseHuntingFeeConfigId = null,
-    decimal? CreditsQuantity = null);
+    decimal? CreditsQuantity = null,
+    string ClientPlatform = "Web", // Web | Android | iOS
+    string? IdempotencyKey = null);
 
 public record ReversePaymentRequest(
     string Reason);
@@ -454,6 +462,10 @@ public record ResolveMaintenanceRequestDto(
     string ResolutionNotes,
     decimal? RepairCost = null,
     string? VendorName = null);
+
+public record UpdateMaintenanceCostRequestDto(
+    decimal RepairCost,
+    string? Note = null);
 
 public record TenantMaintenanceFeedbackDto(
     bool Confirmed,

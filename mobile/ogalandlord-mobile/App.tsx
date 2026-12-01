@@ -15,15 +15,25 @@ import {
 import { getSecureItem } from './src/lib/storage';
 import { PreferencesProvider } from './src/i18n/translations';
 import { AuthScreen } from './src/screens/AuthScreen';
+import {
+  LandingAuthRole,
+  MobileLandingScreen,
+} from './src/screens/MobileLandingScreen';
 import { TenantMobileShell } from './src/screens/TenantMobileShell';
 import { LandlordMobileShell } from './src/screens/LandlordMobileShell';
 import { MobileSimulatorFrame } from './src/components/MobileSimulatorFrame';
+import { configureForegroundNotificationHandling } from './src/lib/pushNotifications';
+
+configureForegroundNotificationHandling();
 
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<MobileUserSummary | null>(null);
   const [activeOrgId, setActiveOrgId] = useState<string | null>(null);
+  const [guestScreen, setGuestScreen] = useState<'landing' | 'auth'>('landing');
+  const [authInitialMode, setAuthInitialMode] = useState<'login' | 'register'>('login');
+  const [authInitialRole, setAuthInitialRole] = useState<LandingAuthRole>('OrganisationOwner');
 
   useEffect(() => {
     setOnSessionExpired(() => {
@@ -83,6 +93,7 @@ export default function App() {
       setToken(null);
       setUser(null);
       setActiveOrgId(null);
+      setGuestScreen('landing');
     }
   };
 
@@ -102,7 +113,22 @@ export default function App() {
       <MobileSimulatorFrame>
         <StatusBar style="light" backgroundColor={COLORS.forest} />
         {!token || !user ? (
-          <AuthScreen onAuthenticated={handleAuthenticated} />
+          guestScreen === 'landing' ? (
+            <MobileLandingScreen
+              onOpenAuth={(mode, role) => {
+                setAuthInitialMode(mode);
+                setAuthInitialRole(role || 'OrganisationOwner');
+                setGuestScreen('auth');
+              }}
+            />
+          ) : (
+            <AuthScreen
+              initialMode={authInitialMode}
+              initialRole={authInitialRole}
+              onBackToLanding={() => setGuestScreen('landing')}
+              onAuthenticated={handleAuthenticated}
+            />
+          )
         ) : lockedPortal === 'landlord' ? (
           <LandlordMobileShell
             user={user}

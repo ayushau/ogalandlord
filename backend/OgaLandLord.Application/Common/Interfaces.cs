@@ -175,8 +175,11 @@ public interface IAppDbContext
 public interface ICurrentUserContext
 {
     Guid? UserId { get; }
+    Guid? SessionId => null;
     string? Email { get; }
     Guid? ActiveOrganisationId { get; }
+    Guid? VerifiedOrganisationId => null;
+    void SetVerifiedOrganisationId(Guid orgId) { }
     string CorrelationId { get; }
     string? IpAddress { get; }
     IReadOnlyList<SystemRole> Roles { get; }
@@ -188,7 +191,11 @@ public interface ICurrentUserContext
 
 public interface ITokenService
 {
-    (string AccessToken, DateTime ExpiresAtUtc) GenerateAccessToken(User user, IEnumerable<SystemRole> roles, IEnumerable<Guid> orgIds);
+    (string AccessToken, DateTime ExpiresAtUtc) GenerateAccessToken(
+        User user,
+        IEnumerable<SystemRole> roles,
+        IEnumerable<Guid> orgIds,
+        Guid? sessionId = null);
     string GenerateSecureRandomToken(int byteLength = 32);
     string ComputeSha256(string rawValue);
     bool VerifyPkceS256(string codeVerifier, string expectedChallenge);
@@ -252,6 +259,31 @@ public interface IPropertyListingConnector
     Task<(ConnectorHealthStatus Status, string Message)> CheckHealthAsync(CancellationToken ct = default);
 }
 
+public record ResolvedPaymentEnvironment(
+    string Provider,
+    string ApplicationMode, // TEST | LIVE
+    string ActualProviderMode, // TEST | LIVE | UNAVAILABLE
+    bool CanProceed,
+    bool IsFallbackToTest,
+    string? FallbackReason,
+    string? ConfigurationError,
+    string? ResolvedPublicKey,
+    bool HasTestCredentials,
+    bool HasLiveCredentials,
+    bool HasTestWebhookSecret = false,
+    bool HasLiveWebhookSecret = false);
+
+public record ProviderVerificationResult(
+    string State, // Succeeded | Failed | Cancelled | Abandoned | Pending | Unavailable
+    decimal AmountNgn,
+    string Currency,
+    string ProviderTransactionId,
+    string ReportedEnvironment, // TEST | LIVE
+    string? ProviderMessage = null)
+{
+    public bool Verified => string.Equals(State, "Succeeded", StringComparison.OrdinalIgnoreCase);
+}
+
 public record GatewayCheckoutSession(
     string Provider,
     string PaymentReference,
@@ -260,10 +292,51 @@ public record GatewayCheckoutSession(
     string Currency,
     bool IsLiveMode = false,
     string? PublicKey = null,
-    string? AccessCode = null);
+    string? AccessCode = null,
+    string ApplicationMode = "TEST",
+    string ActualProviderMode = "TEST",
+    bool IsFallbackToTest = false,
+    string? FallbackReason = null)
+{
+    public bool RequiresTestModeWarning => string.Equals(ActualProviderMode, "TEST", StringComparison.OrdinalIgnoreCase);
+    public string? TestModeWarningTitle => RequiresTestModeWarning ? "TEST PAYMENT MODE" : null;
+    public string? TestModeWarningMessage => RequiresTestModeWarning
+        ? "This transaction is for testing only. No real money will be collected."
+        : null;
+}
+
+public interface IPaymentProvider
+{
+    string ProviderName { get; }
+    Task<GatewayCheckoutSession> CreateHostedCheckoutSessionAsync(
+        string email,
+        string? customerName,
+        decimal amountNgn,
+        string currency,
+        string reference,
+        PaymentPurpose purpose,
+        string callbackUrl,
+        string applicationMode,
+        string actualProviderMode,
+        bool isFallbackToTest,
+        string? fallbackReason,
+        string secretKey,
+        string? publicKey,
+        Guid? paymentId = null,
+        Guid? payerUserId = null,
+        CancellationToken ct = default);
+    Task<ProviderVerificationResult> VerifyTransactionAsync(
+        string reference,
+        string expectedActualMode,
+        string secretKey,
+        CancellationToken ct = default);
+    bool VerifyWebhookSignature(string rawBody, string? signatureHeader, string webhookSecretOrKey);
+}
 
 public interface IPaymentGatewayService
 {
+    Task<ResolvedPaymentEnvironment> ResolveProviderEnvironmentAsync(string? provider, CancellationToken ct = default);
+    Task<IReadOnlyList<ResolvedPaymentEnvironment>> GetAllProviderEnvironmentsAsync(CancellationToken ct = default);
     Task<GatewayCheckoutSession> InitiateCheckoutAsync(
         string provider,
         string email,
@@ -271,9 +344,23 @@ public interface IPaymentGatewayService
         string reference,
         PaymentPurpose purpose,
         CancellationToken ct = default,
-        Guid? subscriptionPlanId = null);
-    bool VerifyWebhookSignature(string provider, string rawBody, string? signatureHeader);
-    Task<(bool Verified, decimal AmountNgn, string Currency, string ProviderTxId)> VerifyTransactionServerSideAsync(string provider, string reference, CancellationToken ct = default);
+        Guid? subscriptionPlanId = null,
+        string clientPlatform = "Web",
+        string? customerName = null,
+        Guid? paymentId = null,
+        Guid? payerUserId = null);
+    bool VerifyWebhookSignature(string provider, string rawBody, string? signatureHeader, string? expectedActualMode = null);
+    Task<bool> VerifyWebhookSignatureAsync(string provider, string rawBody, string? signatureHeader, string? expectedActualMode = null, CancellationToken ct = default) =>
+        Task.FromResult(VerifyWebhookSignature(provider, rawBody, signatureHeader, expectedActualMode));
+    Task<ProviderVerificationResult> InspectTransactionServerSideAsync(
+        string provider,
+        string reference,
+        string? expectedActualMode = null,
+        CancellationToken ct = default);
+    Task<(bool Verified, decimal AmountNgn, string Currency, string ProviderTxId)> VerifyTransactionServerSideAsync(
+        string provider,
+        string reference,
+        CancellationToken ct = default);
 }
 
 public interface IFileStorageService

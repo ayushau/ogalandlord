@@ -34,6 +34,8 @@ public class OrganisationSubscription : OrgScopedEntity
     public DateTime StartsAtUtc { get; set; }
     public DateTime ExpiresAtUtc { get; set; }
     public bool AutoRenew { get; set; } = true;
+    public bool IsTestEntitlement { get; set; }
+    public Guid? SourcePaymentId { get; set; }
 
     public SubscriptionPlan? Plan { get; set; }
 }
@@ -46,6 +48,9 @@ public class SubscriptionPurchase : OrgScopedEntity
     public decimal Amount { get; set; } // NUMERIC(18,2)
     public string Currency { get; set; } = "NGN";
     public string PaymentReference { get; set; } = string.Empty;
+    public string ApplicationMode { get; set; } = "TEST"; // TEST | LIVE
+    public string ActualProviderMode { get; set; } = "TEST"; // TEST | LIVE
+    public string? FallbackReason { get; set; }
     public PaymentStatus Status { get; set; } = PaymentStatus.Verified;
 }
 

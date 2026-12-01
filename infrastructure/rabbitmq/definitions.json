@@ -4,5 +4,27 @@
     { "name": "ogalandlord.commands", "vhost": "/", "type": "direct", "durable": true, "auto_delete": false },
     { "name": "ogalandlord.notifications", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false },
     { "name": "ogalandlord.deadletter", "vhost": "/", "type": "direct", "durable": true, "auto_delete": false }
+  ],
+  "queues": [
+    { "name": "ogalandlord.workers.events", "vhost": "/", "durable": true, "auto_delete": false,
+      "arguments": { "x-dead-letter-exchange": "ogalandlord.deadletter", "x-dead-letter-routing-key": "deadletter" } },
+    { "name": "ogalandlord.events.audit", "vhost": "/", "durable": true, "auto_delete": false,
+      "arguments": { "x-dead-letter-exchange": "ogalandlord.deadletter", "x-dead-letter-routing-key": "deadletter" } },
+    { "name": "ogalandlord.deadletter.queue", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} }
+  ],
+  "bindings": [
+    { "source": "ogalandlord.events", "vhost": "/", "destination": "ogalandlord.workers.events", "destination_type": "queue", "routing_key": "#", "arguments": {} },
+    { "source": "ogalandlord.events", "vhost": "/", "destination": "ogalandlord.events.audit", "destination_type": "queue", "routing_key": "#", "arguments": {} },
+    { "source": "ogalandlord.deadletter", "vhost": "/", "destination": "ogalandlord.deadletter.queue", "destination_type": "queue", "routing_key": "deadletter", "arguments": {} }
+  ],
+  "policies": [
+    {
+      "vhost": "/", "name": "ogl-audit-retention", "pattern": "^ogalandlord\\.events\\.audit$", "apply-to": "queues", "priority": 10,
+      "definition": { "max-length": 100000, "overflow": "drop-head", "message-ttl": 1209600000 }
+    },
+    {
+      "vhost": "/", "name": "ogl-deadletter-retention", "pattern": "^ogalandlord\\.deadletter\\.queue$", "apply-to": "queues", "priority": 10,
+      "definition": { "max-length": 50000, "message-ttl": 2592000000 }
+    }
   ]
 }

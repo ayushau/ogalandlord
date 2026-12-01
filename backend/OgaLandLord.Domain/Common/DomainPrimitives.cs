@@ -149,7 +149,9 @@ public enum PaymentStatus
     Verified = 3,
     Failed = 4,
     Reversed = 5,
-    Refunded = 6
+    Refunded = 6,
+    Cancelled = 7,
+    Abandoned = 8
 }
 
 public enum TransactionLedgerType

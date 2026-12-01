@@ -182,6 +182,9 @@ public class OandaExchangeRateService : IOandaExchangeRateService
         {
             var pageUri = new Uri(converterUrl);
             var bundleUri = new Uri(pageUri, bundleMatch.Groups["src"].Value);
+            OgaLandLord.Infrastructure.Connectors.LiveConnectorWebScraperService.EnsureSafeExternalConnectorUrl(bundleUri.ToString());
+            if (!bundleUri.Host.EndsWith("oanda.com", StringComparison.OrdinalIgnoreCase))
+                return DefaultConverterWidgetFeedBase;
 
             using var jsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             jsCts.CancelAfter(TimeSpan.FromSeconds(10));
@@ -199,7 +202,14 @@ public class OandaExchangeRateService : IOandaExchangeRateService
             var feedMatch = CcApiUrlInBundleRegex.Match(jsText);
             if (feedMatch.Success && !string.IsNullOrWhiteSpace(feedMatch.Groups["url"].Value))
             {
-                return feedMatch.Groups["url"].Value.TrimEnd('/');
+                string candidateFeed = feedMatch.Groups["url"].Value.TrimEnd('/');
+                if (Uri.TryCreate(candidateFeed, UriKind.Absolute, out var feedUri) &&
+                    feedUri.Scheme == Uri.UriSchemeHttps &&
+                    feedUri.Host.EndsWith("oanda.com", StringComparison.OrdinalIgnoreCase))
+                {
+                    OgaLandLord.Infrastructure.Connectors.LiveConnectorWebScraperService.EnsureSafeExternalConnectorUrl(candidateFeed);
+                    return candidateFeed;
+                }
             }
         }
         catch

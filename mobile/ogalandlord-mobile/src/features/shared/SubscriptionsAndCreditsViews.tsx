@@ -1,33 +1,113 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  ScrollView,
   StyleSheet,
   Switch,
   Text,
   TouchableOpacity,
   View,
 } from 'react-native';
-import { COLORS, formatNaira, formatShortDate } from '../../theme/colors';
+import { COLORS, FLAT_GLOSS, formatNaira, formatShortDate } from '../../theme/colors';
 import { STAFF_ROLE_OPTIONS } from '../../constants/domainCatalogs';
-import { mobileApiFetch, performMobilePlatformCheckout } from '../../lib/api';
+import { mobileApiFetch } from '../../lib/api';
+import {
+  MobileCheckoutConfig,
+  MobileCheckoutInitiateInput,
+  MobilePaymentProvider,
+  PersistedMobilePaymentIntent,
+  fetchMobileCheckoutConfig,
+  loadPendingMobilePayment,
+} from '../../lib/mobilePayments';
 import { usePreferences } from '../../i18n/translations';
 import {
+  AppIcon,
   EmptyStateCard,
   FormField,
   PickerModalField,
   PrimaryButton,
   SecondaryButton,
+  SegmentedTabBar,
   StatusBadge,
 } from '../../design-system/DesignSystem';
+import { MobilePaymentCheckoutScreen } from './MobilePaymentCheckoutScreen';
+
+/**
+ * Shared provider selector + mandatory TEST PAYMENT MODE / configuration alert banner for Mobile.
+ */
+const MobileGatewaySelectorCard: React.FC<{
+  selectedProvider: MobilePaymentProvider;
+  onSelectProvider: (p: MobilePaymentProvider) => void;
+  checkoutConfig: MobileCheckoutConfig | null;
+}> = ({ selectedProvider, onSelectProvider, checkoutConfig }) => {
+  const { fs } = usePreferences();
+  const activeInfo = checkoutConfig?.providers?.[selectedProvider] || null;
+  const isTestMode = activeInfo?.actualProviderMode === 'TEST';
+  const isBlocked = activeInfo != null && !activeInfo.canProceed;
+
+  return (
+    <View style={styles.card}>
+      <Text style={[styles.cardTitle, { fontSize: fs(14) }]}>
+        Hosted Payment Provider
+      </Text>
+      <SegmentedTabBar
+        activeKey={selectedProvider}
+        onSelect={(k) => onSelectProvider(k as MobilePaymentProvider)}
+        items={[
+          {
+            key: 'Paystack',
+            label: checkoutConfig?.providers?.Paystack
+              ? `Paystack (${checkoutConfig.providers.Paystack.canProceed ? checkoutConfig.providers.Paystack.actualProviderMode : 'Unconfigured'})`
+              : 'Paystack',
+          },
+          {
+            key: 'Flutterwave',
+            label: checkoutConfig?.providers?.Flutterwave
+              ? `Flutterwave (${checkoutConfig.providers.Flutterwave.canProceed ? checkoutConfig.providers.Flutterwave.actualProviderMode : 'Unconfigured'})`
+              : 'Flutterwave',
+          },
+        ]}
+      />
+
+      {isTestMode && (
+        <View style={styles.testModeBox}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <AppIcon name="alert-triangle" size={16} color="#92400E" />
+            <Text style={{ fontWeight: '900', color: '#78350F', fontSize: fs(12.5) }}>
+              TEST PAYMENT MODE
+            </Text>
+          </View>
+          <Text style={{ fontWeight: '700', color: '#92400E', fontSize: fs(12), lineHeight: 18 }}>
+            This transaction is for testing only. No real money will be collected.
+          </Text>
+        </View>
+      )}
+
+      {isBlocked && (
+        <View style={[styles.msgBox, styles.msgErr]}>
+          <Text style={{ fontWeight: '800', color: '#9F2D2D', fontSize: fs(12), lineHeight: 18 }}>
+            {activeInfo?.configurationError ||
+              `${selectedProvider} credentials are not configured yet.`}
+          </Text>
+        </View>
+      )}
+    </View>
+  );
+};
 
 /**
  * 1. LANDLORD ANNUAL SUBSCRIPTION & TEAM STAFF MANAGEMENT (BR-LLD-011)
- * Plans: Starter, Growth, Enterprise · 6 Staff Roles · Quota Progress Bars
  */
 export const LandlordSubscriptionAndStaffView: React.FC<{
   organisationId: string | null;
-}> = ({ organisationId }) => {
+  userId?: string;
+  initialRecoveryReference?: string | null;
+  onConsumedRecoveryReference?: () => void;
+}> = ({
+  organisationId,
+  userId,
+  initialRecoveryReference,
+  onConsumedRecoveryReference,
+}) => {
   const { fs } = usePreferences();
   const [subTab, setSubTab] = useState<'plan' | 'staff'>('plan');
   const [loading, setLoading] = useState(false);
@@ -35,9 +115,18 @@ export const LandlordSubscriptionAndStaffView: React.FC<{
   const [plans, setPlans] = useState<any[]>([]);
   const [staffList, setStaffList] = useState<any[]>([]);
   const [pendingStaffInvites, setPendingStaffInvites] = useState<any[]>([]);
-  const [gatewayProvider, setGatewayProvider] = useState<'Paystack' | 'Flutterwave'>('Paystack');
-  const [checkingOutId, setCheckingOutId] = useState<string | null>(null);
+  const [gatewayProvider, setGatewayProvider] = useState<MobilePaymentProvider>('Paystack');
+  const [checkoutConfig, setCheckoutConfig] = useState<MobileCheckoutConfig | null>(null);
+  const [savedPendingIntent, setSavedPendingIntent] =
+    useState<PersistedMobilePaymentIntent | null>(null);
+  const [activeCheckoutReq, setActiveCheckoutReq] =
+    useState<MobileCheckoutInitiateInput | null>(null);
+  const [activeRecoveryRef, setActiveRecoveryRef] = useState<string | null>(
+    initialRecoveryReference || null
+  );
+  const [activatingFreeId, setActivatingFreeId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [resolvedUserId, setResolvedUserId] = useState<string>(userId || '');
 
   // Invite Staff State
   const [inviteName, setInviteName] = useState('');
@@ -50,19 +139,33 @@ export const LandlordSubscriptionAndStaffView: React.FC<{
     if (!organisationId) return;
     setLoading(true);
     try {
-      const [curSub, allPlans, staffRes] = await Promise.all([
+      const [curSub, allPlans, staffRes, payCfg, meRes] = await Promise.all([
         mobileApiFetch<any>('/subscriptions/current', { organisationId }).catch(() => null),
         mobileApiFetch<any[]>('/subscriptions/plans?audience=Landlord').catch(() => []),
         mobileApiFetch<any>(`/organisations/${organisationId}/staff`, { organisationId }).catch(
           () => ({ staff: [], pendingInvitations: [] })
         ),
+        fetchMobileCheckoutConfig(),
+        userId ? Promise.resolve({ id: userId }) : mobileApiFetch<any>('/auth/me').catch(() => null),
       ]);
+      const uid = userId || meRes?.id || '';
+      setResolvedUserId(uid);
       setEntitlements(curSub?.resolved || null);
       setPlans(Array.isArray(allPlans) ? allPlans : []);
       setStaffList(Array.isArray(staffRes?.staff) ? staffRes.staff : []);
       setPendingStaffInvites(
         Array.isArray(staffRes?.pendingInvitations) ? staffRes.pendingInvitations : []
       );
+      if (payCfg) {
+        setCheckoutConfig(payCfg);
+        if (payCfg.defaultProvider) setGatewayProvider(payCfg.defaultProvider);
+      }
+      if (uid) {
+        const saved = await loadPendingMobilePayment(uid);
+        setSavedPendingIntent(
+          saved && saved.purpose === 'LandlordSubscription' ? saved : null
+        );
+      }
     } finally {
       setLoading(false);
     }
@@ -72,38 +175,54 @@ export const LandlordSubscriptionAndStaffView: React.FC<{
     loadData();
   }, [organisationId]);
 
+  useEffect(() => {
+    if (initialRecoveryReference) {
+      setActiveRecoveryRef(initialRecoveryReference);
+      onConsumedRecoveryReference?.();
+    }
+  }, [initialRecoveryReference]);
+
   const handleCheckoutPlan = async (plan: any) => {
     if (!organisationId) return;
-    setCheckingOutId(plan.id);
     setFeedback(null);
-    try {
-      if (plan.isFreemium || Number(plan.annualPrice || 0) <= 0) {
+
+    if (plan.isFreemium || Number(plan.annualPrice || 0) <= 0) {
+      setActivatingFreeId(plan.id);
+      try {
         await mobileApiFetch(`/subscriptions/activate-freemium?planId=${plan.id}`, {
           method: 'POST',
           organisationId,
         });
         setFeedback({ ok: true, text: `Activated ${plan.name} package.` });
-      } else {
-        const res = await performMobilePlatformCheckout({
-          purpose: 'LandlordSubscription',
-          amount: Number(plan.annualPrice),
-          provider: gatewayProvider,
-          organisationId,
-          subscriptionPlanId: plan.id,
-        });
-        setFeedback({
-          ok: true,
-          text: res.redirectedToLiveGateway
-            ? `Opened ${gatewayProvider} secure checkout (${res.reference}).`
-            : `Annual ${plan.name} subscription verified (${res.reference})!`,
-        });
+        await loadData();
+      } catch (err: any) {
+        setFeedback({ ok: false, text: err.message || 'Could not activate package.' });
+      } finally {
+        setActivatingFreeId(null);
       }
-      await loadData();
-    } catch (err: any) {
-      setFeedback({ ok: false, text: err.message || 'Could not complete plan upgrade.' });
-    } finally {
-      setCheckingOutId(null);
+      return;
     }
+
+    const provInfo = checkoutConfig?.providers?.[gatewayProvider];
+    if (provInfo && !provInfo.canProceed) {
+      setFeedback({
+        ok: false,
+        text:
+          provInfo.configurationError ||
+          `${gatewayProvider} checkout is unavailable until credentials are configured.`,
+      });
+      return;
+    }
+
+    setActiveCheckoutReq({
+      userId: resolvedUserId || 'authenticated-user',
+      purpose: 'LandlordSubscription',
+      amount: Number(plan.annualPrice),
+      provider: gatewayProvider,
+      itemTitle: `${plan.name} — Annual SaaS Subscription`,
+      organisationId,
+      subscriptionPlanId: plan.id,
+    });
   };
 
   const handleInviteStaff = async () => {
@@ -132,31 +251,64 @@ export const LandlordSubscriptionAndStaffView: React.FC<{
     }
   };
 
+  // Dedicated Full-Screen Hosted Payment Confirmation & Verification Screen (Zero Popups!)
+  if (activeCheckoutReq || activeRecoveryRef) {
+    return (
+      <MobilePaymentCheckoutScreen
+        userId={resolvedUserId || 'authenticated-user'}
+        initialRequest={activeCheckoutReq}
+        recoveryIntent={activeRecoveryRef ? savedPendingIntent : null}
+        recoveryReference={activeRecoveryRef}
+        organisationId={organisationId}
+        onBack={() => {
+          setActiveCheckoutReq(null);
+          setActiveRecoveryRef(null);
+          loadData();
+        }}
+        onVerifiedSuccess={async () => {
+          await loadData();
+        }}
+      />
+    );
+  }
+
   const limits = entitlements?.limits || {};
   const usage = entitlements?.usage || {};
+  const selectedProvBlocked =
+    checkoutConfig?.providers?.[gatewayProvider] != null &&
+    !checkoutConfig.providers[gatewayProvider].canProceed;
 
   return (
     <View style={{ gap: 14 }}>
-      <Text style={[styles.heading, { fontSize: fs(17) }]}>💳 Subscription &amp; Team</Text>
+      <Text style={[styles.heading, { fontSize: fs(17) }]}>Subscription &amp; Team</Text>
 
-      <View style={{ flexDirection: 'row', gap: 8 }}>
-        <TouchableOpacity
-          onPress={() => setSubTab('plan')}
-          style={[styles.tabPill, subTab === 'plan' && styles.tabPillActive]}
-        >
-          <Text style={styles.tabPillText} numberOfLines={1} adjustsFontSizeToFit>
-            📦 Plans &amp; Quotas
+      <SegmentedTabBar
+        activeKey={subTab}
+        onSelect={(k) => setSubTab(k as 'plan' | 'staff')}
+        items={[
+          { key: 'plan', label: 'Plans & Quotas' },
+          { key: 'staff', label: `Team (${staffList.length})` },
+        ]}
+      />
+
+      {savedPendingIntent && (
+        <View style={styles.recoveryCard}>
+          <View style={styles.headerBetween}>
+            <Text style={{ fontWeight: '800', color: COLORS.forest, fontSize: fs(13) }}>
+              Unfinished Checkout ({savedPendingIntent.paymentReference})
+            </Text>
+            <StatusBadge label="Recoverable" tone="warning" />
+          </View>
+          <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
+            {savedPendingIntent.itemTitle} via {savedPendingIntent.provider}
           </Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          onPress={() => setSubTab('staff')}
-          style={[styles.tabPill, subTab === 'staff' && styles.tabPillActive]}
-        >
-          <Text style={styles.tabPillText} numberOfLines={1} adjustsFontSizeToFit>
-            👥 Team ({staffList.length})
-          </Text>
-        </TouchableOpacity>
-      </View>
+          <SecondaryButton
+            icon="refresh-cw"
+            label="Verify Transaction Status"
+            onPress={() => setActiveRecoveryRef(savedPendingIntent.paymentReference)}
+          />
+        </View>
+      )}
 
       {feedback ? (
         <View style={[styles.msgBox, feedback.ok ? styles.msgOk : styles.msgErr]}>
@@ -179,7 +331,7 @@ export const LandlordSubscriptionAndStaffView: React.FC<{
           {entitlements ? (
             <View style={styles.heroCard}>
               <View style={styles.headerBetween}>
-                <View>
+                <View style={{ flex: 1 }}>
                   <Text style={styles.heroMicro}>ACTIVE PACKAGE</Text>
                   <Text style={[styles.heroPlanTitle, { fontSize: fs(20) }]}>
                     {entitlements.planName || 'Starter'}
@@ -195,7 +347,6 @@ export const LandlordSubscriptionAndStaffView: React.FC<{
                 />
               </View>
 
-              {/* 5 Quota Progress Bars */}
               {[
                 ['Properties', usage.usedProperties ?? 0, limits.maxProperties ?? 1],
                 ['Apartments / Units', usage.usedUnits ?? 0, limits.maxUnits ?? 5],
@@ -211,7 +362,10 @@ export const LandlordSubscriptionAndStaffView: React.FC<{
                   limits.monthlyAiRequestsAllowance ?? 20,
                 ],
               ].map(([lbl, used, max]: any) => {
-                const pct = Math.min(100, Math.round((Number(used) / Math.max(1, Number(max))) * 100));
+                const pct = Math.min(
+                  100,
+                  Math.round((Number(used) / Math.max(1, Number(max))) * 100)
+                );
                 return (
                   <View key={lbl} style={{ gap: 4 }}>
                     <View style={styles.headerBetween}>
@@ -231,52 +385,49 @@ export const LandlordSubscriptionAndStaffView: React.FC<{
             </View>
           ) : null}
 
-          <PickerModalField
-            label="Payment Gateway for Annual Subscription"
-            value={gatewayProvider}
-            options={[
-              { value: 'Paystack', label: 'Paystack (Card, Bank Transfer, USSD)' },
-              { value: 'Flutterwave', label: 'Flutterwave (Card, Bank Transfer)' },
-            ]}
-            onSelect={(v) => setGatewayProvider(v as any)}
+          <MobileGatewaySelectorCard
+            selectedProvider={gatewayProvider}
+            onSelectProvider={setGatewayProvider}
+            checkoutConfig={checkoutConfig}
           />
 
-          {plans.map((pl) => (
-            <View key={pl.id} style={styles.card}>
-              <View style={styles.headerBetween}>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.cardTitle, { fontSize: fs(16) }]}>{pl.name}</Text>
-                  <Text style={{ fontSize: fs(12), color: COLORS.slate }}>{pl.description}</Text>
+          {plans.map((pl) => {
+            const isFree = pl.isFreemium || Number(pl.annualPrice || 0) <= 0;
+            return (
+              <View key={pl.id} style={styles.card}>
+                <View style={styles.headerBetween}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.cardTitle, { fontSize: fs(16) }]}>{pl.name}</Text>
+                    <Text style={{ fontSize: fs(12), color: COLORS.slate }}>{pl.description}</Text>
+                  </View>
+                  <Text style={[styles.priceBig, { fontSize: fs(17) }]}>
+                    {isFree ? 'Free' : `${formatNaira(pl.annualPrice)}/yr`}
+                  </Text>
                 </View>
-                <Text style={[styles.priceBig, { fontSize: fs(17) }]}>
-                  {Number(pl.annualPrice || 0) <= 0
-                    ? 'Free'
-                    : `${formatNaira(pl.annualPrice)}/yr`}
+                <Text style={{ fontSize: fs(12), color: COLORS.charcoal }}>
+                  Up to {pl.maxProperties} Properties · {pl.maxUnits} Apartments ·{' '}
+                  {pl.maxStaffAccounts} Staff · {pl.monthlyAiRequestsAllowance} AI Queries/mo
                 </Text>
+                <PrimaryButton
+                  label={
+                    isFree
+                      ? `Activate ${pl.name}`
+                      : selectedProvBlocked
+                      ? `${gatewayProvider} Unconfigured`
+                      : `Subscribe via ${gatewayProvider} (${formatNaira(pl.annualPrice)})`
+                  }
+                  disabled={!isFree && selectedProvBlocked}
+                  loading={activatingFreeId === pl.id}
+                  onPress={() => handleCheckoutPlan(pl)}
+                />
               </View>
-              <Text style={{ fontSize: fs(12), color: COLORS.charcoal }}>
-                ✓ Up to {pl.maxProperties} Properties · {pl.maxUnits} Apartments ·{' '}
-                {pl.maxStaffAccounts} Staff · {pl.monthlyAiRequestsAllowance} AI Queries/mo
-              </Text>
-              <PrimaryButton
-                label={
-                  Number(pl.annualPrice || 0) <= 0
-                    ? `Activate ${pl.name}`
-                    : `Subscribe Annually (${formatNaira(pl.annualPrice)})`
-                }
-                loading={checkingOutId === pl.id}
-                onPress={() => handleCheckoutPlan(pl)}
-              />
-            </View>
-          ))}
+            );
+          })}
         </>
       ) : (
-        /* TEAM & 6 STAFF ROLES */
         <>
           <View style={styles.card}>
-            <Text style={[styles.cardTitle, { fontSize: fs(15.5) }]}>
-              ＋ Invite Staff Member
-            </Text>
+            <Text style={[styles.cardTitle, { fontSize: fs(15.5) }]}>Invite Staff Member</Text>
             <FormField
               label="Staff Full Name"
               value={inviteName}
@@ -325,7 +476,7 @@ export const LandlordSubscriptionAndStaffView: React.FC<{
                     <Text style={[styles.cardTitle, { fontSize: fs(15) }]}>{st.fullName}</Text>
                     <Text style={{ fontSize: fs(12), color: COLORS.slate }}>{st.email}</Text>
                   </View>
-                  <StatusBadge label={st.role} tone="info" icon="👤" />
+                  <StatusBadge label={st.role} tone="info" />
                 </View>
                 {roleDesc ? (
                   <Text style={{ fontSize: fs(12), color: COLORS.slate }}>{roleDesc}</Text>
@@ -354,29 +505,52 @@ export const LandlordSubscriptionAndStaffView: React.FC<{
 
 /**
  * 2. TENANT PAY-AS-YOU-GO NON-EXPIRING AI CREDITS WALLET (BR-TNT-011)
- * CRITICAL CONFIDENTIALITY RULE: Shows ONLY credit price, credits purchased, credits used & remaining balance!
  */
-export const TenantAiCreditsView: React.FC = () => {
+export const TenantAiCreditsView: React.FC<{
+  userId?: string;
+  initialRecoveryReference?: string | null;
+  onConsumedRecoveryReference?: () => void;
+}> = ({ userId, initialRecoveryReference, onConsumedRecoveryReference }) => {
   const { fs } = usePreferences();
   const [wallet, setWallet] = useState<any | null>(null);
   const [config, setConfig] = useState<any | null>(null);
   const [creditsQty, setCreditsQty] = useState('50');
-  const [provider, setProvider] = useState<'Paystack' | 'Flutterwave'>('Paystack');
+  const [provider, setProvider] = useState<MobilePaymentProvider>('Paystack');
+  const [checkoutConfig, setCheckoutConfig] = useState<MobileCheckoutConfig | null>(null);
+  const [savedPendingIntent, setSavedPendingIntent] =
+    useState<PersistedMobilePaymentIntent | null>(null);
+  const [activeCheckoutReq, setActiveCheckoutReq] =
+    useState<MobileCheckoutInitiateInput | null>(null);
+  const [activeRecoveryRef, setActiveRecoveryRef] = useState<string | null>(
+    initialRecoveryReference || null
+  );
+  const [resolvedUserId, setResolvedUserId] = useState<string>(userId || '');
   const [loading, setLoading] = useState(false);
-  const [buying, setBuying] = useState(false);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const loadWallet = async () => {
     setLoading(true);
     try {
-      const [cfg, myW] = await Promise.all([
+      const [cfg, myW, payCfg, meRes] = await Promise.all([
         mobileApiFetch<any>('/ai-credits/config', { skipAuth: true }).catch(() => null),
         mobileApiFetch<any>('/ai-credits/my-wallet').catch(() => null),
+        fetchMobileCheckoutConfig(),
+        userId ? Promise.resolve({ id: userId }) : mobileApiFetch<any>('/auth/me').catch(() => null),
       ]);
+      const uid = userId || meRes?.id || '';
+      setResolvedUserId(uid);
       setConfig(cfg);
       setWallet(myW);
+      if (payCfg) {
+        setCheckoutConfig(payCfg);
+        if (payCfg.defaultProvider) setProvider(payCfg.defaultProvider);
+      }
       if (cfg?.minCreditPurchase && Number(creditsQty) < Number(cfg.minCreditPurchase)) {
         setCreditsQty(String(cfg.minCreditPurchase));
+      }
+      if (uid) {
+        const saved = await loadPendingMobilePayment(uid);
+        setSavedPendingIntent(saved && saved.purpose === 'TenantAiCredits' ? saved : null);
       }
     } finally {
       setLoading(false);
@@ -387,38 +561,68 @@ export const TenantAiCreditsView: React.FC = () => {
     loadWallet();
   }, []);
 
-  const unitPrice = Number(wallet?.pricePerCreditNgn ?? config?.pricePerCreditNgn ?? 20);
+  useEffect(() => {
+    if (initialRecoveryReference) {
+      setActiveRecoveryRef(initialRecoveryReference);
+      onConsumedRecoveryReference?.();
+    }
+  }, [initialRecoveryReference]);
+
+  const unitPrice = Number(wallet?.pricePerCreditNgn ?? config?.pricePerCreditNgn ?? 50);
   const minPurchase = Number(wallet?.minCreditPurchase ?? config?.minCreditPurchase ?? 10);
   const qtyNum = Math.max(minPurchase, Number(creditsQty) || minPurchase);
   const totalNgn = Math.round(qtyNum * unitPrice);
 
-  const handleBuyCredits = async () => {
-    setBuying(true);
+  const handleOpenCreditCheckout = () => {
     setNotice(null);
-    try {
-      const res = await performMobilePlatformCheckout({
-        purpose: 'TenantAiCredits',
-        amount: totalNgn,
-        provider,
-        creditsQuantity: qtyNum,
-      });
+    const provInfo = checkoutConfig?.providers?.[provider];
+    if (provInfo && !provInfo.canProceed) {
       setNotice({
-        ok: true,
-        text: res.redirectedToLiveGateway
-          ? `Opened ${provider} checkout for ${qtyNum} non-expiring credits.`
-          : `Added ${qtyNum} non-expiring AI credits to your wallet!`,
+        ok: false,
+        text:
+          provInfo.configurationError ||
+          `${provider} checkout is unavailable until credentials are configured.`,
       });
-      await loadWallet();
-    } catch (err: any) {
-      setNotice({ ok: false, text: err.message || 'Could not complete credit purchase.' });
-    } finally {
-      setBuying(false);
+      return;
     }
+
+    setActiveCheckoutReq({
+      userId: resolvedUserId || 'authenticated-user',
+      purpose: 'TenantAiCredits',
+      amount: totalNgn,
+      provider,
+      itemTitle: `${qtyNum.toLocaleString()} Pay-As-You-Go AI Credits`,
+      creditsQuantity: qtyNum,
+    });
   };
+
+  // Dedicated Full-Screen Hosted Payment Confirmation & Verification Screen (Zero Popups!)
+  if (activeCheckoutReq || activeRecoveryRef) {
+    return (
+      <MobilePaymentCheckoutScreen
+        userId={resolvedUserId || 'authenticated-user'}
+        initialRequest={activeCheckoutReq}
+        recoveryIntent={activeRecoveryRef ? savedPendingIntent : null}
+        recoveryReference={activeRecoveryRef}
+        onBack={() => {
+          setActiveCheckoutReq(null);
+          setActiveRecoveryRef(null);
+          loadWallet();
+        }}
+        onVerifiedSuccess={async () => {
+          await loadWallet();
+        }}
+      />
+    );
+  }
+
+  const selectedProvBlocked =
+    checkoutConfig?.providers?.[provider] != null &&
+    !checkoutConfig.providers[provider].canProceed;
 
   return (
     <View style={{ gap: 14 }}>
-      <Text style={[styles.heading, { fontSize: fs(19) }]}>🪙 AI House-Hunting Credits</Text>
+      <Text style={[styles.heading, { fontSize: fs(19) }]}>AI House-Hunting Credits</Text>
 
       {loading && !wallet ? (
         <ActivityIndicator size="large" color={COLORS.emerald} />
@@ -435,6 +639,25 @@ export const TenantAiCreditsView: React.FC = () => {
             </Text>
           </View>
 
+          {savedPendingIntent && (
+            <View style={styles.recoveryCard}>
+              <View style={styles.headerBetween}>
+                <Text style={{ fontWeight: '800', color: COLORS.forest, fontSize: fs(13) }}>
+                  Unfinished Checkout ({savedPendingIntent.paymentReference})
+                </Text>
+                <StatusBadge label="Recoverable" tone="warning" />
+              </View>
+              <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
+                {savedPendingIntent.itemTitle} via {savedPendingIntent.provider}
+              </Text>
+              <SecondaryButton
+                icon="refresh-cw"
+                label="Verify Transaction Status"
+                onPress={() => setActiveRecoveryRef(savedPendingIntent.paymentReference)}
+              />
+            </View>
+          )}
+
           {notice ? (
             <View style={[styles.msgBox, notice.ok ? styles.msgOk : styles.msgErr]}>
               <Text
@@ -449,21 +672,28 @@ export const TenantAiCreditsView: React.FC = () => {
             </View>
           ) : null}
 
+          <MobileGatewaySelectorCard
+            selectedProvider={provider}
+            onSelectProvider={setProvider}
+            checkoutConfig={checkoutConfig}
+          />
+
           <View style={styles.card}>
             <Text style={[styles.cardTitle, { fontSize: fs(15.5) }]}>
               Top Up Pay-As-You-Go Credits ({formatNaira(unitPrice)} / credit)
             </Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
               {[25, 50, 100, 250].map((q) => (
                 <TouchableOpacity
                   key={q}
                   onPress={() => setCreditsQty(String(q))}
                   style={[
                     styles.bundleChip,
+                    { flexGrow: 1, minWidth: '46%' },
                     Number(creditsQty) === q && styles.tabPillActive,
                   ]}
                 >
-                  <Text style={{ fontWeight: '800', color: COLORS.forest, fontSize: fs(13) }}>
+                  <Text style={{ fontWeight: '700', color: COLORS.forest, fontSize: fs(13) }}>
                     {q} Credits
                   </Text>
                   <Text style={{ fontSize: fs(11), color: COLORS.slate }}>
@@ -471,7 +701,7 @@ export const TenantAiCreditsView: React.FC = () => {
                   </Text>
                 </TouchableOpacity>
               ))}
-            </ScrollView>
+            </View>
 
             <FormField
               label={`Credits to Purchase (Minimum ${minPurchase})`}
@@ -480,28 +710,22 @@ export const TenantAiCreditsView: React.FC = () => {
               keyboardType="numeric"
             />
 
-            <PickerModalField
-              label="Checkout Gateway"
-              value={provider}
-              options={[
-                { value: 'Paystack', label: 'Paystack' },
-                { value: 'Flutterwave', label: 'Flutterwave' },
-              ]}
-              onSelect={(v) => setProvider(v as any)}
-            />
-
             <PrimaryButton
-              label={`Buy ${qtyNum} Credits (${formatNaira(totalNgn)}) →`}
-              loading={buying}
-              onPress={handleBuyCredits}
+              label={
+                selectedProvBlocked
+                  ? `${provider} Unconfigured`
+                  : `Continue to ${provider} Checkout (${formatNaira(totalNgn)})`
+              }
+              disabled={selectedProvBlocked}
+              onPress={handleOpenCreditCheckout}
             />
           </View>
 
-          {/* Purchase History */}
+          {/* Purchase History (with explicit TEST vs LIVE badge) */}
           <Text style={[styles.cardTitle, { fontSize: fs(15.5) }]}>Credit Purchase History</Text>
           {(wallet?.purchases || []).length === 0 ? (
             <EmptyStateCard
-              icon="🧾"
+              icon="credit-card"
               title="No Credit Purchases Yet"
               message="Your pay-as-you-go AI credit top-ups appear here."
             />
@@ -512,19 +736,26 @@ export const TenantAiCreditsView: React.FC = () => {
                   <Text style={{ fontWeight: '800', fontSize: fs(14.5) }}>
                     +{Number(p.creditsPurchased).toLocaleString()} Credits
                   </Text>
-                  <StatusBadge
-                    label={p.status}
-                    tone={p.status === 'Verified' ? 'success' : 'warning'}
-                  />
+                  <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap' }}>
+                    <StatusBadge
+                      label={p.actualProviderMode === 'LIVE' ? 'LIVE' : 'TEST'}
+                      tone={p.actualProviderMode === 'LIVE' ? 'success' : 'warning'}
+                    />
+                    <StatusBadge
+                      label={p.status}
+                      tone={p.status === 'Verified' ? 'success' : 'warning'}
+                    />
+                  </View>
                 </View>
                 <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
-                  {formatNaira(p.amountPaidNgn)} · {formatShortDate(p.createdAtUtc)}
+                  {formatNaira(p.amountPaidNgn)} · {p.paymentReference} ·{' '}
+                  {formatShortDate(p.createdAtUtc)}
                 </Text>
               </View>
             ))
           )}
 
-          {/* Usage Debit History (Strictly Confidential: Zero tokens, models, FX, or margins!) */}
+          {/* Usage Debit History */}
           <Text style={[styles.cardTitle, { fontSize: fs(15.5) }]}>AI Credit Usage History</Text>
           {(wallet?.usageLogs || []).length === 0 ? (
             <Text style={{ fontSize: fs(12.5), color: COLORS.slate }}>
@@ -561,36 +792,21 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    flexWrap: 'wrap',
     gap: 8,
   },
   heading: {
     fontWeight: '800',
     color: COLORS.charcoal,
   },
-  tabPill: {
-    flex: 1,
-    minHeight: 46,
-    borderRadius: 14,
-    backgroundColor: COLORS.white,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   tabPillActive: {
     backgroundColor: COLORS.lightMint,
     borderColor: COLORS.emerald,
   },
-  tabPillText: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: COLORS.forest,
-  },
   heroCard: {
-    backgroundColor: COLORS.forest,
-    borderRadius: 22,
     padding: 16,
     gap: 8,
+    ...FLAT_GLOSS.darkHero,
   },
   heroMicro: {
     fontSize: 11,
@@ -604,22 +820,35 @@ const styles = StyleSheet.create({
   },
   quotaTrack: {
     height: 8,
-    borderRadius: 999,
+    borderRadius: 4,
     backgroundColor: 'rgba(255,255,255,0.18)',
     overflow: 'hidden',
   },
   quotaFill: {
     height: 8,
-    borderRadius: 999,
+    borderRadius: 4,
     backgroundColor: COLORS.mintAccent,
   },
   card: {
-    backgroundColor: COLORS.white,
-    borderRadius: 20,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
     padding: 15,
     gap: 9,
+    ...FLAT_GLOSS.card,
+  },
+  recoveryCard: {
+    padding: 14,
+    gap: 8,
+    borderRadius: 8,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1.5,
+    borderColor: '#F59E0B',
+  },
+  testModeBox: {
+    padding: 12,
+    gap: 4,
+    borderRadius: 6,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#F59E0B',
   },
   cardTitle: {
     fontWeight: '800',
@@ -631,19 +860,16 @@ const styles = StyleSheet.create({
   },
   bundleChip: {
     minWidth: 105,
-    minHeight: 56,
-    borderRadius: 14,
-    backgroundColor: COLORS.warmIvory,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
+    minHeight: 54,
     paddingHorizontal: 12,
     paddingVertical: 8,
     justifyContent: 'center',
+    ...FLAT_GLOSS.subCard,
   },
   msgBox: {
-    borderRadius: 14,
+    borderRadius: 8,
     padding: 12,
-    borderWidth: 1.5,
+    borderWidth: 1,
   },
   msgOk: {
     backgroundColor: COLORS.softMint,

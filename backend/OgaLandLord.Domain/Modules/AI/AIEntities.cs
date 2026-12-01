@@ -68,9 +68,12 @@ public class TenantAiCreditWallet : BaseEntity
 {
     public Guid UserId { get; set; }
     public decimal BalanceCredits { get; set; }
+    public decimal LiveBalanceCredits { get; set; }
+    public decimal TestBalanceCredits { get; set; }
     public decimal TotalCreditsPurchased { get; set; }
     public decimal TotalCreditsUsed { get; set; }
     public decimal TotalAmountSpentNgn { get; set; }
+    public decimal TotalLiveAmountSpentNgn { get; set; }
     public DateTime? LastTopUpAtUtc { get; set; }
     public DateTime? LastUsedAtUtc { get; set; }
 }
@@ -84,6 +87,9 @@ public class TenantAiCreditPurchase : BaseEntity
     public decimal PricePerCreditNgn { get; set; }
     public decimal AmountPaidNgn { get; set; }
     public string Currency { get; set; } = "NGN";
+    public string ApplicationMode { get; set; } = "TEST"; // TEST | LIVE
+    public string ActualProviderMode { get; set; } = "TEST"; // TEST | LIVE
+    public bool IsTestEntitlement { get; set; }
     public PaymentStatus PaymentStatus { get; set; } = PaymentStatus.Initiated;
     public DateTime? VerifiedAtUtc { get; set; }
 }

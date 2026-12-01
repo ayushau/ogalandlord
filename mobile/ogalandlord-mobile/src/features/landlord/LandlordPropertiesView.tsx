@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
-  Modal,
   Platform,
   ScrollView,
   StyleSheet,
@@ -13,7 +12,7 @@ import {
   View,
 } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
-import { COLORS, formatNaira, formatShortDate } from '../../theme/colors';
+import { COLORS, FLAT_GLOSS, formatNaira, formatShortDate } from '../../theme/colors';
 import {
   FURNISHING_OPTIONS,
   PROPERTY_CONDITION_OPTIONS,
@@ -37,6 +36,7 @@ import {
   EmptyStateCard,
   FormField,
   ImageLightboxModal,
+  MobileSubScreenHeader,
   PickerModalField,
   PickerOption,
   PrimaryButton,
@@ -792,6 +792,683 @@ export const LandlordPropertiesView: React.FC<{
   const selectedProperty = properties.find((p) => p.id === selectedPropertyId) || null;
   const currentLgaOptions = lgasByState[pState] || [];
 
+  if (lightboxOpen) {
+    return (
+      <ImageLightboxModal
+        visible
+        images={lightboxImages}
+        initialIndex={lightboxIndex}
+        onClose={() => setLightboxOpen(false)}
+      />
+    );
+  }
+
+  if (propModalOpen) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title={editingProperty ? 'Edit Property' : 'Add New Property'}
+          subtitle="Register property location across 36 States + FCT & 774 LGAs"
+          backLabel="Back to Properties"
+          onBack={() => setPropModalOpen(false)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <FormField
+            label="Property Name"
+            value={pName}
+            onChangeText={setPName}
+            placeholder="e.g. Orchid Court Apartments"
+            autoCapitalize="words"
+          />
+
+          <PickerModalField
+            label="Property Type (12 BRS Categories)"
+            value={pType}
+            options={PROPERTY_TYPE_OPTIONS}
+            onSelect={setPType}
+          />
+
+          <PickerModalField
+            label="Building Condition"
+            value={pCondition}
+            options={PROPERTY_CONDITION_OPTIONS}
+            onSelect={setPCondition}
+          />
+
+          <PickerModalField
+            label="Nigerian State (36 States + FCT)"
+            value={pState}
+            options={stateOptions}
+            searchable
+            onSelect={(st) => {
+              setPState(st);
+              const firstLga = lgasByState[st]?.[0]?.value || '';
+              setPLga(firstLga);
+              ensureLgasForState(st);
+            }}
+          />
+
+          {loadingLgas ? (
+            <ActivityIndicator size="small" color={COLORS.emerald} />
+          ) : currentLgaOptions.length > 0 ? (
+            <PickerModalField
+              label="Local Government Area (774 LGAs)"
+              value={pLga}
+              options={currentLgaOptions}
+              searchable
+              onSelect={setPLga}
+            />
+          ) : (
+            <FormField
+              label="City / Local Government Area (LGA)"
+              value={pLga}
+              onChangeText={setPLga}
+              placeholder="e.g. Ikeja"
+            />
+          )}
+
+          <FormField
+            label="Neighbourhood / Area"
+            value={pNeighbourhood}
+            onChangeText={setPNeighbourhood}
+            placeholder="e.g. Lekki Phase 1"
+            autoCapitalize="words"
+          />
+
+          <FormField
+            label="Estate or Landmark (Optional)"
+            value={pEstate}
+            onChangeText={setPEstate}
+            placeholder="e.g. Royal Pine Estate"
+            autoCapitalize="words"
+          />
+
+          <FormField
+            label="Street Address"
+            value={pStreet}
+            onChangeText={setPStreet}
+            placeholder="e.g. 14 Admiralty Way"
+          />
+
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <View style={{ flex: 1 }}>
+              <FormField
+                label="Year Built"
+                value={pYearBuilt}
+                onChangeText={setPYearBuilt}
+                keyboardType="numeric"
+              />
+            </View>
+            <View style={{ flex: 1 }}>
+              <FormField
+                label="Parking Spaces"
+                value={pParking}
+                onChangeText={setPParking}
+                keyboardType="numeric"
+              />
+            </View>
+          </View>
+
+          <View style={styles.amenityBox}>
+            <Text style={[styles.microLabel, { marginBottom: 4 }]}>PROPERTY AMENITIES</Text>
+            {[
+              ['Borehole Water', pBorehole, setPBorehole],
+              ['24hr Security', pSecurity, setPSecurity],
+              ['Standby Generator', pGenerator, setPGenerator],
+            ].map(([lbl, val, setter]: any) => (
+              <View key={lbl} style={styles.switchRow}>
+                <Text style={{ fontSize: fs(13.5), fontWeight: '700', color: COLORS.charcoal }}>
+                  {lbl}
+                </Text>
+                <Switch
+                  value={val}
+                  onValueChange={setter}
+                  trackColor={{ false: '#CBD5D0', true: COLORS.emerald }}
+                />
+              </View>
+            ))}
+          </View>
+
+          <FormField
+            label="Short Description (Optional)"
+            value={pDesc}
+            onChangeText={setPDesc}
+            placeholder="Describe access roads, power & compound rules"
+            multiline
+          />
+
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <SecondaryButton
+              label="Cancel"
+              onPress={() => setPropModalOpen(false)}
+              style={{ flex: 1 }}
+            />
+            <PrimaryButton
+              label={editingProperty ? 'Save Changes' : 'Save Property'}
+              loading={savingProp}
+              onPress={handleSaveProperty}
+              style={{ flex: 1.4 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
+  if (unitModalOpen) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title={editingUnit ? `Edit ${editingUnit.unitNumber}` : 'Add Apartment / Unit'}
+          subtitle="Configure bedrooms, rent cycle, service charge & caution deposit"
+          backLabel="Back to Property"
+          onBack={() => setUnitModalOpen(false)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <FormField
+            label="Apartment Label / Number"
+            value={uNumber}
+            onChangeText={setUNumber}
+            placeholder="e.g. Flat 2A or Suite 4"
+          />
+
+          <PickerModalField
+            label="Apartment Type"
+            value={uType}
+            options={PROPERTY_TYPE_OPTIONS}
+            onSelect={setUType}
+          />
+
+          <PickerModalField
+            label="Furnishing Level"
+            value={uFurnishing}
+            options={FURNISHING_OPTIONS}
+            onSelect={setUFurnishing}
+          />
+
+          <PickerModalField
+            label="Condition"
+            value={uCondition}
+            options={PROPERTY_CONDITION_OPTIONS}
+            onSelect={setUCondition}
+          />
+
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <View style={{ flex: 1 }}>
+              <FormField label="Bedrooms" value={uBeds} onChangeText={setUBeds} keyboardType="numeric" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <FormField label="Bathrooms" value={uBaths} onChangeText={setUBaths} keyboardType="numeric" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <FormField label="Toilets" value={uToilets} onChangeText={setUToilets} keyboardType="numeric" />
+            </View>
+          </View>
+
+          <FormField
+            label="Floor Area in sqm (Optional)"
+            value={uFloorArea}
+            onChangeText={setUFloorArea}
+            keyboardType="numeric"
+            placeholder="e.g. 120"
+          />
+
+          <PickerModalField
+            label="Rent Billing Cycle"
+            value={uCycle}
+            options={RENT_CYCLE_OPTIONS}
+            onSelect={setUCycle}
+          />
+
+          <FormField
+            label="Standard Rent Amount (₦)"
+            value={uRent}
+            onChangeText={setURent}
+            keyboardType="numeric"
+            helperText="Settled directly between tenant & landlord off-platform."
+          />
+
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <View style={{ flex: 1 }}>
+              <FormField
+                label="Annual Service Charge (₦)"
+                value={uService}
+                onChangeText={setUService}
+                keyboardType="numeric"
+              />
+            </View>
+            <View style={{ flex: 1 }}>
+              <FormField
+                label="Caution Deposit (₦)"
+                value={uDeposit}
+                onChangeText={setUDeposit}
+                keyboardType="numeric"
+              />
+            </View>
+          </View>
+
+          <FormField
+            label="Legal Fee (₦)"
+            value={uLegal}
+            onChangeText={setULegal}
+            keyboardType="numeric"
+          />
+
+          {!editingUnit ? (
+            <View style={styles.switchRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: fs(13.5), fontWeight: '800', color: COLORS.charcoal }}>
+                  Publish to Verified Marketplace
+                </Text>
+                <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
+                  List vacant apartment for verified house seekers
+                </Text>
+              </View>
+              <Switch
+                value={uPublishMkt}
+                onValueChange={setUPublishMkt}
+                trackColor={{ false: '#CBD5D0', true: COLORS.emerald }}
+              />
+            </View>
+          ) : null}
+
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <SecondaryButton label="Cancel" onPress={() => setUnitModalOpen(false)} style={{ flex: 1 }} />
+            <PrimaryButton
+              label={editingUnit ? 'Save Changes' : 'Create Apartment'}
+              loading={savingUnit}
+              onPress={handleSaveUnit}
+              style={{ flex: 1.4 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
+  if (cloneTargetUnit) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title={`Clone "${cloneTargetUnit.unitNumber}"`}
+          subtitle="Copies bedrooms, rent, service charge, deposit, utility bills & custom charges"
+          backLabel="Back to Property"
+          onBack={() => setCloneTargetUnit(null)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <FormField
+            label="How many copies? (1 to 20)"
+            value={cloneCount}
+            onChangeText={setCloneCount}
+            keyboardType="numeric"
+          />
+          {Number(cloneCount) === 1 ? (
+            <FormField
+              label="New Apartment Number (Optional — auto-numbered if blank)"
+              value={cloneCustomNumber}
+              onChangeText={setCloneCustomNumber}
+              placeholder="e.g. Flat 2B"
+            />
+          ) : null}
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <SecondaryButton label="Cancel" onPress={() => setCloneTargetUnit(null)} style={{ flex: 1 }} />
+            <PrimaryButton
+              label="Clone Apartment"
+              loading={cloningUnit}
+              onPress={handleCloneUnit}
+              style={{ flex: 1.4 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
+  if (vacantTargetUnit) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title={`Mark "${vacantTargetUnit.unitNumber}" Vacant`}
+          subtitle="Set the explicit vacancy date for this apartment"
+          backLabel="Back to Property"
+          onBack={() => setVacantTargetUnit(null)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <FormField
+            label="Explicit Vacant Date (YYYY-MM-DD)"
+            value={vacantDateStr}
+            onChangeText={setVacantDateStr}
+            placeholder="2026-12-01"
+            autoCapitalize="none"
+          />
+          {vacantTargetUnit.derivedOccupied ? (
+            <View style={styles.switchRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: fs(13), fontWeight: '800', color: COLORS.error }}>
+                  End Active Tenancy Immediately?
+                </Text>
+                <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
+                  Closes the current ongoing lease on this apartment
+                </Text>
+              </View>
+              <Switch
+                value={endActiveTenancyNow}
+                onValueChange={setEndActiveTenancyNow}
+                trackColor={{ false: '#CBD5D0', true: COLORS.error }}
+              />
+            </View>
+          ) : null}
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <SecondaryButton label="Cancel" onPress={() => setVacantTargetUnit(null)} style={{ flex: 1 }} />
+            <PrimaryButton
+              label="Confirm Vacant Date"
+              loading={savingVacant}
+              onPress={handleConfirmMarkVacant}
+              style={{ flex: 1.4 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
+  if (billsUnit) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title={`Bills & Charges — ${billsUnit.unitNumber}`}
+          subtitle="Configure recurring apartment utility bills and one-off custom move-in charges"
+          backLabel="Back to Property"
+          onBack={() => setBillsUnit(null)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <Text style={styles.microLabel}>EXISTING RECURRING UTILITY BILLS</Text>
+          {(billsUnit.bills || []).length === 0 ? (
+            <Text style={{ fontSize: fs(12.5), color: COLORS.slate }}>
+              No recurring utility bills configured yet.
+            </Text>
+          ) : (
+            (billsUnit.bills || []).map((b: any) => (
+              <View key={b.id} style={styles.listRowBetween}>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: fs(13.5), fontWeight: '800' }}>
+                    {b.billName} ({b.category})
+                  </Text>
+                  <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
+                    {formatNaira(b.amount)} · {b.cycle}
+                  </Text>
+                </View>
+                <TouchableOpacity onPress={() => handleDeleteBill(billsUnit.id, b.id)}>
+                  <Text style={{ color: COLORS.error, fontWeight: '800' }}>Remove</Text>
+                </TouchableOpacity>
+              </View>
+            ))
+          )}
+
+          <View style={styles.divider} />
+          <Text style={styles.microLabel}>ADD RECURRING UTILITY BILL</Text>
+          <PickerModalField
+            label="Utility Category"
+            value={billCategory}
+            options={UTILITY_BILL_CATEGORIES}
+            onSelect={(cat) => {
+              setBillCategory(cat);
+              setBillName(`${cat} Levy`);
+            }}
+          />
+          <FormField
+            label="Bill Name"
+            value={billName}
+            onChangeText={setBillName}
+            placeholder="e.g. LAWMA Waste Levy"
+          />
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <View style={{ flex: 1 }}>
+              <FormField
+                label="Amount (₦)"
+                value={billAmount}
+                onChangeText={setBillAmount}
+                keyboardType="numeric"
+              />
+            </View>
+            <View style={{ flex: 1 }}>
+              <PickerModalField
+                label="Billing Cycle"
+                value={billCycle}
+                options={RENT_CYCLE_OPTIONS}
+                onSelect={setBillCycle}
+              />
+            </View>
+          </View>
+          <PrimaryButton
+            icon="plus"
+            label="Add Recurring Utility Bill"
+            loading={savingBillOrCharge}
+            onPress={handleAddBill}
+          />
+
+          <View style={styles.divider} />
+          <Text style={styles.microLabel}>CUSTOM MOVE-IN / OTHER CHARGES</Text>
+          {(billsUnit.otherCharges || []).map((c: any) => (
+            <View key={c.id} style={styles.listRowBetween}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: fs(13.5), fontWeight: '800' }}>{c.chargeName}</Text>
+                <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
+                  {formatNaira(c.amount)} · {c.isRefundable ? 'Refundable' : 'Non-refundable'}
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => handleDeleteCustomCharge(billsUnit.id, c.id)}>
+                <Text style={{ color: COLORS.error, fontWeight: '800' }}>Remove</Text>
+              </TouchableOpacity>
+            </View>
+          ))}
+          <FormField
+            label="Custom Charge Name"
+            value={chargeName}
+            onChangeText={setChargeName}
+            placeholder="e.g. Estate Gate Card Fee"
+          />
+          <FormField
+            label="Charge Amount (₦)"
+            value={chargeAmount}
+            onChangeText={setChargeAmount}
+            keyboardType="numeric"
+          />
+          <View style={styles.switchRow}>
+            <Text style={{ fontSize: fs(13), fontWeight: '700' }}>Refundable Deposit?</Text>
+            <Switch
+              value={chargeRefundable}
+              onValueChange={setChargeRefundable}
+              trackColor={{ false: '#CBD5D0', true: COLORS.emerald }}
+            />
+          </View>
+          <SecondaryButton
+            icon="plus"
+            label="Add Custom Charge"
+            onPress={handleAddCustomCharge}
+          />
+        </View>
+      </View>
+    );
+  }
+
+  if (studioUnit) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title={`5-Picture Studio — ${studioUnit.unitNumber}`}
+          subtitle={`${studioPhotos.length}/5 uploaded · First picture is the cover photo`}
+          backLabel="Back to Property"
+          onBack={() => setStudioUnit(null)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          {studioPhotos.length < 5 && !stagedImage ? (
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <PrimaryButton
+                icon="camera"
+                label="Take Photo"
+                onPress={() => pickPhotoFromCameraOrGallery(true)}
+                style={{ flex: 1 }}
+              />
+              <SecondaryButton
+                icon="image"
+                label="Pick Gallery"
+                onPress={() => pickPhotoFromCameraOrGallery(false)}
+                style={{ flex: 1 }}
+              />
+            </View>
+          ) : null}
+
+          {stagedImage ? (
+            <View style={styles.stagedPhotoCard}>
+              <Image
+                source={{ uri: stagedImage.uri }}
+                style={{ width: '100%', height: 170, borderRadius: 8 }}
+                resizeMode="cover"
+              />
+              <FormField
+                label="Add Photo Caption"
+                value={stagedCaption}
+                onChangeText={setStagedCaption}
+                placeholder="e.g. Spacious Living Room with POP Ceiling"
+              />
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                <SecondaryButton
+                  label="Cancel"
+                  onPress={() => setStagedImage(null)}
+                  style={{ flex: 1 }}
+                />
+                <PrimaryButton
+                  icon="upload"
+                  label="Upload to Cloud"
+                  loading={uploadingPhoto}
+                  onPress={handleUploadStagedStudioPhoto}
+                  style={{ flex: 1.5 }}
+                />
+              </View>
+            </View>
+          ) : null}
+
+          {loadingPhotos ? (
+            <ActivityIndicator size="large" color={COLORS.emerald} />
+          ) : studioPhotos.length === 0 ? (
+            <EmptyStateCard
+              icon="image"
+              title="No Apartment Photos Yet"
+              message="Upload up to 5 clear photos (living room, bedroom, kitchen, bathroom, compound) to build trust with prospective tenants."
+            />
+          ) : (
+            studioPhotos.map((ph, idx) => (
+              <View key={ph.id} style={styles.studioItemCard}>
+                <TouchableOpacity
+                  onPress={() => {
+                    setLightboxImages(
+                      studioPhotos.map((x) => ({ url: x.url, caption: x.caption }))
+                    );
+                    setLightboxIndex(idx);
+                    setLightboxOpen(true);
+                  }}
+                >
+                  <Image
+                    source={{ uri: ph.url }}
+                    style={styles.studioThumb}
+                    resizeMode="cover"
+                  />
+                </TouchableOpacity>
+
+                <View style={{ flex: 1, gap: 6 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <StatusBadge
+                      label={idx === 0 ? 'Cover Photo' : `Slot ${idx + 1} of 5`}
+                      tone={idx === 0 ? 'success' : 'neutral'}
+                    />
+                  </View>
+
+                  {editingCaptionPhotoId === ph.id ? (
+                    <View style={{ flexDirection: 'row', gap: 6 }}>
+                      <TextInput
+                        value={editingCaptionText}
+                        onChangeText={setEditingCaptionText}
+                        style={[styles.inlineCaptionInput, { flex: 1 }]}
+                        placeholder="Enter caption"
+                      />
+                      <TouchableOpacity
+                        onPress={() =>
+                          handleReorderOrCaptionPhoto(ph.id, { caption: editingCaptionText })
+                        }
+                        style={styles.miniActionChip}
+                      >
+                        <Text style={styles.miniActionChipText}>Save</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ) : (
+                    <Text style={{ fontSize: fs(13), fontWeight: '700', color: COLORS.charcoal }}>
+                      {ph.caption || 'No caption'}
+                    </Text>
+                  )}
+
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    <TouchableOpacity
+                      onPress={() => {
+                        setEditingCaptionPhotoId(ph.id);
+                        setEditingCaptionText(ph.caption || '');
+                      }}
+                      style={styles.miniActionChip}
+                    >
+                      <Text style={styles.miniActionChipText}>Caption</Text>
+                    </TouchableOpacity>
+
+                    {idx > 0 ? (
+                      <TouchableOpacity
+                        onPress={() =>
+                          handleReorderOrCaptionPhoto(ph.id, { makePrimary: true })
+                        }
+                        style={styles.miniActionChip}
+                      >
+                        <Text style={styles.miniActionChipText}>Make Cover</Text>
+                      </TouchableOpacity>
+                    ) : null}
+
+                    {idx > 0 ? (
+                      <TouchableOpacity
+                        onPress={() =>
+                          handleReorderOrCaptionPhoto(ph.id, { moveDirection: -1 })
+                        }
+                        style={styles.miniActionChip}
+                      >
+                        <Text style={styles.miniActionChipText}>↑</Text>
+                      </TouchableOpacity>
+                    ) : null}
+
+                    {idx < studioPhotos.length - 1 ? (
+                      <TouchableOpacity
+                        onPress={() =>
+                          handleReorderOrCaptionPhoto(ph.id, { moveDirection: 1 })
+                        }
+                        style={styles.miniActionChip}
+                      >
+                        <Text style={styles.miniActionChipText}>↓</Text>
+                      </TouchableOpacity>
+                    ) : null}
+
+                    <TouchableOpacity
+                      onPress={() => handleDeleteStudioPhoto(ph.id)}
+                      style={[styles.miniActionChip, { backgroundColor: COLORS.errorBg }]}
+                    >
+                      <Text style={[styles.miniActionChipText, { color: COLORS.error }]}>
+                        Delete
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              </View>
+            ))
+          )}
+        </View>
+      </View>
+    );
+  }
+
   return (
     <View style={{ gap: 14 }}>
       {feedback ? (
@@ -1155,717 +1832,6 @@ export const LandlordPropertiesView: React.FC<{
         </View>
       )}
 
-      {/* MODAL 1: ADD / EDIT PROPERTY (36 States + FCT & 774 LGAs, 12 Types, Conditions, Amenities) */}
-      <Modal
-        visible={propModalOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setPropModalOpen(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.headerBetween}>
-              <Text style={[styles.sectionHeading, { fontSize: fs(17) }]}>
-                {editingProperty ? 'Edit Property' : 'Add New Property'}
-              </Text>
-              <TouchableOpacity
-                onPress={() => setPropModalOpen(false)}
-                style={styles.closeBtn}
-              >
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView style={{ maxHeight: 500 }} contentContainerStyle={{ gap: 12, paddingVertical: 8 }}>
-              <FormField
-                label="Property Name"
-                value={pName}
-                onChangeText={setPName}
-                placeholder="e.g. Orchid Court Apartments"
-                autoCapitalize="words"
-              />
-
-              <PickerModalField
-                label="Property Type (12 BRS Categories)"
-                value={pType}
-                options={PROPERTY_TYPE_OPTIONS}
-                onSelect={setPType}
-              />
-
-              <PickerModalField
-                label="Building Condition"
-                value={pCondition}
-                options={PROPERTY_CONDITION_OPTIONS}
-                onSelect={setPCondition}
-              />
-
-              <PickerModalField
-                label="Nigerian State (36 States + FCT)"
-                value={pState}
-                options={stateOptions}
-                searchable
-                onSelect={(st) => {
-                  setPState(st);
-                  const firstLga = lgasByState[st]?.[0]?.value || '';
-                  setPLga(firstLga);
-                  ensureLgasForState(st);
-                }}
-              />
-
-              {loadingLgas ? (
-                <ActivityIndicator size="small" color={COLORS.emerald} />
-              ) : currentLgaOptions.length > 0 ? (
-                <PickerModalField
-                  label="Local Government Area (774 LGAs)"
-                  value={pLga}
-                  options={currentLgaOptions}
-                  searchable
-                  onSelect={setPLga}
-                />
-              ) : (
-                <FormField
-                  label="City / Local Government Area (LGA)"
-                  value={pLga}
-                  onChangeText={setPLga}
-                  placeholder="e.g. Ikeja"
-                />
-              )}
-
-              <FormField
-                label="Neighbourhood / Area"
-                value={pNeighbourhood}
-                onChangeText={setPNeighbourhood}
-                placeholder="e.g. Lekki Phase 1"
-                autoCapitalize="words"
-              />
-
-              <FormField
-                label="Estate or Landmark (Optional)"
-                value={pEstate}
-                onChangeText={setPEstate}
-                placeholder="e.g. Royal Pine Estate"
-                autoCapitalize="words"
-              />
-
-              <FormField
-                label="Street Address"
-                value={pStreet}
-                onChangeText={setPStreet}
-                placeholder="e.g. 14 Admiralty Way"
-              />
-
-              <View style={{ flexDirection: 'row', gap: 10 }}>
-                <View style={{ flex: 1 }}>
-                  <FormField
-                    label="Year Built"
-                    value={pYearBuilt}
-                    onChangeText={setPYearBuilt}
-                    keyboardType="numeric"
-                  />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <FormField
-                    label="Parking Spaces"
-                    value={pParking}
-                    onChangeText={setPParking}
-                    keyboardType="numeric"
-                  />
-                </View>
-              </View>
-
-              {/* Core BRS Amenities */}
-              <View style={styles.amenityBox}>
-                <Text style={[styles.microLabel, { marginBottom: 4 }]}>PROPERTY AMENITIES</Text>
-                {[
-                  ['💧 Borehole Water', pBorehole, setPBorehole],
-                  ['🛡️ 24hr Security', pSecurity, setPSecurity],
-                  ['⚡ Standby Generator', pGenerator, setPGenerator],
-                ].map(([lbl, val, setter]: any) => (
-                  <View key={lbl} style={styles.switchRow}>
-                    <Text style={{ fontSize: fs(13.5), fontWeight: '700', color: COLORS.charcoal }}>
-                      {lbl}
-                    </Text>
-                    <Switch
-                      value={val}
-                      onValueChange={setter}
-                      trackColor={{ false: '#CBD5D0', true: COLORS.emerald }}
-                    />
-                  </View>
-                ))}
-              </View>
-
-              <FormField
-                label="Short Description (Optional)"
-                value={pDesc}
-                onChangeText={setPDesc}
-                placeholder="Describe access roads, power & compound rules"
-                multiline
-              />
-            </ScrollView>
-
-            <PrimaryButton
-              label={editingProperty ? 'Save Property Changes' : 'Save Property'}
-              loading={savingProp}
-              onPress={handleSaveProperty}
-              style={{ marginTop: 10 }}
-            />
-          </View>
-        </View>
-      </Modal>
-
-      {/* MODAL 2: ADD / EDIT APARTMENT */}
-      <Modal
-        visible={unitModalOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setUnitModalOpen(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.headerBetween}>
-              <Text style={[styles.sectionHeading, { fontSize: fs(17) }]}>
-                {editingUnit ? `Edit ${editingUnit.unitNumber}` : 'Add Apartment / Unit'}
-              </Text>
-              <TouchableOpacity onPress={() => setUnitModalOpen(false)} style={styles.closeBtn}>
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView style={{ maxHeight: 500 }} contentContainerStyle={{ gap: 12, paddingVertical: 8 }}>
-              <FormField
-                label="Apartment Label / Number"
-                value={uNumber}
-                onChangeText={setUNumber}
-                placeholder="e.g. Flat 2A or Suite 4"
-              />
-
-              <PickerModalField
-                label="Apartment Type"
-                value={uType}
-                options={PROPERTY_TYPE_OPTIONS}
-                onSelect={setUType}
-              />
-
-              <PickerModalField
-                label="Furnishing Level"
-                value={uFurnishing}
-                options={FURNISHING_OPTIONS}
-                onSelect={setUFurnishing}
-              />
-
-              <PickerModalField
-                label="Condition"
-                value={uCondition}
-                options={PROPERTY_CONDITION_OPTIONS}
-                onSelect={setUCondition}
-              />
-
-              <View style={{ flexDirection: 'row', gap: 8 }}>
-                <View style={{ flex: 1 }}>
-                  <FormField label="Bedrooms" value={uBeds} onChangeText={setUBeds} keyboardType="numeric" />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <FormField label="Bathrooms" value={uBaths} onChangeText={setUBaths} keyboardType="numeric" />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <FormField label="Toilets" value={uToilets} onChangeText={setUToilets} keyboardType="numeric" />
-                </View>
-              </View>
-
-              <FormField
-                label="Floor Area in sqm (Optional)"
-                value={uFloorArea}
-                onChangeText={setUFloorArea}
-                keyboardType="numeric"
-                placeholder="e.g. 120"
-              />
-
-              <PickerModalField
-                label="Rent Billing Cycle"
-                value={uCycle}
-                options={RENT_CYCLE_OPTIONS}
-                onSelect={setUCycle}
-              />
-
-              <FormField
-                label="Standard Rent Amount (₦)"
-                value={uRent}
-                onChangeText={setURent}
-                keyboardType="numeric"
-                helperText="Settled directly between tenant & landlord off-platform."
-              />
-
-              <View style={{ flexDirection: 'row', gap: 10 }}>
-                <View style={{ flex: 1 }}>
-                  <FormField
-                    label="Annual Service Charge (₦)"
-                    value={uService}
-                    onChangeText={setUService}
-                    keyboardType="numeric"
-                  />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <FormField
-                    label="Caution Deposit (₦)"
-                    value={uDeposit}
-                    onChangeText={setUDeposit}
-                    keyboardType="numeric"
-                  />
-                </View>
-              </View>
-
-              <FormField
-                label="Legal Fee (₦)"
-                value={uLegal}
-                onChangeText={setULegal}
-                keyboardType="numeric"
-              />
-
-              {!editingUnit ? (
-                <View style={styles.switchRow}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={{ fontSize: fs(13.5), fontWeight: '800', color: COLORS.charcoal }}>
-                      🌐 Publish to Verified Marketplace
-                    </Text>
-                    <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
-                      List vacant apartment for verified house seekers
-                    </Text>
-                  </View>
-                  <Switch
-                    value={uPublishMkt}
-                    onValueChange={setUPublishMkt}
-                    trackColor={{ false: '#CBD5D0', true: COLORS.emerald }}
-                  />
-                </View>
-              ) : null}
-            </ScrollView>
-
-            <PrimaryButton
-              label={editingUnit ? 'Save Apartment Changes' : 'Create Apartment'}
-              loading={savingUnit}
-              onPress={handleSaveUnit}
-              style={{ marginTop: 10 }}
-            />
-          </View>
-        </View>
-      </Modal>
-
-      {/* MODAL 3: CLONE APARTMENT */}
-      <Modal
-        visible={Boolean(cloneTargetUnit)}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setCloneTargetUnit(null)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.headerBetween}>
-              <Text style={[styles.sectionHeading, { fontSize: fs(17) }]}>
-                📑 Clone "{cloneTargetUnit?.unitNumber}"
-              </Text>
-              <TouchableOpacity onPress={() => setCloneTargetUnit(null)} style={styles.closeBtn}>
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-            <View style={{ gap: 12, marginTop: 8 }}>
-              <Text style={{ fontSize: fs(13), color: COLORS.slate }}>
-                Copies bedrooms, rent, service charge, caution deposit, recurring utility bills, and custom charges into new vacant apartment(s).
-              </Text>
-              <FormField
-                label="How many copies? (1 to 20)"
-                value={cloneCount}
-                onChangeText={setCloneCount}
-                keyboardType="numeric"
-              />
-              {Number(cloneCount) === 1 ? (
-                <FormField
-                  label="New Apartment Number (Optional — auto-numbered if blank)"
-                  value={cloneCustomNumber}
-                  onChangeText={setCloneCustomNumber}
-                  placeholder="e.g. Flat 2B"
-                />
-              ) : null}
-              <PrimaryButton
-                label="Clone Apartment Now"
-                loading={cloningUnit}
-                onPress={handleCloneUnit}
-              />
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* MODAL 4: MARK APARTMENT VACANT WITH EXPLICIT VACANT DATE */}
-      <Modal
-        visible={Boolean(vacantTargetUnit)}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setVacantTargetUnit(null)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.headerBetween}>
-              <Text style={[styles.sectionHeading, { fontSize: fs(17) }]}>
-                📅 Mark "{vacantTargetUnit?.unitNumber}" Vacant
-              </Text>
-              <TouchableOpacity onPress={() => setVacantTargetUnit(null)} style={styles.closeBtn}>
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-            <View style={{ gap: 12, marginTop: 8 }}>
-              <FormField
-                label="Explicit Vacant Date (YYYY-MM-DD)"
-                value={vacantDateStr}
-                onChangeText={setVacantDateStr}
-                placeholder="2026-12-01"
-                autoCapitalize="none"
-              />
-              {vacantTargetUnit?.derivedOccupied ? (
-                <View style={styles.switchRow}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={{ fontSize: fs(13), fontWeight: '800', color: COLORS.error }}>
-                      End Active Tenancy Immediately?
-                    </Text>
-                    <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
-                      Closes the current ongoing lease on this apartment
-                    </Text>
-                  </View>
-                  <Switch
-                    value={endActiveTenancyNow}
-                    onValueChange={setEndActiveTenancyNow}
-                    trackColor={{ false: '#CBD5D0', true: COLORS.error }}
-                  />
-                </View>
-              ) : null}
-              <PrimaryButton
-                label="Confirm Vacant Date"
-                loading={savingVacant}
-                onPress={handleConfirmMarkVacant}
-              />
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* MODAL 5: RECURRING UTILITY BILLS & CUSTOM CHARGES */}
-      <Modal
-        visible={Boolean(billsUnit)}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setBillsUnit(null)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.headerBetween}>
-              <Text style={[styles.sectionHeading, { fontSize: fs(17) }]}>
-                💡 Bills &amp; Charges — {billsUnit?.unitNumber}
-              </Text>
-              <TouchableOpacity onPress={() => setBillsUnit(null)} style={styles.closeBtn}>
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView style={{ maxHeight: 500 }} contentContainerStyle={{ gap: 12, paddingVertical: 8 }}>
-              <Text style={styles.microLabel}>EXISTING RECURRING UTILITY BILLS</Text>
-              {(billsUnit?.bills || []).length === 0 ? (
-                <Text style={{ fontSize: fs(12.5), color: COLORS.slate }}>
-                  No recurring utility bills configured yet.
-                </Text>
-              ) : (
-                (billsUnit?.bills || []).map((b: any) => (
-                  <View key={b.id} style={styles.listRowBetween}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ fontSize: fs(13.5), fontWeight: '800' }}>
-                        {b.billName} ({b.category})
-                      </Text>
-                      <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
-                        {formatNaira(b.amount)} · {b.cycle}
-                      </Text>
-                    </View>
-                    <TouchableOpacity onPress={() => handleDeleteBill(billsUnit.id, b.id)}>
-                      <Text style={{ color: COLORS.error, fontWeight: '800' }}>Remove</Text>
-                    </TouchableOpacity>
-                  </View>
-                ))
-              )}
-
-              <View style={styles.divider} />
-              <Text style={styles.microLabel}>ADD RECURRING UTILITY BILL</Text>
-              <PickerModalField
-                label="Utility Category"
-                value={billCategory}
-                options={UTILITY_BILL_CATEGORIES}
-                onSelect={(cat) => {
-                  setBillCategory(cat);
-                  setBillName(`${cat} Levy`);
-                }}
-              />
-              <FormField
-                label="Bill Name"
-                value={billName}
-                onChangeText={setBillName}
-                placeholder="e.g. LAWMA Waste Levy"
-              />
-              <View style={{ flexDirection: 'row', gap: 10 }}>
-                <View style={{ flex: 1 }}>
-                  <FormField
-                    label="Amount (₦)"
-                    value={billAmount}
-                    onChangeText={setBillAmount}
-                    keyboardType="numeric"
-                  />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <PickerModalField
-                    label="Billing Cycle"
-                    value={billCycle}
-                    options={RENT_CYCLE_OPTIONS}
-                    onSelect={setBillCycle}
-                  />
-                </View>
-              </View>
-              <PrimaryButton
-                label="＋ Add Recurring Utility Bill"
-                loading={savingBillOrCharge}
-                onPress={handleAddBill}
-              />
-
-              <View style={styles.divider} />
-              <Text style={styles.microLabel}>CUSTOM MOVE-IN / OTHER CHARGES</Text>
-              {(billsUnit?.otherCharges || []).map((c: any) => (
-                <View key={c.id} style={styles.listRowBetween}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={{ fontSize: fs(13.5), fontWeight: '800' }}>{c.chargeName}</Text>
-                    <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
-                      {formatNaira(c.amount)} · {c.isRefundable ? 'Refundable' : 'Non-refundable'}
-                    </Text>
-                  </View>
-                  <TouchableOpacity onPress={() => handleDeleteCustomCharge(billsUnit.id, c.id)}>
-                    <Text style={{ color: COLORS.error, fontWeight: '800' }}>Remove</Text>
-                  </TouchableOpacity>
-                </View>
-              ))}
-              <FormField
-                label="Custom Charge Name"
-                value={chargeName}
-                onChangeText={setChargeName}
-                placeholder="e.g. Estate Gate Card Fee"
-              />
-              <FormField
-                label="Charge Amount (₦)"
-                value={chargeAmount}
-                onChangeText={setChargeAmount}
-                keyboardType="numeric"
-              />
-              <View style={styles.switchRow}>
-                <Text style={{ fontSize: fs(13), fontWeight: '700' }}>Refundable Deposit?</Text>
-                <Switch
-                  value={chargeRefundable}
-                  onValueChange={setChargeRefundable}
-                  trackColor={{ false: '#CBD5D0', true: COLORS.emerald }}
-                />
-              </View>
-              <SecondaryButton
-                label="＋ Add Custom Charge"
-                onPress={handleAddCustomCharge}
-              />
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
-      {/* MODAL 6: DEDICATED FIVE-PICTURE UPLOAD STUDIO (BR-LLD-003) */}
-      <Modal
-        visible={Boolean(studioUnit)}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setStudioUnit(null)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.headerBetween}>
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.sectionHeading, { fontSize: fs(17) }]}>
-                  📷 5-Picture Studio — {studioUnit?.unitNumber}
-                </Text>
-                <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
-                  {studioPhotos.length}/5 uploaded · First picture is the cover photo
-                </Text>
-              </View>
-              <TouchableOpacity onPress={() => setStudioUnit(null)} style={styles.closeBtn}>
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView style={{ maxHeight: 520 }} contentContainerStyle={{ gap: 12, paddingVertical: 8 }}>
-              {/* Camera / Gallery Picker Buttons */}
-              {studioPhotos.length < 5 && !stagedImage ? (
-                <View style={{ flexDirection: 'row', gap: 10 }}>
-                  <PrimaryButton
-                    icon="📸"
-                    label="Take Camera Photo"
-                    onPress={() => pickPhotoFromCameraOrGallery(true)}
-                    style={{ flex: 1 }}
-                  />
-                  <SecondaryButton
-                    icon="🖼️"
-                    label="Pick From Gallery"
-                    onPress={() => pickPhotoFromCameraOrGallery(false)}
-                    style={{ flex: 1 }}
-                  />
-                </View>
-              ) : null}
-
-              {/* Preview + Caption Step Before Cloud Upload */}
-              {stagedImage ? (
-                <View style={styles.stagedPhotoCard}>
-                  <Image
-                    source={{ uri: stagedImage.uri }}
-                    style={{ width: '100%', height: 170, borderRadius: 12 }}
-                    resizeMode="cover"
-                  />
-                  <FormField
-                    label="Add Photo Caption"
-                    value={stagedCaption}
-                    onChangeText={setStagedCaption}
-                    placeholder="e.g. Spacious Living Room with POP Ceiling"
-                  />
-                  <View style={{ flexDirection: 'row', gap: 8 }}>
-                    <SecondaryButton
-                      label="Cancel"
-                      onPress={() => setStagedImage(null)}
-                      style={{ flex: 1 }}
-                    />
-                    <PrimaryButton
-                      label="Upload to Cloud →"
-                      loading={uploadingPhoto}
-                      onPress={handleUploadStagedStudioPhoto}
-                      style={{ flex: 1.5 }}
-                    />
-                  </View>
-                </View>
-              ) : null}
-
-              {loadingPhotos ? (
-                <ActivityIndicator size="large" color={COLORS.emerald} />
-              ) : studioPhotos.length === 0 ? (
-                <EmptyStateCard
-                  icon="🖼️"
-                  title="No Apartment Photos Yet"
-                  message="Upload up to 5 clear photos (living room, bedroom, kitchen, bathroom, compound) to build trust with prospective tenants."
-                />
-              ) : (
-                studioPhotos.map((ph, idx) => (
-                  <View key={ph.id} style={styles.studioItemCard}>
-                    <TouchableOpacity
-                      onPress={() => {
-                        setLightboxImages(
-                          studioPhotos.map((x) => ({ url: x.url, caption: x.caption }))
-                        );
-                        setLightboxIndex(idx);
-                        setLightboxOpen(true);
-                      }}
-                    >
-                      <Image
-                        source={{ uri: ph.url }}
-                        style={styles.studioThumb}
-                        resizeMode="cover"
-                      />
-                    </TouchableOpacity>
-
-                    <View style={{ flex: 1, gap: 6 }}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <StatusBadge
-                          label={idx === 0 ? '★ Cover Photo' : `Slot ${idx + 1} of 5`}
-                          tone={idx === 0 ? 'success' : 'neutral'}
-                        />
-                      </View>
-
-                      {editingCaptionPhotoId === ph.id ? (
-                        <View style={{ flexDirection: 'row', gap: 6 }}>
-                          <TextInput
-                            value={editingCaptionText}
-                            onChangeText={setEditingCaptionText}
-                            style={[styles.inlineCaptionInput, { flex: 1 }]}
-                            placeholder="Enter caption"
-                          />
-                          <TouchableOpacity
-                            onPress={() =>
-                              handleReorderOrCaptionPhoto(ph.id, { caption: editingCaptionText })
-                            }
-                            style={styles.miniActionChip}
-                          >
-                            <Text style={styles.miniActionChipText}>Save</Text>
-                          </TouchableOpacity>
-                        </View>
-                      ) : (
-                        <Text style={{ fontSize: fs(13), fontWeight: '700', color: COLORS.charcoal }}>
-                          {ph.caption || 'No caption'}
-                        </Text>
-                      )}
-
-                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                        <TouchableOpacity
-                          onPress={() => {
-                            setEditingCaptionPhotoId(ph.id);
-                            setEditingCaptionText(ph.caption || '');
-                          }}
-                          style={styles.miniActionChip}
-                        >
-                          <Text style={styles.miniActionChipText}>✏️ Caption</Text>
-                        </TouchableOpacity>
-
-                        {idx > 0 ? (
-                          <TouchableOpacity
-                            onPress={() =>
-                              handleReorderOrCaptionPhoto(ph.id, { makePrimary: true })
-                            }
-                            style={styles.miniActionChip}
-                          >
-                            <Text style={styles.miniActionChipText}>★ Make Cover</Text>
-                          </TouchableOpacity>
-                        ) : null}
-
-                        {idx > 0 ? (
-                          <TouchableOpacity
-                            onPress={() =>
-                              handleReorderOrCaptionPhoto(ph.id, { moveDirection: -1 })
-                            }
-                            style={styles.miniActionChip}
-                          >
-                            <Text style={styles.miniActionChipText}>↑</Text>
-                          </TouchableOpacity>
-                        ) : null}
-
-                        {idx < studioPhotos.length - 1 ? (
-                          <TouchableOpacity
-                            onPress={() =>
-                              handleReorderOrCaptionPhoto(ph.id, { moveDirection: 1 })
-                            }
-                            style={styles.miniActionChip}
-                          >
-                            <Text style={styles.miniActionChipText}>↓</Text>
-                          </TouchableOpacity>
-                        ) : null}
-
-                        <TouchableOpacity
-                          onPress={() => handleDeleteStudioPhoto(ph.id)}
-                          style={[styles.miniActionChip, { backgroundColor: COLORS.errorBg }]}
-                        >
-                          <Text style={[styles.miniActionChipText, { color: COLORS.error }]}>
-                            🗑️ Delete
-                          </Text>
-                        </TouchableOpacity>
-                      </View>
-                    </View>
-                  </View>
-                ))
-              )}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
       <ConfirmActionModal
         visible={Boolean(deletePropTarget)}
         title="Delete Property Permanently?"
@@ -1875,13 +1841,6 @@ export const LandlordPropertiesView: React.FC<{
         loading={deletingProp}
         onConfirm={handleConfirmDeleteProperty}
         onCancel={() => setDeletePropTarget(null)}
-      />
-
-      <ImageLightboxModal
-        visible={lightboxOpen}
-        images={lightboxImages}
-        initialIndex={lightboxIndex}
-        onClose={() => setLightboxOpen(false)}
       />
     </View>
   );
@@ -1919,20 +1878,14 @@ const styles = StyleSheet.create({
     borderColor: COLORS.error,
   },
   propCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 20,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
     padding: 15,
     gap: 10,
+    ...FLAT_GLOSS.card,
   },
   propDetailHero: {
-    backgroundColor: COLORS.white,
-    borderRadius: 20,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
     padding: 16,
     gap: 10,
+    ...FLAT_GLOSS.card,
   },
   propName: {
     fontWeight: '800',
@@ -1953,33 +1906,29 @@ const styles = StyleSheet.create({
     paddingTop: 10,
   },
   unitCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 20,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
     padding: 14,
     gap: 10,
+    ...FLAT_GLOSS.card,
   },
   unitCoverImg: {
     width: '100%',
     height: 155,
-    borderRadius: 14,
+    borderRadius: 12,
   },
   photoCountOverlay: {
     position: 'absolute',
     bottom: 8,
     right: 8,
-    backgroundColor: 'rgba(18, 61, 50, 0.85)',
+    backgroundColor: 'rgba(18, 61, 50, 0.88)',
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 999,
   },
   priceBox: {
-    backgroundColor: COLORS.warmIvory,
-    borderRadius: 14,
     padding: 11,
     flexDirection: 'row',
     gap: 8,
+    ...FLAT_GLOSS.subCard,
   },
   microLabel: {
     fontSize: 10.5,
@@ -2007,14 +1956,12 @@ const styles = StyleSheet.create({
     gap: 7,
   },
   miniActionChip: {
-    minHeight: 40,
+    minHeight: 38,
     paddingHorizontal: 11,
-    paddingVertical: 8,
-    borderRadius: 11,
-    backgroundColor: COLORS.warmIvory,
-    borderWidth: 1,
-    borderColor: COLORS.border,
+    paddingVertical: 7,
     justifyContent: 'center',
+    ...FLAT_GLOSS.secondaryButton,
+    borderRadius: 10,
   },
   miniActionChipText: {
     fontSize: 12,

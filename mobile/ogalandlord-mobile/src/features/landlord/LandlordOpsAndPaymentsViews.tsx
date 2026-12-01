@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
-  Modal,
   Platform,
   ScrollView,
   StyleSheet,
@@ -11,18 +10,28 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { COLORS, formatNaira, formatShortDate } from '../../theme/colors';
-import { mobileApiFetch, resolveBackendUrl } from '../../lib/api';
+import { COLORS, FLAT_GLOSS, formatNaira, formatShortDate, useResponsiveLayout } from '../../theme/colors';
+import {
+  appendMobileFileToFormData,
+  mobileApiFetch,
+  mobileMultipartUpload,
+  resolveBackendUrl,
+} from '../../lib/api';
+import * as ImagePicker from 'expo-image-picker';
 import { openExternalUrlSafely } from '../../components/CommonUI';
 import { usePreferences } from '../../i18n/translations';
 import {
+  AppIcon,
+  ComplianceCalloutBanner,
   EmptyStateCard,
   FormField,
   ImageLightboxModal,
+  MobileSubScreenHeader,
   PickerModalField,
   PrimaryButton,
   ReadAloudButton,
   SecondaryButton,
+  SegmentedTabBar,
   StatusBadge,
 } from '../../design-system/DesignSystem';
 import { LandlordReceivablesMobileView } from '../shared/BillsAndReceivablesViews';
@@ -34,13 +43,22 @@ import { LandlordReceivablesMobileView } from '../shared/BillsAndReceivablesView
 export const LandlordPaymentsView: React.FC<{
   organisationId: string | null;
   properties: any[];
+  tenancies?: any[];
   initialFilter?: 'receivables' | 'all' | 'arrears' | 'receipts' | 'expenses';
   onOpenChatWithTenant?: (tenancyId: string) => void;
-}> = ({ organisationId, properties, initialFilter = 'receivables', onOpenChatWithTenant }) => {
+}> = ({
+  organisationId,
+  properties,
+  tenancies = [],
+  initialFilter = 'receivables',
+  onOpenChatWithTenant,
+}) => {
   const { fs, t } = usePreferences();
+  const { isUltraNarrow } = useResponsiveLayout();
   const [subView, setSubView] = useState<'receivables' | 'all' | 'arrears' | 'receipts' | 'expenses'>(
     initialFilter
   );
+  const [openAddBillSignal, setOpenAddBillSignal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [obligations, setObligations] = useState<any[]>([]);
   const [receipts, setReceipts] = useState<any[]>([]);
@@ -109,74 +127,131 @@ export const LandlordPaymentsView: React.FC<{
   const arrearsOnly = obligations.filter((o) => Number(o.balanceAmount || 0) > 0);
   const displayedObligations = subView === 'arrears' ? arrearsOnly : obligations;
 
+  if (expModalOpen) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title="Log Property Expense"
+          subtitle="Record a property maintenance or utility expense in your ledger"
+          backLabel="Back to Records"
+          onBack={() => setExpModalOpen(false)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <PickerModalField
+            label="Property"
+            value={expPropId}
+            options={properties.map((p) => ({ value: p.id, label: p.name }))}
+            onSelect={setExpPropId}
+          />
+          <FormField
+            label="Expense Category"
+            value={expCategory}
+            onChangeText={setExpCategory}
+            placeholder="e.g. Plumbing Repair or Generator Diesel"
+          />
+          <FormField
+            label="Vendor / Technician Name"
+            value={expVendor}
+            onChangeText={setExpVendor}
+            placeholder="e.g. Musa Plumbing Services"
+          />
+          <FormField
+            label="Amount (₦)"
+            value={expAmount}
+            onChangeText={setExpAmount}
+            keyboardType="numeric"
+          />
+          <FormField
+            label="Description"
+            value={expDesc}
+            onChangeText={setExpDesc}
+            placeholder="Replaced pressure pump valve"
+          />
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <SecondaryButton
+              label="Cancel"
+              onPress={() => setExpModalOpen(false)}
+              style={{ flex: 1 }}
+            />
+            <PrimaryButton
+              label="Save Expense"
+              loading={savingExp}
+              onPress={handleRecordExpense}
+              style={{ flex: 1.3 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
   return (
     <View style={{ gap: 14 }}>
-      <View style={styles.headerBetween}>
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text
-            style={[styles.heading, { fontSize: fs(17) }]}
-            numberOfLines={1}
-            adjustsFontSizeToFit
-          >
+      {/* B. Page Heading & Primary Actions (Stacks cleanly on narrow viewports) */}
+      <View style={{ gap: 10 }}>
+        <View style={{ minWidth: 0 }}>
+          <Text style={[styles.heading, { fontSize: fs(18) }]}>
             Rent &amp; Financial Records
           </Text>
-          <Text style={[styles.subText, { fontSize: fs(12) }]} numberOfLines={2}>
-            Off-platform rent schedules, official receipts &amp; expenses
+          <Text style={[styles.subText, { fontSize: fs(12.5), marginTop: 2 }]}>
+            Off-platform rent schedules, official receipts and expenses.
           </Text>
         </View>
-        {properties.length > 0 ? (
+
+        <View
+          style={{
+            flexDirection: isUltraNarrow ? 'column' : 'row',
+            gap: 8,
+          }}
+        >
+          <PrimaryButton
+            icon="plus"
+            label="Add Bill"
+            onPress={() => {
+              setSubView('receivables');
+              setOpenAddBillSignal((n) => n + 1);
+            }}
+            style={{ flex: isUltraNarrow ? undefined : 1 }}
+          />
           <SecondaryButton
-            icon="＋"
-            label="Expense"
+            icon="file-text"
+            label="Add Expense"
             onPress={() => {
               setExpPropId(properties[0]?.id || '');
               setExpModalOpen(true);
             }}
+            style={{ flex: isUltraNarrow ? undefined : 1 }}
           />
-        ) : null}
+        </View>
       </View>
 
-      {/* Mandatory Direct-Settlement Notice */}
-      <View style={styles.directRuleCard}>
-        <Text style={{ fontSize: 18 }}>🤝</Text>
-        <Text style={{ flex: 1, fontSize: fs(12), fontWeight: '700', color: '#784F00' }}>
-          {t('directSettlementRule')}
-        </Text>
-      </View>
+      {/* C. Mandatory Direct-Settlement Financial Disclaimer */}
+      <ComplianceCalloutBanner message={t('directSettlementRule')} icon="shield" />
 
-      {/* Filter Pills */}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
-        {[
-          ['receivables', '💰 Receivables (≤ 10d)'],
-          ['all', `All Rent Records (${obligations.length})`],
-          ['arrears', `Outstanding (${arrearsOnly.length})`],
-          ['receipts', `Receipts (${receipts.length})`],
-          ['expenses', `Expenses (${expenses.length})`],
-        ].map(([k, lbl]) => {
-          const active = subView === k;
-          return (
-            <TouchableOpacity
-              key={k}
-              onPress={() => setSubView(k as any)}
-              style={[styles.filterPill, active && styles.filterPillActive]}
-            >
-              <Text
-                style={[
-                  styles.filterPillText,
-                  { fontSize: fs(12.5) },
-                  active && { color: COLORS.deepGreen, fontWeight: '800' },
-                ]}
-              >
-                {lbl}
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
-      </ScrollView>
+      {/* D. Financial Record Navigation (Wrapping Rectangular Segmented Controls — Zero Cutoff) */}
+      <SegmentedTabBar
+        activeKey={subView}
+        onSelect={(next) => setSubView(next)}
+        items={[
+          { key: 'receivables', label: 'Upcoming Receivables' },
+          { key: 'all', label: 'All Rent Records', count: obligations.length },
+          {
+            key: 'arrears',
+            label: 'Arrears',
+            count: arrearsOnly.length,
+            tone: arrearsOnly.length > 0 ? 'danger' : 'default',
+          },
+          { key: 'receipts', label: 'Receipts', count: receipts.length },
+          { key: 'expenses', label: 'Expenses', count: expenses.length },
+        ]}
+      />
 
       {subView === 'receivables' ? (
         <LandlordReceivablesMobileView
           organisationId={organisationId}
+          tenancies={tenancies}
+          embeddedInPaymentsView
+          openScheduleSignal={openAddBillSignal}
           onOpenChatWithTenant={(tenancyId) => onOpenChatWithTenant?.(tenancyId)}
         />
       ) : loading ? (
@@ -184,8 +259,8 @@ export const LandlordPaymentsView: React.FC<{
       ) : subView === 'all' || subView === 'arrears' ? (
         displayedObligations.length === 0 ? (
           <EmptyStateCard
-            icon="✓"
-            title={subView === 'arrears' ? 'Zero Unpaid Rent Arrears!' : 'No Rent Obligations Yet'}
+            icon="check"
+            title={subView === 'arrears' ? 'No Unpaid Rent Arrears' : 'No Rent Obligations Yet'}
             message={
               subView === 'arrears'
                 ? 'Every active tenancy obligation in this portfolio is currently settled.'
@@ -197,12 +272,12 @@ export const LandlordPaymentsView: React.FC<{
             const bal = Number(ob.balanceAmount || 0);
             return (
               <View key={ob.id} style={styles.card}>
-                <View style={styles.headerBetween}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.cardTitle, { fontSize: fs(15.5) }]}>
+                <View style={[styles.headerBetween, { alignItems: 'flex-start', flexWrap: 'wrap' }]}>
+                  <View style={{ flex: 1, minWidth: 160 }}>
+                    <Text style={[styles.cardTitle, { fontSize: fs(15) }]}>
                       {ob.tenantName}
                     </Text>
-                    <Text style={[styles.subText, { fontSize: fs(12.5) }]}>
+                    <Text style={[styles.subText, { fontSize: fs(12) }]}>
                       {ob.propertyName} — {ob.unitNumber} · {ob.title}
                     </Text>
                   </View>
@@ -212,33 +287,26 @@ export const LandlordPaymentsView: React.FC<{
                   />
                 </View>
 
-                <View style={[styles.stripGrid, { flexWrap: 'wrap' }]}>
-                  <View style={{ flex: 1, minWidth: '45%' }}>
-                    <Text style={styles.microLabel} numberOfLines={1}>
-                      CONTRACTED
-                    </Text>
-                    <Text
-                      style={[styles.moneyText, { fontSize: fs(14) }]}
-                      numberOfLines={1}
-                      adjustsFontSizeToFit
-                    >
+                <View
+                  style={[
+                    styles.stripGrid,
+                    { flexDirection: isUltraNarrow ? 'column' : 'row', flexWrap: 'wrap' },
+                  ]}
+                >
+                  <View style={{ flex: isUltraNarrow ? undefined : 1, minWidth: isUltraNarrow ? '100%' : '45%' }}>
+                    <Text style={styles.microLabel}>CONTRACTED</Text>
+                    <Text style={[styles.moneyText, { fontSize: fs(14.5) }]}>
                       {formatNaira(ob.totalAmount)}
                     </Text>
                   </View>
-                  <View style={{ flex: 1, minWidth: '45%' }}>
-                    <Text style={styles.microLabel} numberOfLines={1}>
-                      RECORDED PAID
-                    </Text>
-                    <Text
-                      style={[styles.moneyText, { fontSize: fs(14), color: COLORS.emerald }]}
-                      numberOfLines={1}
-                      adjustsFontSizeToFit
-                    >
+                  <View style={{ flex: isUltraNarrow ? undefined : 1, minWidth: isUltraNarrow ? '100%' : '45%' }}>
+                    <Text style={styles.microLabel}>RECORDED PAID</Text>
+                    <Text style={[styles.moneyText, { fontSize: fs(14.5), color: COLORS.emerald }]}>
                       {formatNaira(ob.amountPaid)}
                     </Text>
                   </View>
-                  <View style={{ minWidth: '100%', marginTop: 2 }}>
-                    <Text style={{ fontSize: fs(11.5), fontWeight: '700', color: COLORS.slate }}>
+                  <View style={{ width: '100%', paddingTop: 4, borderTopWidth: 1, borderTopColor: COLORS.divider }}>
+                    <Text style={{ fontSize: fs(11.5), fontWeight: '600', color: COLORS.slate }}>
                       Due Date: {formatShortDate(ob.dueDateUtc)}
                     </Text>
                   </View>
@@ -250,28 +318,28 @@ export const LandlordPaymentsView: React.FC<{
       ) : subView === 'receipts' ? (
         receipts.length === 0 ? (
           <EmptyStateCard
-            icon="🧾"
+            icon="file-text"
             title="No Official Receipts Issued Yet"
             message="Official receipts generated for verified direct tenancy records appear here."
           />
         ) : (
           receipts.map((rc) => (
             <View key={rc.id} style={styles.card}>
-              <View style={styles.headerBetween}>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.cardTitle, { fontSize: fs(15) }]}>
+              <View style={[styles.headerBetween, { flexWrap: 'wrap' }]}>
+                <View style={{ flex: 1, minWidth: 150 }}>
+                  <Text style={[styles.cardTitle, { fontSize: fs(14.5) }]}>
                     Receipt #{rc.receiptNumber}
                   </Text>
                   <Text style={[styles.subText, { fontSize: fs(12) }]}>
                     {formatShortDate(rc.paymentDateUtc)} · {rc.paymentMethod}
                   </Text>
                 </View>
-                <Text style={[styles.moneyText, { fontSize: fs(16) }]}>
+                <Text style={[styles.moneyText, { fontSize: fs(15.5) }]}>
                   {formatNaira(rc.amount)}
                 </Text>
               </View>
               <SecondaryButton
-                icon="📥"
+                icon="download"
                 label="Download Official Receipt"
                 onPress={() => {
                   const u = resolveBackendUrl(`/api/v1/receipts/${rc.id}/download`);
@@ -283,108 +351,105 @@ export const LandlordPaymentsView: React.FC<{
         )
       ) : expenses.length === 0 ? (
         <EmptyStateCard
-          icon="🧰"
+          icon="briefcase"
           title="No Property Expenses Logged"
           message="Record repair, diesel, or estate maintenance expenses to track net cashflow."
         />
       ) : (
         expenses.map((ex) => (
           <View key={ex.id} style={styles.card}>
-            <View style={styles.headerBetween}>
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.cardTitle, { fontSize: fs(15) }]}>
+            <View style={[styles.headerBetween, { flexWrap: 'wrap' }]}>
+              <View style={{ flex: 1, minWidth: 160 }}>
+                <Text style={[styles.cardTitle, { fontSize: fs(14.5) }]}>
                   {ex.category} — {ex.vendorName}
                 </Text>
-                <Text style={[styles.subText, { fontSize: fs(12.5) }]}>{ex.description}</Text>
+                <Text style={[styles.subText, { fontSize: fs(12) }]}>{ex.description}</Text>
               </View>
-              <Text style={[styles.moneyText, { fontSize: fs(15.5), color: COLORS.error }]}>
+              <Text style={[styles.moneyText, { fontSize: fs(15), color: COLORS.error }]}>
                 -{formatNaira(ex.amount)}
               </Text>
             </View>
           </View>
         ))
       )}
-
-      {/* Record Expense Modal */}
-      <Modal
-        visible={expModalOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setExpModalOpen(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.headerBetween}>
-              <Text style={[styles.heading, { fontSize: fs(17) }]}>Log Property Expense</Text>
-              <TouchableOpacity onPress={() => setExpModalOpen(false)} style={styles.closeBtn}>
-                <Text style={{ fontWeight: '800' }}>✕</Text>
-              </TouchableOpacity>
-            </View>
-            <ScrollView style={{ maxHeight: 440 }} contentContainerStyle={{ gap: 12, paddingVertical: 8 }}>
-              <PickerModalField
-                label="Property"
-                value={expPropId}
-                options={properties.map((p) => ({ value: p.id, label: p.name }))}
-                onSelect={setExpPropId}
-              />
-              <FormField
-                label="Expense Category"
-                value={expCategory}
-                onChangeText={setExpCategory}
-                placeholder="e.g. Plumbing Repair or Generator Diesel"
-              />
-              <FormField
-                label="Vendor / Technician Name"
-                value={expVendor}
-                onChangeText={setExpVendor}
-                placeholder="e.g. Musa Plumbing Services"
-              />
-              <FormField
-                label="Amount (₦)"
-                value={expAmount}
-                onChangeText={setExpAmount}
-                keyboardType="numeric"
-              />
-              <FormField
-                label="Description"
-                value={expDesc}
-                onChangeText={setExpDesc}
-                placeholder="Replaced pressure pump valve"
-              />
-              <PrimaryButton
-                label="Save Expense Record"
-                loading={savingExp}
-                onPress={handleRecordExpense}
-              />
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
     </View>
   );
 };
 
 /**
  * 2. LANDLORD MAINTENANCE MANAGEMENT VIEW (BR-LLD-006)
- * Supports Submitted → InProgress → TenantConfirmation / Resolved + Contractor & Repair Cost notes + Defect Lightbox
+ * Table rows with View -> Details + 3 Action Buttons (Assign Technician, Mark In Progress, Mark Repair Completed),
+ * Completion popup with Note + Total Amount Spent, Completed lock (only View & Edit Cost), and Landlord Initiate Repair!
  */
 export const LandlordMaintenanceView: React.FC<{
   organisationId: string | null;
   tickets: any[];
+  tenancies?: any[];
   onRefresh: () => Promise<void>;
-}> = ({ organisationId, tickets, onRefresh }) => {
+}> = ({ organisationId, tickets, tenancies = [], onRefresh }) => {
   const { fs } = usePreferences();
+  const [filter, setFilter] = useState<'all' | 'open' | 'completed'>('all');
+  const [viewingTicketId, setViewingTicketId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+
+  // Assign Technician Modal
   const [assignTicket, setAssignTicket] = useState<any | null>(null);
   const [assigneeName, setAssigneeName] = useState('');
   const [tradeSpecialty, setTradeSpecialty] = useState('Plumber / Technician');
   const [contractorPhone, setContractorPhone] = useState('+234');
+
+  // Completion Popup (Note + Total Amount Spent on Repair)
   const [resolveTicket, setResolveTicket] = useState<any | null>(null);
   const [resolutionNotes, setResolutionNotes] = useState('');
   const [repairCost, setRepairCost] = useState('');
-  const [vendorName, setVendorName] = useState('');
+
+  // Edit Cost Popup (Only action allowed besides View when Completed!)
+  const [editCostTicket, setEditCostTicket] = useState<any | null>(null);
+  const [editedCost, setEditedCost] = useState('');
+  const [editCostNote, setEditCostNote] = useState('');
+
+  // Landlord Initiate Repair Modal
+  const [initiateOpen, setInitiateOpen] = useState(false);
+  const [initTenancyId, setInitTenancyId] = useState('');
+  const [initCategory, setInitCategory] = useState('Plumbing');
+  const [initPriority, setInitPriority] = useState('Medium');
+  const [initTitle, setInitTitle] = useState('');
+  const [initDesc, setInitDesc] = useState('');
+  const [initPhotoKeys, setInitPhotoKeys] = useState<string[]>([]);
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+
   const [busy, setBusy] = useState(false);
   const [lightboxPhotos, setLightboxPhotos] = useState<Array<{ url: string; caption?: string | null }>>([]);
   const [lightboxOpen, setLightboxOpen] = useState(false);
+
+  const isCompletedStatus = (status?: string | null) =>
+    status === 'Resolved' || status === 'TenantConfirmation';
+
+  const formatRowStatusLabel = (status?: string | null) => {
+    if (isCompletedStatus(status)) return 'Completed';
+    if (status === 'InProgress') return 'In Progress';
+    if (status === 'Assigned') return 'Assigned';
+    return 'New';
+  };
+
+  const viewingTicket = viewingTicketId
+    ? tickets.find((x) => x.id === viewingTicketId) || null
+    : null;
+
+  const ongoingTenancies = tenancies.filter((t) => t.isOngoing !== false);
+
+  useEffect(() => {
+    if (!initTenancyId && ongoingTenancies.length > 0) {
+      setInitTenancyId(ongoingTenancies[0].id);
+    }
+  }, [ongoingTenancies.length, initTenancyId]);
+
+  const filteredTickets = tickets.filter((m) => {
+    const done = isCompletedStatus(m.status);
+    if (filter === 'open' && done) return false;
+    if (filter === 'completed' && !done) return false;
+    return true;
+  });
 
   const handleAssignContractor = async () => {
     if (!assignTicket?.id || !assigneeName.trim()) return;
@@ -399,9 +464,13 @@ export const LandlordMaintenanceView: React.FC<{
           contactPhone: contractorPhone.trim() || null,
         },
       });
+      const assigned = assigneeName.trim();
       setAssignTicket(null);
       setAssigneeName('');
       await onRefresh();
+      setNotice({ tone: 'ok', text: `Assigned ${assigned} and notified tenant.` });
+    } catch (err: any) {
+      setNotice({ tone: 'err', text: err.message || 'Unable to assign technician.' });
     } finally {
       setBusy(false);
     }
@@ -415,6 +484,9 @@ export const LandlordMaintenanceView: React.FC<{
         organisationId,
       });
       await onRefresh();
+      setNotice({ tone: 'ok', text: 'Marked In Progress and notified tenant.' });
+    } catch (err: any) {
+      setNotice({ tone: 'err', text: err.message || 'Unable to update repair status.' });
     } finally {
       setBusy(false);
     }
@@ -422,6 +494,11 @@ export const LandlordMaintenanceView: React.FC<{
 
   const handleResolveTicket = async () => {
     if (!resolveTicket?.id || !resolutionNotes.trim()) return;
+    const costVal = repairCost.trim() === '' ? 0 : Number(repairCost);
+    if (!Number.isFinite(costVal) || costVal < 0) {
+      setNotice({ tone: 'err', text: 'Please enter a valid total amount spent (₦0 or greater).' });
+      return;
+    }
     setBusy(true);
     try {
       await mobileApiFetch(`/maintenance/${resolveTicket.id}/resolve`, {
@@ -429,211 +506,593 @@ export const LandlordMaintenanceView: React.FC<{
         organisationId,
         body: {
           resolutionNotes: resolutionNotes.trim(),
-          repairCost: repairCost.trim() ? Number(repairCost) : null,
-          vendorName: vendorName.trim() || resolveTicket.assignedContractorOrStaffName || null,
+          repairCost: costVal,
+          vendorName: resolveTicket.assignedContractorOrStaffName || null,
         },
       });
+      const tNo = resolveTicket.ticketNumber;
       setResolveTicket(null);
       setResolutionNotes('');
       setRepairCost('');
       await onRefresh();
+      setNotice({
+        tone: 'ok',
+        text: `Marked #${tNo} as Completed (${formatNaira(costVal)}).`,
+      });
+    } catch (err: any) {
+      setNotice({ tone: 'err', text: err.message || 'Unable to complete repair.' });
     } finally {
       setBusy(false);
     }
   };
 
-  return (
-    <View style={{ gap: 14 }}>
-      <Text style={[styles.heading, { fontSize: fs(19) }]}>🛠️ Maintenance Requests</Text>
+  const handleEditCostSave = async () => {
+    if (!editCostTicket?.id) return;
+    const nextCost = Number(editedCost);
+    if (!Number.isFinite(nextCost) || nextCost < 0) {
+      setNotice({ tone: 'err', text: 'Please enter a valid repair cost (₦0 or greater).' });
+      return;
+    }
+    setBusy(true);
+    try {
+      await mobileApiFetch(`/maintenance/${editCostTicket.id}/cost`, {
+        method: 'PUT',
+        organisationId,
+        body: {
+          repairCost: nextCost,
+          note: editCostNote.trim() || null,
+        },
+      });
+      const tNo = editCostTicket.ticketNumber;
+      setEditCostTicket(null);
+      setEditCostNote('');
+      await onRefresh();
+      setNotice({
+        tone: 'ok',
+        text: `Updated repair cost on #${tNo} to ${formatNaira(nextCost)}.`,
+      });
+    } catch (err: any) {
+      setNotice({ tone: 'err', text: err.message || 'Unable to edit repair cost.' });
+    } finally {
+      setBusy(false);
+    }
+  };
 
-      {tickets.length === 0 ? (
-        <EmptyStateCard
-          icon="🛠️"
-          title="No Maintenance Tickets"
-          message="Tenant repair reports with defect photos and safety triage will appear here."
-        />
-      ) : (
-        tickets.map((m) => {
-          const photos: any[] = Array.isArray(m.photos) ? m.photos : [];
-          const isDone = m.status === 'Resolved' || m.status === 'TenantConfirmation';
-          return (
-            <View key={m.id} style={styles.card}>
-              {m.isSafetyCriticalEscalated || m.priority === 'SafetyCritical' ? (
-                <View style={styles.safetyAlert}>
-                  <Text style={{ fontWeight: '900', color: '#9F2D2D', fontSize: fs(12.5) }}>
-                    🚨 SAFETY-CRITICAL ESCALATION — Immediate Professional Attention Required
-                  </Text>
-                </View>
-              ) : null}
+  const handlePickInitiatePhoto = async () => {
+    if (!initTenancyId) return;
+    try {
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.78,
+      });
+      if (res.canceled || !res.assets?.[0]) return;
+      setUploadingPhoto(true);
+      const asset = res.assets[0];
+      const fd = new FormData();
+      await appendMobileFileToFormData(fd, 'file', {
+        uri: asset.uri,
+        name: asset.fileName || `workorder-${Date.now()}.jpg`,
+        mimeType: asset.mimeType || 'image/jpeg',
+      });
+      const uploaded = await mobileMultipartUpload<any>(
+        `/maintenance/upload-photo?tenancyId=${encodeURIComponent(initTenancyId)}`,
+        fd,
+        organisationId
+      );
+      if (uploaded?.objectKey) {
+        setInitPhotoKeys((prev) => [...prev, uploaded.objectKey]);
+      }
+    } catch (err: any) {
+      setNotice({ tone: 'err', text: err.message || 'Unable to upload photo.' });
+    } finally {
+      setUploadingPhoto(false);
+    }
+  };
 
-              <View style={styles.headerBetween}>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.microLabel}>#{m.ticketNumber} · {m.category}</Text>
-                  <Text style={[styles.cardTitle, { fontSize: fs(15.5) }]}>{m.title}</Text>
-                  <Text style={[styles.subText, { fontSize: fs(12.5) }]}>
-                    👤 {m.tenantName} · 🏠 {m.propertyName} ({m.unitNumber})
-                  </Text>
-                </View>
-                <StatusBadge
-                  label={m.status}
-                  tone={isDone ? 'success' : m.status === 'InProgress' ? 'info' : 'warning'}
-                />
-              </View>
+  const handleInitiateRepair = async () => {
+    if (!initTenancyId || !initTitle.trim() || !initDesc.trim()) return;
+    setBusy(true);
+    try {
+      const created = await mobileApiFetch<any>('/maintenance', {
+        method: 'POST',
+        organisationId,
+        body: {
+          tenancyId: initTenancyId,
+          category: initCategory,
+          priority: initPriority,
+          title: initTitle.trim(),
+          description: initDesc.trim(),
+          photoUrls: initPhotoKeys.length > 0 ? initPhotoKeys : undefined,
+        },
+      });
+      setInitiateOpen(false);
+      setInitTitle('');
+      setInitDesc('');
+      setInitPhotoKeys([]);
+      await onRefresh();
+      setNotice({
+        tone: 'ok',
+        text: `Initiated repair #${created?.ticketNumber || 'New'} and notified tenant!`,
+      });
+    } catch (err: any) {
+      setNotice({ tone: 'err', text: err.message || 'Unable to initiate repair.' });
+    } finally {
+      setBusy(false);
+    }
+  };
 
-              <Text style={{ fontSize: fs(13), color: COLORS.charcoal, lineHeight: 19 }}>
-                {m.description}
-              </Text>
-
-              {photos.length > 0 ? (
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
-                  {photos.map((ph, idx) => (
-                    <TouchableOpacity
-                      key={ph.id || idx}
-                      onPress={() => {
-                        setLightboxPhotos(photos.map((x) => ({ url: x.url, caption: x.caption })));
-                        setLightboxOpen(true);
-                      }}
-                    >
-                      <Image source={{ uri: ph.url }} style={styles.defectThumb} />
-                    </TouchableOpacity>
-                  ))}
-                </ScrollView>
-              ) : null}
-
-              {m.assignedContractorOrStaffName ? (
-                <Text style={{ fontSize: fs(12), fontWeight: '700', color: COLORS.deepGreen }}>
-                  👷 Contractor: {m.assignedContractorOrStaffName}{' '}
-                  {m.assignedContractorPhone ? `(${m.assignedContractorPhone})` : ''}
-                </Text>
-              ) : null}
-
-              {m.resolutionNotes ? (
-                <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
-                  ✓ Resolution Notes: {m.resolutionNotes}{' '}
-                  {m.totalRecordedCost > 0 ? `· Cost: ${formatNaira(m.totalRecordedCost)}` : ''}
-                </Text>
-              ) : null}
-
-              {!isDone ? (
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                  <SecondaryButton
-                    label="👷 Assign Technician"
-                    onPress={() => setAssignTicket(m)}
-                  />
-                  {m.status !== 'InProgress' ? (
-                    <SecondaryButton
-                      label="▶ Mark In Progress"
-                      onPress={() => handleMarkInProgress(m.id)}
-                    />
-                  ) : null}
-                  <PrimaryButton
-                    label="✓ Mark Completed"
-                    onPress={() => setResolveTicket(m)}
-                  />
-                </View>
-              ) : null}
-            </View>
-          );
-        })
-      )}
-
-      {/* Assign Contractor Modal */}
-      <Modal
-        visible={Boolean(assignTicket)}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setAssignTicket(null)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <Text style={[styles.heading, { fontSize: fs(17), marginBottom: 10 }]}>
-              👷 Assign Contractor — #{assignTicket?.ticketNumber}
-            </Text>
-            <View style={{ gap: 12 }}>
-              <FormField
-                label="Technician / Contractor Name"
-                value={assigneeName}
-                onChangeText={setAssigneeName}
-                placeholder="e.g. Engr. Kunle Electricals"
-              />
-              <FormField
-                label="Trade Specialty"
-                value={tradeSpecialty}
-                onChangeText={setTradeSpecialty}
-                placeholder="e.g. Plumber / Electrician"
-              />
-              <FormField
-                label="Phone Number"
-                value={contractorPhone}
-                onChangeText={setContractorPhone}
-                keyboardType="phone-pad"
-              />
-              <View style={{ flexDirection: 'row', gap: 10 }}>
-                <SecondaryButton label="Cancel" onPress={() => setAssignTicket(null)} style={{ flex: 1 }} />
-                <PrimaryButton
-                  label="Assign"
-                  loading={busy}
-                  onPress={handleAssignContractor}
-                  style={{ flex: 1 }}
-                />
-              </View>
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* Resolve Ticket Modal */}
-      <Modal
-        visible={Boolean(resolveTicket)}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setResolveTicket(null)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <Text style={[styles.heading, { fontSize: fs(17), marginBottom: 10 }]}>
-              ✓ Complete Repair — #{resolveTicket?.ticketNumber}
-            </Text>
-            <View style={{ gap: 12 }}>
-              <FormField
-                label="Resolution Notes (Shared with Tenant)"
-                value={resolutionNotes}
-                onChangeText={setResolutionNotes}
-                placeholder="Replaced leaking mixer tap and tested water pressure."
-                multiline
-              />
-              <FormField
-                label="Repair Cost Notes in ₦ (Optional)"
-                value={repairCost}
-                onChangeText={setRepairCost}
-                keyboardType="numeric"
-                placeholder="e.g. 25000"
-              />
-              <FormField
-                label="Contractor / Vendor (Optional)"
-                value={vendorName}
-                onChangeText={setVendorName}
-                placeholder="Technician name"
-              />
-              <View style={{ flexDirection: 'row', gap: 10 }}>
-                <SecondaryButton label="Cancel" onPress={() => setResolveTicket(null)} style={{ flex: 1 }} />
-                <PrimaryButton
-                  label="Mark Resolved"
-                  loading={busy}
-                  onPress={handleResolveTicket}
-                  style={{ flex: 1.4 }}
-                />
-              </View>
-            </View>
-          </View>
-        </View>
-      </Modal>
-
+  if (lightboxOpen) {
+    return (
       <ImageLightboxModal
-        visible={lightboxOpen}
+        visible
         images={lightboxPhotos}
         onClose={() => setLightboxOpen(false)}
       />
+    );
+  }
+
+  if (assignTicket) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title={`Assign Technician — #${assignTicket.ticketNumber}`}
+          subtitle={assignTicket.title}
+          backLabel="Back to Repair"
+          onBack={() => setAssignTicket(null)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <FormField
+            label="Technician / Contractor Name"
+            value={assigneeName}
+            onChangeText={setAssigneeName}
+            placeholder="e.g. Engr. Kunle Electricals"
+          />
+          <FormField
+            label="Trade Specialty"
+            value={tradeSpecialty}
+            onChangeText={setTradeSpecialty}
+            placeholder="e.g. Plumber / Electrician"
+          />
+          <FormField
+            label="Phone Number"
+            value={contractorPhone}
+            onChangeText={setContractorPhone}
+            keyboardType="phone-pad"
+          />
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <SecondaryButton label="Cancel" onPress={() => setAssignTicket(null)} style={{ flex: 1 }} />
+            <PrimaryButton
+              label="Assign Technician"
+              loading={busy}
+              onPress={handleAssignContractor}
+              style={{ flex: 1.3 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
+  if (resolveTicket) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title={`Complete Repair — #${resolveTicket.ticketNumber}`}
+          subtitle="Record completion note and total amount spent on this repair"
+          backLabel="Back to Repair"
+          onBack={() => setResolveTicket(null)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <FormField
+            label="Completion Note"
+            value={resolutionNotes}
+            onChangeText={setResolutionNotes}
+            placeholder="Describe the repair work completed…"
+            multiline
+          />
+          <FormField
+            label="Total Amount Spent on Repair (₦)"
+            value={repairCost}
+            onChangeText={setRepairCost}
+            keyboardType="numeric"
+            placeholder="e.g. 25000"
+          />
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <SecondaryButton label="Cancel" onPress={() => setResolveTicket(null)} style={{ flex: 1 }} />
+            <PrimaryButton
+              icon="check"
+              label="Submit & Complete"
+              loading={busy}
+              onPress={handleResolveTicket}
+              style={{ flex: 1.4 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
+  if (editCostTicket) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title={`Edit Repair Cost — #${editCostTicket.ticketNumber}`}
+          subtitle="Adjust the total amount spent on this completed repair"
+          backLabel="Back to Repair"
+          onBack={() => setEditCostTicket(null)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <FormField
+            label="Corrected Total Amount Spent (₦)"
+            value={editedCost}
+            onChangeText={setEditedCost}
+            keyboardType="numeric"
+            placeholder="e.g. 25000"
+          />
+          <FormField
+            label="Correction Note (Optional)"
+            value={editCostNote}
+            onChangeText={setEditCostNote}
+            placeholder="e.g. Adjusted invoice total"
+          />
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <SecondaryButton label="Cancel" onPress={() => setEditCostTicket(null)} style={{ flex: 1 }} />
+            <PrimaryButton
+              label="Save Cost"
+              loading={busy}
+              onPress={handleEditCostSave}
+              style={{ flex: 1.3 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
+  if (initiateOpen) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title="Initiate Apartment Repair"
+          subtitle="Create a repair work order and automatically notify the tenant"
+          backLabel="Back to Repairs"
+          onBack={() => setInitiateOpen(false)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <PickerModalField
+            label="Apartment & Tenant"
+            value={initTenancyId}
+            options={ongoingTenancies.map((t: any) => ({
+              value: t.id,
+              label: `${t.propertyName} (${t.unitNumber}) — ${t.tenantName}`,
+            }))}
+            onSelect={setInitTenancyId}
+          />
+          <PickerModalField
+            label="Category"
+            value={initCategory}
+            options={[
+              { value: 'Plumbing', label: 'Plumbing & Pipes' },
+              { value: 'Electrical', label: 'Electrical & Wiring' },
+              { value: 'WaterSupply', label: 'Water / Borehole' },
+              { value: 'PowerGenerator', label: 'Power / Generator' },
+              { value: 'Structural', label: 'Walls, Doors & Roof' },
+              { value: 'General', label: 'General Maintenance' },
+            ]}
+            onSelect={setInitCategory}
+          />
+          <FormField
+            label="Repair Title"
+            value={initTitle}
+            onChangeText={setInitTitle}
+            placeholder="e.g. Water Heater Servicing"
+          />
+          <FormField
+            label="Description"
+            value={initDesc}
+            onChangeText={setInitDesc}
+            placeholder="Describe the repair scheduled for the apartment…"
+            multiline
+          />
+          <SecondaryButton
+            icon="image"
+            label={
+              uploadingPhoto
+                ? 'Uploading Photo…'
+                : initPhotoKeys.length > 0
+                ? `Add Photo (${initPhotoKeys.length} attached)`
+                : 'Attach Optional Photo'
+            }
+            disabled={uploadingPhoto}
+            onPress={handlePickInitiatePhoto}
+          />
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <SecondaryButton label="Cancel" onPress={() => setInitiateOpen(false)} style={{ flex: 1 }} />
+            <PrimaryButton
+              icon="plus"
+              label="Initiate & Notify"
+              loading={busy}
+              disabled={!initTitle.trim() || !initDesc.trim()}
+              onPress={handleInitiateRepair}
+              style={{ flex: 1.4 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
+  if (viewingTicket) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title={`#${viewingTicket.ticketNumber} — ${viewingTicket.title}`}
+          subtitle={`Initiated by ${viewingTicket.initiatedBy === 'Landlord' ? 'Landlord' : 'Tenant'}`}
+          backLabel="Back to Repairs"
+          onBack={() => setViewingTicketId(null)}
+        />
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+            <StatusBadge
+              label={formatRowStatusLabel(viewingTicket.status)}
+              tone={
+                isCompletedStatus(viewingTicket.status)
+                  ? 'success'
+                  : viewingTicket.status === 'InProgress'
+                  ? 'info'
+                  : 'warning'
+              }
+            />
+            <StatusBadge
+              label={`${viewingTicket.category || 'General'} · ${viewingTicket.priority || 'Medium'}`}
+              tone="neutral"
+            />
+          </View>
+
+          <View style={styles.detailBox}>
+            <Text style={{ fontSize: fs(12.5), fontWeight: '800', color: COLORS.forest }}>
+              {viewingTicket.propertyName} ({viewingTicket.unitNumber}) · {viewingTicket.tenantName}
+            </Text>
+            <Text style={{ fontSize: fs(13), color: COLORS.charcoal, lineHeight: 19 }}>
+              {viewingTicket.description}
+            </Text>
+            <Text style={{ fontSize: fs(12.5), fontWeight: '800', color: COLORS.deepGreen }}>
+              Technician: {viewingTicket.assignedContractorOrStaffName || 'Not yet assigned'}
+              {viewingTicket.assignedContractorPhone
+                ? ` (${viewingTicket.assignedContractorPhone})`
+                : ''}
+            </Text>
+            <Text style={{ fontSize: fs(13), fontWeight: '900', color: COLORS.forest }}>
+              Total Amount Spent: {formatNaira(Number(viewingTicket.totalRecordedCost || 0))}
+            </Text>
+            {viewingTicket.resolutionNotes ? (
+              <Text style={{ fontSize: fs(12.5), color: COLORS.charcoal }}>
+                Completion Note: {viewingTicket.resolutionNotes}
+              </Text>
+            ) : null}
+          </View>
+
+          {Array.isArray(viewingTicket.photos) && viewingTicket.photos.length > 0 ? (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+              {viewingTicket.photos.map((ph: any, idx: number) => (
+                <TouchableOpacity
+                  key={ph.id || idx}
+                  onPress={() => {
+                    setLightboxPhotos(
+                      viewingTicket.photos.map((x: any) => ({ url: x.url, caption: x.caption }))
+                    );
+                    setLightboxOpen(true);
+                  }}
+                >
+                  <Image source={{ uri: ph.url }} style={styles.defectThumb} />
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+          ) : null}
+
+          {isCompletedStatus(viewingTicket.status) ? (
+            <View style={styles.completedLockBox}>
+              <Text style={{ fontSize: fs(12.5), fontWeight: '800', color: COLORS.deepGreen }}>
+                Completed &amp; Locked — No status actions can be taken. You may only view details or edit the total repair cost.
+              </Text>
+              <PrimaryButton
+                icon="edit-2"
+                label="Edit Repair Cost"
+                onPress={() => {
+                  setEditedCost(String(Number(viewingTicket.totalRecordedCost || 0)));
+                  setEditCostNote('');
+                  setEditCostTicket(viewingTicket);
+                }}
+              />
+            </View>
+          ) : (
+            <View style={{ gap: 9 }}>
+              <SecondaryButton
+                icon="user-check"
+                label="Assign Technician"
+                onPress={() => {
+                  setAssigneeName(viewingTicket.assignedContractorOrStaffName || '');
+                  setTradeSpecialty(viewingTicket.aiSuggestedTrade || 'Plumber / Technician');
+                  setContractorPhone(viewingTicket.assignedContractorPhone || '+234');
+                  setAssignTicket(viewingTicket);
+                }}
+              />
+              <SecondaryButton
+                icon="play"
+                label="Mark In Progress"
+                disabled={busy}
+                onPress={() => handleMarkInProgress(viewingTicket.id)}
+              />
+              <PrimaryButton
+                icon="check"
+                label="Mark Repair Completed"
+                onPress={() => {
+                  setResolutionNotes(
+                    viewingTicket.resolutionNotes || 'Repair completed and tested.'
+                  );
+                  setRepairCost(
+                    Number(viewingTicket.totalRecordedCost || 0) > 0
+                      ? String(viewingTicket.totalRecordedCost)
+                      : ''
+                  );
+                  setResolveTicket(viewingTicket);
+                }}
+              />
+            </View>
+          )}
+        </View>
+      </View>
+    );
+  }
+
+  return (
+    <View style={{ gap: 14 }}>
+      <View style={[styles.headerBetween, { flexWrap: 'wrap' }]}>
+        <View style={{ flex: 1, minWidth: 180 }}>
+          <Text style={[styles.heading, { fontSize: fs(17.5) }]}>
+            Repair Requests
+          </Text>
+          <Text style={[styles.subText, { fontSize: fs(12) }]}>
+            Select View on any row to manage progress or edit repair cost.
+          </Text>
+        </View>
+        {ongoingTenancies.length > 0 ? (
+          <PrimaryButton
+            icon="plus"
+            label="Initiate Repair"
+            onPress={() => {
+              if (!initTenancyId && ongoingTenancies[0]) {
+                setInitTenancyId(ongoingTenancies[0].id);
+              }
+              setInitiateOpen(true);
+            }}
+          />
+        ) : null}
+      </View>
+
+      {notice ? (
+        <View
+          style={[
+            styles.directRuleCard,
+            {
+              backgroundColor: notice.tone === 'ok' ? COLORS.softMint : COLORS.errorBg,
+              borderColor: notice.tone === 'ok' ? COLORS.emerald : COLORS.error,
+            },
+          ]}
+        >
+          <Text
+            style={{
+              flex: 1,
+              fontSize: fs(12.5),
+              fontWeight: '700',
+              color: notice.tone === 'ok' ? COLORS.deepGreen : COLORS.error,
+            }}
+          >
+            {notice.text}
+          </Text>
+          <TouchableOpacity onPress={() => setNotice(null)}>
+            <AppIcon name="x" size={16} color={COLORS.charcoal} />
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
+      <SegmentedTabBar
+        variant="chips"
+        activeKey={filter}
+        onSelect={(next) => setFilter(next)}
+        items={[
+          { key: 'all', label: 'All', count: tickets.length },
+          {
+            key: 'open',
+            label: 'Open',
+            count: tickets.filter((x) => !isCompletedStatus(x.status)).length,
+          },
+          {
+            key: 'completed',
+            label: 'Completed',
+            count: tickets.filter((x) => isCompletedStatus(x.status)).length,
+          },
+        ]}
+      />
+
+      {filteredTickets.length === 0 ? (
+        <EmptyStateCard
+          icon="🛠️"
+          title="No Repair Requests"
+          message="Tenant repair reports and Landlord-initiated work orders appear as rows here."
+        />
+      ) : (
+        <View style={styles.repairTableWrap}>
+          {/* Table Header Row */}
+          <View style={styles.repairTableHeader}>
+            <Text style={[styles.repairTh, { flex: 1.5 }]}>REPAIR / APARTMENT</Text>
+            <Text style={[styles.repairTh, { flex: 0.95 }]}>STATUS</Text>
+            <Text style={[styles.repairTh, { width: 74, textAlign: 'right' }]}>ACTION</Text>
+          </View>
+
+          {filteredTickets.map((m, idx) => {
+            const isDone = isCompletedStatus(m.status);
+            return (
+              <View
+                key={m.id}
+                style={[
+                  styles.repairTableRow,
+                  idx > 0 && { borderTopWidth: 1, borderTopColor: '#EEF2EF' },
+                ]}
+              >
+                <View style={{ flex: 1.5, minWidth: 0, gap: 2 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                    <Text
+                      style={{ fontSize: fs(11), fontWeight: '900', color: COLORS.forest }}
+                      numberOfLines={1}
+                    >
+                      #{m.ticketNumber}
+                    </Text>
+                    <Text
+                      style={{ fontSize: fs(10), fontWeight: '800', color: COLORS.slate }}
+                      numberOfLines={1}
+                    >
+                      {m.initiatedBy === 'Landlord' ? '· 🏢 Landlord' : '· 👤 Tenant'}
+                    </Text>
+                  </View>
+                  <Text
+                    style={{ fontSize: fs(13.5), fontWeight: '800', color: COLORS.charcoal }}
+                    numberOfLines={1}
+                  >
+                    {m.title}
+                  </Text>
+                  <Text style={{ fontSize: fs(11.5), color: COLORS.slate }} numberOfLines={1}>
+                    {m.propertyName} ({m.unitNumber}) · {m.tenantName}
+                  </Text>
+                  {isDone || Number(m.totalRecordedCost || 0) > 0 ? (
+                    <Text
+                      style={{ fontSize: fs(11.5), fontWeight: '900', color: COLORS.deepGreen }}
+                      numberOfLines={1}
+                    >
+                      Spent: {formatNaira(Number(m.totalRecordedCost || 0))}
+                    </Text>
+                  ) : null}
+                </View>
+
+                <View style={{ flex: 0.95, justifyContent: 'center', paddingHorizontal: 4 }}>
+                  <StatusBadge
+                    label={formatRowStatusLabel(m.status)}
+                    tone={isDone ? 'success' : m.status === 'InProgress' ? 'info' : 'warning'}
+                  />
+                </View>
+
+                <View style={{ width: 74, alignItems: 'flex-end', justifyContent: 'center' }}>
+                  <SecondaryButton
+                    label="View"
+                    onPress={() => setViewingTicketId(m.id)}
+                    style={{ minHeight: 38, paddingHorizontal: 11, paddingVertical: 6 }}
+                  />
+                </View>
+              </View>
+            );
+          })}
+        </View>
+      )}
     </View>
   );
 };
@@ -695,27 +1154,27 @@ export const LandlordAnnouncementsView: React.FC<{
 
   return (
     <View style={{ gap: 14 }}>
-      <Text style={[styles.heading, { fontSize: fs(19) }]}>📢 Estate Announcements</Text>
+      <Text style={[styles.heading, { fontSize: fs(18) }]}>Estate Announcements</Text>
 
       <View style={styles.card}>
-        <Text style={styles.microLabel}>ONE-TAP COMMON ESTATE TEMPLATES</Text>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+        <Text style={styles.microLabel}>COMMON ESTATE TEMPLATES</Text>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
           {[
-            ['⚡ Generator Servicing', 'Scheduled standby generator servicing will take place this Saturday from 10:00 AM to 1:00 PM.'],
-            ['💧 Borehole Maintenance', 'Water tank washing and borehole filter maintenance will run tomorrow between 9:00 AM and 12:00 PM.'],
-            ['🛡️ Security Advisory', 'Please ensure visitor gate codes are requested in advance through estate security.'],
+            ['Generator Servicing', 'Scheduled standby generator servicing will take place this Saturday from 10:00 AM to 1:00 PM.'],
+            ['Borehole Maintenance', 'Water tank washing and borehole filter maintenance will run tomorrow between 9:00 AM and 12:00 PM.'],
+            ['Security Advisory', 'Please ensure visitor gate codes are requested in advance through estate security.'],
           ].map(([tLabel, tBody]) => (
             <TouchableOpacity
               key={tLabel}
-              onPress={() => applyTemplate(tLabel.replace(/^[^\s]+\s/, ''), tBody)}
+              onPress={() => applyTemplate(tLabel, tBody)}
               style={styles.filterPill}
             >
-              <Text style={{ fontSize: fs(12), fontWeight: '700', color: COLORS.forest }}>
+              <Text style={{ fontSize: fs(12), fontWeight: '600', color: COLORS.forest }}>
                 {tLabel}
               </Text>
             </TouchableOpacity>
           ))}
-        </ScrollView>
+        </View>
 
         <PickerModalField
           label="Who Should Receive This Notice?"
@@ -826,12 +1285,12 @@ export const LandlordActivityTrailView: React.FC<{
 
   return (
     <View style={{ gap: 12 }}>
-      <Text style={[styles.heading, { fontSize: fs(19) }]}>🕒 Activity History</Text>
+      <Text style={[styles.heading, { fontSize: fs(18) }]}>Activity History</Text>
       <Text style={[styles.subText, { fontSize: fs(12.5), marginTop: -6 }]}>
         Plain-English record of recent actions across your organisation
       </Text>
 
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
         <TouchableOpacity
           onPress={() => {
             setSelectedModule('');
@@ -853,7 +1312,7 @@ export const LandlordActivityTrailView: React.FC<{
             <Text style={[styles.filterPillText, { fontSize: fs(12) }]}>{m}</Text>
           </TouchableOpacity>
         ))}
-      </ScrollView>
+      </View>
 
       {loading ? (
         <ActivityIndicator size="large" color={COLORS.emerald} />
@@ -911,41 +1370,75 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   filterPill: {
-    minHeight: 42,
+    minHeight: 40,
     paddingHorizontal: 14,
-    paddingVertical: 9,
-    borderRadius: 999,
-    backgroundColor: COLORS.white,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
+    paddingVertical: 8,
     justifyContent: 'center',
+    ...FLAT_GLOSS.pill,
   },
   filterPillActive: {
-    backgroundColor: COLORS.lightMint,
-    borderColor: COLORS.emerald,
+    ...FLAT_GLOSS.pillActive,
   },
   filterPillText: {
     color: COLORS.slate,
-    fontWeight: '700',
+    fontWeight: '800',
+  },
+  repairTableWrap: {
+    ...FLAT_GLOSS.card,
+    overflow: 'hidden',
+  },
+  repairTableHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#EFF7F3',
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#D6E4DC',
+  },
+  repairTh: {
+    fontSize: 10,
+    fontWeight: '900',
+    color: COLORS.forest,
+    letterSpacing: 0.4,
+  },
+  repairTableRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 13,
+    paddingVertical: 12,
+    gap: 8,
+    backgroundColor: COLORS.white,
+  },
+  detailBox: {
+    padding: 13,
+    gap: 7,
+    ...FLAT_GLOSS.subCard,
+  },
+  completedLockBox: {
+    backgroundColor: '#ECFDF5',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#6EE7B7',
+    padding: 13,
+    gap: 10,
+    elevation: 0,
+    shadowOpacity: 0,
   },
   card: {
-    backgroundColor: COLORS.white,
-    borderRadius: 20,
-    borderWidth: 1.5,
-    borderColor: COLORS.border,
     padding: 15,
     gap: 10,
+    ...FLAT_GLOSS.card,
   },
   cardTitle: {
     fontWeight: '800',
     color: COLORS.charcoal,
   },
   stripGrid: {
-    backgroundColor: COLORS.warmIvory,
-    borderRadius: 14,
     padding: 11,
     flexDirection: 'row',
     gap: 8,
+    ...FLAT_GLOSS.subCard,
   },
   microLabel: {
     fontSize: 10.5,

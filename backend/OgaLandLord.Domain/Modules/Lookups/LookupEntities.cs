@@ -80,22 +80,40 @@ public class LookupItem : BaseEntity
 public class PlatformRuntimeSettings : BaseEntity
 {
     /// <summary>
-    /// "Development" or "Live"
+    /// "Development" / "TEST" or "Live" / "LIVE"
     /// </summary>
     public string EnvironmentMode { get; set; } = "Development";
 
-    public bool IsLiveMode => string.Equals(EnvironmentMode, "Live", StringComparison.OrdinalIgnoreCase);
+    public bool IsLiveMode =>
+        string.Equals(EnvironmentMode, "Live", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(EnvironmentMode, "LIVE", StringComparison.OrdinalIgnoreCase);
+
+    public string ApplicationPaymentMode => IsLiveMode ? "LIVE" : "TEST";
 
     /// <summary>
     /// "Paystack" or "Flutterwave"
     /// </summary>
     public string ActivePaymentProvider { get; set; } = "Paystack";
 
+    public string? PaystackTestPublicKey { get; set; }
+    public string? PaystackTestSecretKey { get; set; }
     public string? PaystackLivePublicKey { get; set; }
     public string? PaystackLiveSecretKey { get; set; }
+
+    public string? FlutterwaveTestPublicKey { get; set; }
+    public string? FlutterwaveTestSecretKey { get; set; }
+    public string? FlutterwaveTestWebhookHash { get; set; }
     public string? FlutterwaveLivePublicKey { get; set; }
     public string? FlutterwaveLiveSecretKey { get; set; }
     public string? FlutterwaveLiveWebhookHash { get; set; }
+
+    /// <summary>
+    /// Explicitly controlled testing policy: when true AND ApplicationPaymentMode == "TEST",
+    /// verified TEST transactions may activate isolated TEST-marked entitlements for acceptance testing.
+    /// A TEST payment NEVER grants a paid LIVE entitlement in LIVE mode.
+    /// </summary>
+    public bool AllowTestPaymentEntitlements { get; set; } = true;
+
     public string? PaymentCallbackUrl { get; set; } = "http://127.0.0.1:5173/payment-callback";
 
     /// <summary>

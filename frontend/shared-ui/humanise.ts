@@ -95,11 +95,10 @@ export function formatMaintenanceStatus(raw?: string | null): string {
     case 'Assigned':
       return 'Technician Assigned';
     case 'InProgress':
-      return 'Work in Progress';
+      return 'In Progress';
     case 'Resolved':
-      return 'Completed (Awaiting Tenant Sign-Off)';
     case 'TenantConfirmation':
-      return 'Confirmed Fixed by Tenant';
+      return 'Completed';
     case 'Reopened':
       return 'Reopened by Tenant';
     default:

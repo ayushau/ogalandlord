@@ -6,8 +6,8 @@ import { MobileAppStoreBadges } from '@shared-ui/MobileAppStoreBadges';
 import { useRuntimeMode } from '../hooks/useRuntimeMode';
 import { PublicNavbar } from './PublicNavbar';
 
-export const HERO_BUILDING_IMAGE =
-  'https://images.unsplash.com/photo-1600596542815-ffad4c1539a9?auto=format&fit=crop&w=1600&q=85';
+// Same estate photograph used by the mobile landing + portal home heroes.
+export const HERO_BUILDING_IMAGE = '/images/estate-hero.jpg';
 
 export const NigeriaPlatformBadge: React.FC<{ label?: string }> = ({
   label = "Nigeria's Smart Property Platform",

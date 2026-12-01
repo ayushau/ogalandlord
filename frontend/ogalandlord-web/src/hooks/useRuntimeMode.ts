@@ -33,16 +33,38 @@ const DEFAULT_RUNTIME: RuntimeModeState = {
 };
 
 let cachedRuntime: RuntimeModeState | null = null;
+let cachedRuntimeAt = 0;
+let inflightRuntimePromise: Promise<RuntimeModeState | null> | null = null;
+const RUNTIME_CACHE_TTL_MS = 30_000;
 
 export function useRuntimeMode() {
   const [runtime, setRuntime] = useState<RuntimeModeState>(cachedRuntime || DEFAULT_RUNTIME);
   const [loaded, setLoaded] = useState<boolean>(Boolean(cachedRuntime));
 
-  const refreshRuntimeMode = async () => {
+  const refreshRuntimeMode = async (force = false) => {
+    if (!force && cachedRuntime && Date.now() - cachedRuntimeAt < RUNTIME_CACHE_TTL_MS) {
+      setRuntime(cachedRuntime);
+      setLoaded(true);
+      return;
+    }
+
     try {
-      const res = await apiFetch<RuntimeModeState>('/system/runtime-mode');
+      if (!inflightRuntimePromise) {
+        inflightRuntimePromise = apiFetch<RuntimeModeState>('/system/runtime-mode')
+          .then((res) => {
+            if (res) {
+              cachedRuntime = res;
+              cachedRuntimeAt = Date.now();
+            }
+            return res || null;
+          })
+          .finally(() => {
+            inflightRuntimePromise = null;
+          });
+      }
+
+      const res = await inflightRuntimePromise;
       if (res) {
-        cachedRuntime = res;
         setRuntime(res);
       }
     } catch {
@@ -53,12 +75,12 @@ export function useRuntimeMode() {
   };
 
   useEffect(() => {
-    refreshRuntimeMode();
+    refreshRuntimeMode(false);
   }, []);
 
   return {
     ...runtime,
     loaded,
-    refreshRuntimeMode,
+    refreshRuntimeMode: () => refreshRuntimeMode(true),
   };
 }
