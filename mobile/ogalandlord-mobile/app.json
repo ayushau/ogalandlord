@@ -19,8 +19,9 @@
       "bundleIdentifier": "ng.ogalandlord.mobile",
       "buildNumber": "2.0.0",
       "associatedDomains": [
-        "applinks:app.ogalandlord.ng",
-        "applinks:api.ogalandlord.ng"
+        "applinks:www.oga-landlord.com",
+        "applinks:oga-landlord.com",
+        "applinks:api.oga-landlord.com"
       ],
       "infoPlist": {
         "NSCameraUsageDescription": "Capture apartment photographs for the 5-Picture Studio, defect evidence, and signed tenancy agreements.",
@@ -48,12 +49,17 @@
           "data": [
             {
               "scheme": "https",
-              "host": "app.ogalandlord.ng",
+              "host": "www.oga-landlord.com",
               "pathPrefix": "/payment-callback"
             },
             {
               "scheme": "https",
-              "host": "api.ogalandlord.ng",
+              "host": "oga-landlord.com",
+              "pathPrefix": "/payment-callback"
+            },
+            {
+              "scheme": "https",
+              "host": "api.oga-landlord.com",
               "pathPrefix": "/api/v1/payments/mobile-return"
             }
           ],

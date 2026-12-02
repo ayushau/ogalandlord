@@ -563,29 +563,6 @@ export const AuthScreen: React.FC<{
                   </View>
                 </TouchableOpacity>
 
-                {/* Sandbox Demo Quick-Fill ONLY when NOT in Live Mode */}
-                {demoEnabled ? (
-                  <View style={styles.sandboxBox}>
-                    <Text style={[styles.sandboxTitle, { fontSize: fs(11.5) }]}>
-                      SANDBOX DEVELOPMENT QUICK-LOGIN (HIDDEN IN LIVE MODE)
-                    </Text>
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
-                      <SecondaryButton
-                        icon="layers"
-                        label="Landlord Demo"
-                        onPress={() => handleSignIn('abiola.sheikh+2@gmail.com', 'password')}
-                        style={{ flex: 1, minWidth: 130 }}
-                      />
-                      <SecondaryButton
-                        icon="user-check"
-                        label="Manager Demo"
-                        onPress={() => handleSignIn('abiola.sheikh+3@gmail.com', 'password')}
-                        style={{ flex: 1, minWidth: 130 }}
-                      />
-                    </View>
-                  </View>
-                ) : null}
-
                 {__DEV__ ? (
                   <View style={{ marginTop: 4 }}>
                     <TouchableOpacity onPress={() => setDevServerOpen((v) => !v)}>

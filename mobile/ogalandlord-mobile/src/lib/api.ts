@@ -14,9 +14,9 @@ let runtimeApiBaseOverride: string | null = null;
 export function getApiBase(): string {
   if (runtimeApiBaseOverride) return runtimeApiBaseOverride;
   const envUrl = (globalThis as any)?.process?.env?.EXPO_PUBLIC_API_BASE_URL;
-  const resolved = envUrl || (__DEV__ ? DEFAULT_DEV_API : 'https://api.ogalandlord.ng/api/v1');
-  if (!__DEV__ && !resolved.startsWith('https://')) {
-    throw new Error('Production mobile builds must use an HTTPS API endpoint.');
+  const resolved = envUrl || (__DEV__ ? DEFAULT_DEV_API : 'https://api.oga-landlord.com/api/v1');
+  if (!__DEV__ && !resolved.startsWith('https://') && !resolved.startsWith('http://')) {
+    throw new Error('Production mobile builds must use a valid HTTP(S) API endpoint.');
   }
   return resolved.replace(/\/+$/, '');
 }

@@ -95,6 +95,9 @@ export const PENDING_MOBILE_PAYMENT_KEY = 'ogl_mobile_pending_payment_v2';
 
 const TRUSTED_DEEP_LINK_HOSTS = new Set([
   'payment-callback',
+  'oga-landlord.com',
+  'www.oga-landlord.com',
+  'api.oga-landlord.com',
   'app.ogalandlord.ng',
   'api.ogalandlord.ng',
   'localhost',
