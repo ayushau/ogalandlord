@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { resolveRuntimeApiBase } from '@shared-ui/runtimeConfig';
 import {
   BarChart3,
   Calendar,
@@ -111,7 +112,7 @@ export const AiUsageReportSetup: React.FC<AiUsageReportSetupProps> = ({
   const handleExportCsv = async (mode: 'consumers' | 'requests') => {
     try {
       const token = localStorage.getItem('ogl_admin_token') || '';
-      const base = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5088/api/v1';
+      const base = resolveRuntimeApiBase(import.meta.env.VITE_API_BASE_URL, 'http://localhost:5088/api/v1');
       const qs = buildQueryParams();
       const resp = await fetch(`${base}/admin/ai-usage/export-csv?${qs}&mode=${mode}`, {
         headers: { Authorization: `Bearer ${token}` },

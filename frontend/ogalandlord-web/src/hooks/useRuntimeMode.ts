@@ -11,9 +11,8 @@ export interface RuntimeModeState {
   demoLoginsEnabled: boolean;
   demoFeaturesEnabled: boolean;
   paymentMode: 'SandboxSimulator' | 'LiveGateway';
-  activePaymentProvider: 'Paystack' | 'Flutterwave';
+  activePaymentProvider: 'Paystack';
   paystackPublicKey?: string | null;
-  flutterwavePublicKey?: string | null;
   livePaymentKeysConfigured: boolean;
   paymentCallbackUrl?: string | null;
   googlePlayStoreUrl?: string | null;

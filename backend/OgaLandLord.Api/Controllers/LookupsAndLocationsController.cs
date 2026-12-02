@@ -99,10 +99,7 @@ public class LookupsAndLocationsController : ControllerBase
         bool isLive = settings.IsLiveMode;
         var resolver = new PaymentEnvironmentResolver(_config, _secretVault);
         var pskEnv = resolver.Resolve("Paystack", settings).PublicSummary;
-        var flwEnv = resolver.Resolve("Flutterwave", settings).PublicSummary;
-        var activeEnv = settings.ActivePaymentProvider.Equals("Flutterwave", StringComparison.OrdinalIgnoreCase)
-            ? flwEnv
-            : pskEnv;
+        var activeEnv = pskEnv;
 
         return Ok(new ApiEnvelope<object>(true, new
         {
@@ -112,19 +109,259 @@ public class LookupsAndLocationsController : ControllerBase
             DemoLoginsEnabled = !isLive,
             DemoFeaturesEnabled = !isLive,
             PaymentMode = "HostedGateway",
-            ActivePaymentProvider = settings.ActivePaymentProvider,
+            ActivePaymentProvider = "Paystack",
             ActualProviderMode = activeEnv.ActualProviderMode,
             IsFallbackToTest = activeEnv.IsFallbackToTest,
             FallbackReason = activeEnv.FallbackReason,
             PaystackActualMode = pskEnv.ActualProviderMode,
-            FlutterwaveActualMode = flwEnv.ActualProviderMode,
             PaystackPublicKey = pskEnv.ResolvedPublicKey,
-            FlutterwavePublicKey = flwEnv.ResolvedPublicKey,
             LivePaymentKeysConfigured = activeEnv.HasLiveCredentials,
             PaymentCallbackUrl = settings.PaymentCallbackUrl,
             GooglePlayStoreUrl = settings.GooglePlayStoreUrl,
             AppleAppStoreUrl = settings.AppleAppStoreUrl
         }));
+    }
+
+    // =========================================================================
+    // PLATFORM BRAND & DESIGN THEME (DEFAULT EXECUTIVE FOREST + ADMIN SETUP)
+    // =========================================================================
+
+    private static readonly System.Text.RegularExpressions.Regex HexColorRx =
+        new("^#[0-9A-Fa-f]{6}$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    public sealed record PlatformBrandThemeDto(
+        string ThemeName,
+        string BrandName,
+        string Tagline,
+        string LogoMode, // "default-web-logo" | "custom"
+        string? CustomLogoUrl,
+        string PrimaryColor,       // Forest Green #123D32
+        string SecondaryColor,     // Emerald Green #16845B
+        string DeepAccentColor,    // Deep Green #075B3D
+        string LightMintColor,     // Light Mint #D9F2E4
+        string MintAccentColor,    // Mint Accent #6EE7B7
+        string BackgroundColor,    // Warm Ivory #F6F7F3
+        string SurfaceColor,       // Pure White #FFFFFF
+        string AccentGoldColor,    // Muted Gold #D9A441
+        string TextPrimaryColor,   // Charcoal #17211D
+        string TextSecondaryColor, // Slate Grey #65716B
+        bool IsDefault,
+        DateTime? UpdatedAtUtc);
+
+    public sealed record UpdateBrandThemeRequest(
+        string? ThemeName,
+        string? BrandName,
+        string? Tagline,
+        string? LogoMode,
+        string? CustomLogoUrl,
+        string? PrimaryColor,
+        string? SecondaryColor,
+        string? DeepAccentColor,
+        string? LightMintColor,
+        string? MintAccentColor,
+        string? BackgroundColor,
+        string? SurfaceColor,
+        string? AccentGoldColor,
+        string? TextPrimaryColor,
+        string? TextSecondaryColor);
+
+    private static PlatformBrandThemeDto DefaultBrandTheme(DateTime? updatedAtUtc = null) => new(
+        ThemeName: "OgaLandLord Executive Forest (Default)",
+        BrandName: "OgaLandLord",
+        Tagline: "Smarter Property Decisions. Better Rental Experiences.",
+        LogoMode: "default-web-logo",
+        CustomLogoUrl: null,
+        PrimaryColor: "#123D32",
+        SecondaryColor: "#16845B",
+        DeepAccentColor: "#075B3D",
+        LightMintColor: "#D9F2E4",
+        MintAccentColor: "#6EE7B7",
+        BackgroundColor: "#F6F7F3",
+        SurfaceColor: "#FFFFFF",
+        AccentGoldColor: "#D9A441",
+        TextPrimaryColor: "#17211D",
+        TextSecondaryColor: "#65716B",
+        IsDefault: true,
+        UpdatedAtUtc: updatedAtUtc);
+
+    private static string ValidHex(string? candidate, string fallback) =>
+        !string.IsNullOrWhiteSpace(candidate) && HexColorRx.IsMatch(candidate.Trim())
+            ? candidate.Trim().ToUpperInvariant()
+            : fallback;
+
+    private static PlatformBrandThemeDto ParseBrandTheme(PlatformRuntimeSettings settings)
+    {
+        var def = DefaultBrandTheme(settings.UpdatedAtUtc);
+        if (string.IsNullOrWhiteSpace(settings.BrandSettingsJson))
+            return def;
+
+        try
+        {
+            var stored = System.Text.Json.JsonSerializer.Deserialize<PlatformBrandThemeDto>(
+                settings.BrandSettingsJson,
+                new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            if (stored is null) return def;
+            return new PlatformBrandThemeDto(
+                ThemeName: string.IsNullOrWhiteSpace(stored.ThemeName) ? def.ThemeName : stored.ThemeName.Trim(),
+                BrandName: string.IsNullOrWhiteSpace(stored.BrandName) ? def.BrandName : stored.BrandName.Trim(),
+                Tagline: string.IsNullOrWhiteSpace(stored.Tagline) ? def.Tagline : stored.Tagline.Trim(),
+                LogoMode: string.Equals(stored.LogoMode, "custom", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(stored.CustomLogoUrl)
+                    ? "custom"
+                    : "default-web-logo",
+                CustomLogoUrl: string.IsNullOrWhiteSpace(stored.CustomLogoUrl) ? null : stored.CustomLogoUrl.Trim(),
+                PrimaryColor: ValidHex(stored.PrimaryColor, def.PrimaryColor),
+                SecondaryColor: ValidHex(stored.SecondaryColor, def.SecondaryColor),
+                DeepAccentColor: ValidHex(stored.DeepAccentColor, def.DeepAccentColor),
+                LightMintColor: ValidHex(stored.LightMintColor, def.LightMintColor),
+                MintAccentColor: ValidHex(stored.MintAccentColor, def.MintAccentColor),
+                BackgroundColor: ValidHex(stored.BackgroundColor, def.BackgroundColor),
+                SurfaceColor: ValidHex(stored.SurfaceColor, def.SurfaceColor),
+                AccentGoldColor: ValidHex(stored.AccentGoldColor, def.AccentGoldColor),
+                TextPrimaryColor: ValidHex(stored.TextPrimaryColor, def.TextPrimaryColor),
+                TextSecondaryColor: ValidHex(stored.TextSecondaryColor, def.TextSecondaryColor),
+                IsDefault: false,
+                UpdatedAtUtc: settings.UpdatedAtUtc);
+        }
+        catch
+        {
+            return def;
+        }
+    }
+
+    [AllowAnonymous]
+    [HttpGet("system/branding")]
+    public async Task<ActionResult<ApiEnvelope<PlatformBrandThemeDto>>> GetPublicBranding(CancellationToken ct)
+    {
+        Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+        var settings = await GetOrSeedRuntimeSettingsAsync(ct);
+        return Ok(new ApiEnvelope<PlatformBrandThemeDto>(true, ParseBrandTheme(settings)));
+    }
+
+    [Authorize]
+    [HttpGet("admin/branding")]
+    public async Task<ActionResult<ApiEnvelope<PlatformBrandThemeDto>>> GetAdminBranding(CancellationToken ct)
+    {
+        RequireAdmin();
+        Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+        var settings = await GetOrSeedRuntimeSettingsAsync(ct);
+        return Ok(new ApiEnvelope<PlatformBrandThemeDto>(true, ParseBrandTheme(settings)));
+    }
+
+    [Authorize]
+    [HttpPut("admin/branding")]
+    public async Task<ActionResult<ApiEnvelope<PlatformBrandThemeDto>>> UpdateAdminBranding(
+        [FromBody] UpdateBrandThemeRequest req,
+        CancellationToken ct)
+    {
+        RequireAdmin();
+        var settings = await GetOrSeedRuntimeSettingsAsync(ct, asTracking: true);
+        var cur = ParseBrandTheme(settings);
+
+        string? logoUrl = req.CustomLogoUrl is null ? cur.CustomLogoUrl : (string.IsNullOrWhiteSpace(req.CustomLogoUrl) ? null : req.CustomLogoUrl.Trim());
+        if (logoUrl is not null)
+        {
+            bool safeUrl = logoUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                           logoUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                           logoUrl.StartsWith("data:image/png;base64,", StringComparison.OrdinalIgnoreCase) ||
+                           logoUrl.StartsWith("data:image/jpeg;base64,", StringComparison.OrdinalIgnoreCase) ||
+                           logoUrl.StartsWith("data:image/webp;base64,", StringComparison.OrdinalIgnoreCase);
+            if (!safeUrl || logoUrl.Length > 750_000)
+                throw new InvalidOperationException("Logo must be a valid HTTPS URL or uploaded PNG/JPEG/WebP image under 500 KB.");
+        }
+
+        string logoMode = string.Equals(req.LogoMode, "custom", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(logoUrl)
+            ? "custom"
+            : "default-web-logo";
+
+        var updated = new PlatformBrandThemeDto(
+            ThemeName: string.IsNullOrWhiteSpace(req.ThemeName) ? cur.ThemeName : req.ThemeName.Trim()[..Math.Min(80, req.ThemeName.Trim().Length)],
+            BrandName: string.IsNullOrWhiteSpace(req.BrandName) ? cur.BrandName : req.BrandName.Trim()[..Math.Min(60, req.BrandName.Trim().Length)],
+            Tagline: string.IsNullOrWhiteSpace(req.Tagline) ? cur.Tagline : req.Tagline.Trim()[..Math.Min(160, req.Tagline.Trim().Length)],
+            LogoMode: logoMode,
+            CustomLogoUrl: logoUrl,
+            PrimaryColor: ValidHex(req.PrimaryColor, cur.PrimaryColor),
+            SecondaryColor: ValidHex(req.SecondaryColor, cur.SecondaryColor),
+            DeepAccentColor: ValidHex(req.DeepAccentColor, cur.DeepAccentColor),
+            LightMintColor: ValidHex(req.LightMintColor, cur.LightMintColor),
+            MintAccentColor: ValidHex(req.MintAccentColor, cur.MintAccentColor),
+            BackgroundColor: ValidHex(req.BackgroundColor, cur.BackgroundColor),
+            SurfaceColor: ValidHex(req.SurfaceColor, cur.SurfaceColor),
+            AccentGoldColor: ValidHex(req.AccentGoldColor, cur.AccentGoldColor),
+            TextPrimaryColor: ValidHex(req.TextPrimaryColor, cur.TextPrimaryColor),
+            TextSecondaryColor: ValidHex(req.TextSecondaryColor, cur.TextSecondaryColor),
+            IsDefault: false,
+            UpdatedAtUtc: DateTime.UtcNow);
+
+        settings.BrandSettingsJson = System.Text.Json.JsonSerializer.Serialize(updated);
+        settings.UpdatedByUserId = _currentUser.UserId;
+        settings.UpdatedAtUtc = DateTime.UtcNow;
+        await _db.SaveChangesAsync(ct);
+        InvalidateRuntimeSettingsCache();
+
+        _audit.EnqueueAudit("BrandThemeUpdated", "PlatformRuntimeSettings", settings.Id.ToString(), null, _currentUser.UserId,
+            new { updated.ThemeName, updated.BrandName, updated.LogoMode, updated.PrimaryColor, updated.SecondaryColor });
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<PlatformBrandThemeDto>(true, updated, "Brand & design theme updated across Web, Admin, and Mobile."));
+    }
+
+    [Authorize]
+    [HttpPost("admin/branding/upload-logo")]
+    [RequestSizeLimit(1_048_576)]
+    public async Task<ActionResult<ApiEnvelope<object>>> UploadBrandLogo(IFormFile file, CancellationToken ct)
+    {
+        RequireAdmin();
+        if (file is null || file.Length == 0)
+            throw new InvalidOperationException("Please select a PNG, JPEG, or WebP logo file.");
+        if (file.Length > 512 * 1024)
+            throw new InvalidOperationException("Logo file must be 512 KB or smaller.");
+
+        using var ms = new MemoryStream();
+        await file.CopyToAsync(ms, ct);
+        var bytes = ms.ToArray();
+
+        string? mime = null;
+        if (bytes.Length >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+            mime = "image/png";
+        else if (bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+            mime = "image/jpeg";
+        else if (bytes.Length >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+                 bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50)
+            mime = "image/webp";
+
+        if (mime is null)
+            throw new InvalidOperationException("Unsupported logo format. Please upload a PNG, JPEG, or WebP image.");
+
+        string dataUrl = $"data:{mime};base64,{Convert.ToBase64String(bytes)}";
+        var settings = await GetOrSeedRuntimeSettingsAsync(ct, asTracking: true);
+        var cur = ParseBrandTheme(settings);
+        var updated = cur with { LogoMode = "custom", CustomLogoUrl = dataUrl, IsDefault = false, UpdatedAtUtc = DateTime.UtcNow };
+        settings.BrandSettingsJson = System.Text.Json.JsonSerializer.Serialize(updated);
+        settings.UpdatedByUserId = _currentUser.UserId;
+        settings.UpdatedAtUtc = DateTime.UtcNow;
+        await _db.SaveChangesAsync(ct);
+        InvalidateRuntimeSettingsCache();
+
+        return Ok(new ApiEnvelope<object>(true, new { logoUrl = dataUrl, branding = updated }, "Custom brand logo uploaded and activated."));
+    }
+
+    [Authorize]
+    [HttpPost("admin/branding/reset")]
+    public async Task<ActionResult<ApiEnvelope<PlatformBrandThemeDto>>> ResetAdminBranding(CancellationToken ct)
+    {
+        RequireAdmin();
+        var settings = await GetOrSeedRuntimeSettingsAsync(ct, asTracking: true);
+        settings.BrandSettingsJson = null;
+        settings.UpdatedByUserId = _currentUser.UserId;
+        settings.UpdatedAtUtc = DateTime.UtcNow;
+        await _db.SaveChangesAsync(ct);
+        InvalidateRuntimeSettingsCache();
+
+        _audit.EnqueueAudit("BrandThemeReset", "PlatformRuntimeSettings", settings.Id.ToString(), null, _currentUser.UserId,
+            new { ResetToDefault = true });
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<PlatformBrandThemeDto>(true, DefaultBrandTheme(settings.UpdatedAtUtc), "Brand & theme restored to OgaLandLord Executive Forest default."));
     }
 
     [AllowAnonymous]
@@ -240,9 +477,7 @@ public class LookupsAndLocationsController : ControllerBase
                             string.Equals(req.EnvironmentMode?.Trim(), "LIVE", StringComparison.OrdinalIgnoreCase)
             ? "Live"
             : "Development";
-        s.ActivePaymentProvider = string.Equals(req.ActivePaymentProvider?.Trim(), "Flutterwave", StringComparison.OrdinalIgnoreCase)
-            ? "Flutterwave"
-            : "Paystack";
+        s.ActivePaymentProvider = "Paystack";
 
         // Validate cross-environment key hygiene before persisting
         if (!string.IsNullOrWhiteSpace(req.PaystackTestSecretKey) && req.PaystackTestSecretKey.Trim().StartsWith("sk_live_", StringComparison.OrdinalIgnoreCase))
@@ -385,8 +620,15 @@ public class LookupsAndLocationsController : ControllerBase
     {
         if (_secretVault is { IsEnabled: true })
         {
-            await _secretVault.SetSecretAsync(secretId, rawSecret, ct);
-            return GoogleSecretManagerVaultService.BuildVaultReference(_secretVault.ProjectId, secretId, rawSecret);
+            try
+            {
+                await _secretVault.SetSecretAsync(secretId, rawSecret, ct);
+                return GoogleSecretManagerVaultService.BuildVaultReference(_secretVault.ProjectId, secretId, rawSecret);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[GoogleSecretManager] Failed to vault secret '{secretId}', falling back to database storage: {ex.Message}");
+            }
         }
 
         return rawSecret;
@@ -415,10 +657,7 @@ public class LookupsAndLocationsController : ControllerBase
 
         var resolver = new PaymentEnvironmentResolver(_config, _secretVault);
         var pskEnv = resolver.Resolve("Paystack", s).PublicSummary;
-        var flwEnv = resolver.Resolve("Flutterwave", s).PublicSummary;
-        var selectedEnv = s.ActivePaymentProvider.Equals("Flutterwave", StringComparison.OrdinalIgnoreCase)
-            ? flwEnv
-            : pskEnv;
+        var selectedEnv = pskEnv;
 
         var recentGatewayVerifications = await _db.Payments.AsNoTracking()
             .Where(p => p.SourceType == PaymentSourceType.GatewayVerified &&
@@ -440,7 +679,6 @@ public class LookupsAndLocationsController : ControllerBase
 
         var lastOverall = recentGatewayVerifications.FirstOrDefault();
         var lastPaystack = recentGatewayVerifications.FirstOrDefault(x => string.Equals(x.Provider, "Paystack", StringComparison.OrdinalIgnoreCase));
-        var lastFlutterwave = recentGatewayVerifications.FirstOrDefault(x => string.Equals(x.Provider, "Flutterwave", StringComparison.OrdinalIgnoreCase));
 
         static object BuildProviderAdminCard(ResolvedPaymentEnvironment env, dynamic? lastVerified)
         {
@@ -477,16 +715,13 @@ public class LookupsAndLocationsController : ControllerBase
             };
         }
 
-        bool anyFallbackInLive = s.IsLiveMode && (pskEnv.IsFallbackToTest || flwEnv.IsFallbackToTest);
+        bool anyFallbackInLive = s.IsLiveMode && pskEnv.IsFallbackToTest;
         string? fallbackWarning = null;
         if (anyFallbackInLive)
         {
-            var fallingProviders = new List<string>();
-            if (pskEnv.IsFallbackToTest) fallingProviders.Add("Paystack");
-            if (flwEnv.IsFallbackToTest) fallingProviders.Add("Flutterwave");
             fallbackWarning =
-                $"WARNING: Application payment mode is LIVE, but LIVE credentials are missing for {string.Join(" and ", fallingProviders)}. " +
-                "Checkouts for affected provider(s) are automatically falling back to genuine TEST hosted checkout — no real money will be collected until LIVE credentials are configured.";
+                "WARNING: Application payment mode is LIVE, but Paystack LIVE credentials are missing. " +
+                "Checkouts are automatically falling back to genuine Paystack TEST hosted checkout — no real money will be collected until LIVE credentials are configured.";
         }
 
         return new
@@ -495,7 +730,7 @@ public class LookupsAndLocationsController : ControllerBase
             EnvironmentMode = s.IsLiveMode ? "Live" : "Development",
             ApplicationPaymentMode = s.ApplicationPaymentMode, // "TEST" | "LIVE"
             IsLiveMode = s.IsLiveMode,
-            s.ActivePaymentProvider,
+            ActivePaymentProvider = "Paystack",
             ActualEnvironmentSelected = selectedEnv.ActualProviderMode,
             IsFallbackToTest = selectedEnv.IsFallbackToTest,
             FallbackReason = selectedEnv.FallbackReason,
@@ -513,21 +748,8 @@ public class LookupsAndLocationsController : ControllerBase
             HasPaystackLiveSecretKey = pskEnv.HasLiveCredentials,
             MaskedPaystackLiveSecretKey = ResolveMasked(s.PaystackLiveSecretKey, GoogleSecretCatalog.PaystackLiveSecretKey, "Payments:PaystackLiveSecretKey"),
 
-            // Flutterwave Masked & Public Config (ZERO raw secrets!)
-            FlutterwaveTestPublicKey = s.FlutterwaveTestPublicKey ?? _config["Payments:FlutterwaveTestPublicKey"],
-            HasFlutterwaveTestSecretKey = flwEnv.HasTestCredentials,
-            MaskedFlutterwaveTestSecretKey = ResolveMasked(s.FlutterwaveTestSecretKey, GoogleSecretCatalog.FlutterwaveSecretKey, "Payments:FlutterwaveSecretKey"),
-            HasFlutterwaveTestWebhookHash = flwEnv.HasTestWebhookSecret,
-            MaskedFlutterwaveTestWebhookHash = ResolveMasked(s.FlutterwaveTestWebhookHash, GoogleSecretCatalog.FlutterwaveWebhookHash, "Payments:FlutterwaveWebhookSecretHash"),
-            s.FlutterwaveLivePublicKey,
-            HasFlutterwaveLiveSecretKey = flwEnv.HasLiveCredentials,
-            MaskedFlutterwaveLiveSecretKey = ResolveMasked(s.FlutterwaveLiveSecretKey, GoogleSecretCatalog.FlutterwaveLiveSecretKey, "Payments:FlutterwaveLiveSecretKey"),
-            HasFlutterwaveWebhookHash = flwEnv.HasLiveWebhookSecret,
-            MaskedFlutterwaveWebhookHash = ResolveMasked(s.FlutterwaveLiveWebhookHash, GoogleSecretCatalog.FlutterwaveLiveWebhookHash, "Payments:FlutterwaveLiveWebhookHash"),
-
-            // Structured Provider Status Cards & Last Verification Telemetry
+            // Structured Provider Status Card & Last Verification Telemetry
             PaystackStatus = BuildProviderAdminCard(pskEnv, lastPaystack),
-            FlutterwaveStatus = BuildProviderAdminCard(flwEnv, lastFlutterwave),
             LastSuccessfulVerification = lastOverall,
 
             s.PaymentCallbackUrl,

@@ -736,11 +736,15 @@ public class IdentityAndOrganisationController : ControllerBase
                 _currentUser.CorrelationId));
         }
 
-        if ((isLiveMode || isProdHost) && user is not null)
+        bool isSeededAdmin = user is not null &&
+            (string.Equals(user.Email, "abiola.sheikh+1@gmail.com", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(user.PhoneNumber, "+2348010000001", StringComparison.OrdinalIgnoreCase));
+
+        if ((isLiveMode || isProdHost) && user is not null && !isSeededAdmin)
         {
-            bool isNonAdminDemo = SeededDemoEmails.Contains(user.Email) && !string.Equals(user.Email, "abiola.sheikh+1@gmail.com", StringComparison.OrdinalIgnoreCase);
-            bool isDemoPhone = SeededDemoPhones.Contains(user.PhoneNumber) && !string.Equals(user.PhoneNumber, "+2348010000001", StringComparison.OrdinalIgnoreCase);
-            bool usesDefaultSeededPassword = (SeededDemoEmails.Contains(user.Email) || SeededDemoPhones.Contains(user.PhoneNumber)) &&
+            bool isNonAdminDemo = SeededDemoEmails.Contains(user.Email);
+            bool isDemoPhone = SeededDemoPhones.Contains(user.PhoneNumber);
+            bool usesDefaultSeededPassword = (isNonAdminDemo || isDemoPhone) &&
                                              _hasher.VerifyPassword("password", user.PasswordHash);
 
             if (isNonAdminDemo || isDemoPhone || (isProdHost && usesDefaultSeededPassword))
@@ -780,7 +784,11 @@ public class IdentityAndOrganisationController : ControllerBase
         if (user.IsSuspended)
             return StatusCode(403, new ApiEnvelope<AuthTokensDto>(false, null, $"Account suspended: {user.SuspensionReason}", "ACCOUNT_SUSPENDED", _currentUser.CorrelationId));
 
-        if (user.MfaEnabled)
+        // Allow the seeded bootstrap admin to sign in until disabled (suspended) or real TOTP MFA is enrolled
+        bool hasSeededPlaceholderMfa = isSeededAdmin &&
+            string.Equals(user.MfaSecret, "OGL-MFA-ADMIN", StringComparison.Ordinal);
+
+        if (user.MfaEnabled && !hasSeededPlaceholderMfa)
         {
             string mfaInput = req.MfaCode?.Trim() ?? string.Empty;
             if (string.IsNullOrWhiteSpace(mfaInput))

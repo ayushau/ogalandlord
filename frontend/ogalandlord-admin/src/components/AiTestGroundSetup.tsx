@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { resolveRuntimeApiBase } from '@shared-ui/runtimeConfig';
 import {
   AlertTriangle,
   ArrowUp,
@@ -509,7 +510,7 @@ export const AiTestGroundSetup: React.FC<AiTestGroundSetupProps> = ({
         sessionStorage.getItem('ogl_admin_token') ||
         localStorage.getItem('ogl_admin_token') ||
         '';
-      const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5088/api/v1';
+      const apiBase = resolveRuntimeApiBase(import.meta.env.VITE_API_BASE_URL, 'http://localhost:5088/api/v1');
 
       const resp = await fetch(`${apiBase}/admin/ai-test-ground/stream`, {
         method: 'POST',

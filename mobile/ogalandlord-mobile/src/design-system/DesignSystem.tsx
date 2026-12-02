@@ -12,7 +12,9 @@ import {
   View,
 } from 'react-native';
 import { Feather } from '@expo/vector-icons';
+import Svg, { Path } from 'react-native-svg';
 import { COLORS, FLAT_GLOSS, formatNaira, useResponsiveLayout } from '../theme/colors';
+import { useBrandTheme } from '../theme/BrandThemeProvider';
 import {
   LANGUAGE_OPTIONS,
   SupportedLanguage,
@@ -115,20 +117,78 @@ export const AppIcon: React.FC<{
 };
 
 /**
- * Official OgaLandLord Geometric Brand Mark
+ * Official Uniform OgaLandLord Geometric Brand Mark
+ * Mirrors frontend/shared-ui/BrandLogo.tsx across Web, Admin, and Mobile,
+ * or renders the Admin-configured custom logo when enabled.
  */
-export const OgaHouseLogo: React.FC<{ size?: number }> = ({ size = 34 }) => {
+export const OgaHouseLogo: React.FC<{
+  size?: number;
+  variant?: 'dark' | 'light';
+}> = ({ size = 34, variant = 'dark' }) => {
+  const { brand } = useBrandTheme();
+  const isCustom = brand.logoMode === 'custom' && Boolean(brand.customLogoUrl);
+  const roofPrimary = variant === 'dark' ? brand.mintAccentColor : brand.secondaryColor;
+  const houseBase = variant === 'dark' ? '#FFFFFF' : brand.primaryColor;
+
+  if (isCustom && brand.customLogoUrl) {
+    return (
+      <View
+        accessible
+        accessibilityRole="image"
+        accessibilityLabel={`${brand.brandName} logo`}
+        style={[
+          styles.logoContainer,
+          {
+            width: size,
+            height: size,
+            borderRadius: Math.max(6, Math.round(size * 0.18)),
+            backgroundColor: variant === 'dark' ? 'rgba(255,255,255,0.10)' : 'transparent',
+            borderColor: variant === 'dark' ? 'rgba(255,255,255,0.18)' : 'transparent',
+            overflow: 'hidden',
+          },
+        ]}
+      >
+        <Image
+          source={{ uri: brand.customLogoUrl }}
+          style={{ width: size, height: size }}
+          resizeMode="contain"
+        />
+      </View>
+    );
+  }
+
   return (
     <View
       accessible
       accessibilityRole="image"
-      accessibilityLabel="OgaLandLord logo"
-      style={[
-        styles.logoContainer,
-        { width: size, height: size, borderRadius: 6 },
-      ]}
+      accessibilityLabel={`${brand.brandName} logo`}
+      style={{
+        width: size,
+        height: size,
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
     >
-      <Feather name="home" size={Math.round(size * 0.52)} color={COLORS.white} />
+      <Svg width={size} height={size} viewBox="0 0 40 40" fill="none">
+        <Path
+          d="M5 19.5L20 6.5L35 19.5"
+          stroke={roofPrimary}
+          strokeWidth={4.2}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <Path
+          d="M27.5 8.5H33.5V14.5"
+          stroke={roofPrimary}
+          strokeWidth={3.2}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <Path
+          d="M9.5 18.5V33.5H16.8V24.8C16.8 23.6954 17.6954 22.8 18.8 22.8H21.2C22.3046 22.8 23.2 23.6954 23.2 24.8V33.5H30.5V18.5"
+          fill={houseBase}
+        />
+      </Svg>
     </View>
   );
 };

@@ -38,8 +38,10 @@ import {
   Briefcase,
   Smartphone,
   Activity,
+  Palette,
 } from 'lucide-react';
 import { BrandLogo } from '@shared-ui/BrandLogo';
+import { resolveRuntimeApiBase } from '@shared-ui/runtimeConfig';
 import { ActionButton, GlobalButtonProgressEnhancer } from '@shared-ui/ActionButton';
 import { PaginationBar } from '@shared-ui/PaginationBar';
 import {
@@ -52,6 +54,7 @@ import {
 import { formatCompactNaira, formatNaira } from '@shared-ui/tokens';
 import { AdminDataTable, Select2Single } from './components/AdminDataTable';
 import { SystemHealthAndMetricsView } from './components/SystemHealthAndMetricsView';
+import { BrandAndThemeSetup } from './components/BrandAndThemeSetup';
 
 function withAdminSuspense<P extends object>(
   LazyComp: React.LazyExoticComponent<React.ComponentType<P>>
@@ -120,7 +123,7 @@ const AiUsageReportSetup = withAdminSuspense(
   )
 );
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5088/api/v1';
+const API_BASE = resolveRuntimeApiBase(import.meta.env.VITE_API_BASE_URL, 'http://localhost:5088/api/v1');
 
 async function adminFetch<T = any>(path: string, options: RequestInit = {}): Promise<T> {
   const token =
@@ -156,6 +159,7 @@ async function adminFetch<T = any>(path: string, options: RequestInit = {}): Pro
 type AdminSection =
   | 'analytics'
   | 'system-health'
+  | 'brand-theme'
   | 'environment-payments'
   | 'mobile-app-links'
   | 'fees-subscriptions'
@@ -311,6 +315,12 @@ const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
         icon: Activity,
         label: 'System Health & Metrics',
         pageTitle: 'Live System Health, Readiness & Metrics',
+      },
+      {
+        id: 'brand-theme',
+        icon: Palette,
+        label: 'Brand & Design Theme',
+        pageTitle: 'Brand Identity, Uniform Logo & System Theme',
       },
       {
         id: 'environment-payments',
@@ -3553,6 +3563,13 @@ export const App: React.FC = () => {
 
         {section === 'system-health' && (
           <SystemHealthAndMetricsView adminFetch={adminFetch} />
+        )}
+
+        {section === 'brand-theme' && (
+          <BrandAndThemeSetup
+            adminFetch={adminFetch}
+            onBanner={(msg) => setBanner(msg)}
+          />
         )}
 
         {section === 'environment-payments' && (

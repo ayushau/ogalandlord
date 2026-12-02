@@ -7,16 +7,11 @@ import { apiFetch } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { useRuntimeMode } from '../hooks/useRuntimeMode';
 
-const DEMO_ACCOUNTS = [
-  { label: 'Landlord (abiola.sheikh+2)', email: 'abiola.sheikh+2@gmail.com', pass: 'password', dest: '/landlord' },
-  { label: 'Property Manager (abiola.sheikh+3)', email: 'abiola.sheikh+3@gmail.com', pass: 'password', dest: '/landlord' },
-];
-
 export const LoginPage: React.FC = () => {
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const { loginWithTokens } = useAuth();
-  const { isLiveMode, demoLoginsEnabled, loaded: runtimeLoaded } = useRuntimeMode();
+  const { isLiveMode } = useRuntimeMode();
 
   const [mode, setMode] = useState<'login' | 'forgot' | 'reset' | 'otp'>('login');
   const [emailOrPhone, setEmailOrPhone] = useState('');
@@ -30,7 +25,6 @@ export const LoginPage: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    const demo = params.get('demo');
     const urlMode = params.get('mode');
     const urlEmail = params.get('email');
 
@@ -43,25 +37,8 @@ export const LoginPage: React.FC = () => {
     }
     if (urlEmail) {
       setEmailOrPhone(urlEmail);
-    } else if (import.meta.env.DEV && runtimeLoaded && !isLiveMode && demoLoginsEnabled) {
-      if (demo === 'tenant') {
-        setEmailOrPhone('abiola.sheikh+4@gmail.com');
-        setPassword('password');
-      } else if (demo === 'hunter') {
-        setEmailOrPhone('abiola.sheikh+5@gmail.com');
-        setPassword('password');
-      } else if (demo === 'landlord') {
-        setEmailOrPhone('abiola.sheikh+2@gmail.com');
-        setPassword('password');
-      }
-    } else if (isLiveMode) {
-      // Clear any prefilled demo credentials immediately in Live mode
-      if (!urlEmail && emailOrPhone.startsWith('abiola.sheikh+')) {
-        setEmailOrPhone('');
-        setPassword('');
-      }
     }
-  }, [params, isLiveMode, demoLoginsEnabled, runtimeLoaded]);
+  }, [params, isLiveMode]);
 
   const submitLogin = async (email: string, pass: string, preferredDest?: string) => {
     setError(null);
@@ -363,35 +340,6 @@ export const LoginPage: React.FC = () => {
               ← Back to Sign In
             </button>
           </form>
-        )}
-
-        {import.meta.env.DEV && runtimeLoaded && !isLiveMode && demoLoginsEnabled && (
-          <div className="pt-4 border-t border-[#E2E7E4] space-y-2">
-            <div className="flex justify-between items-center">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-[#65716B]">
-                Dev Sandbox Personas (Password: password)
-              </span>
-              <button
-                type="button"
-                onClick={() => setMode('otp')}
-                className="text-[11px] font-bold text-[#16845B] hover:underline cursor-pointer"
-              >
-                Test OTP Email
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              {DEMO_ACCOUNTS.map((d) => (
-                <button
-                  key={d.email}
-                  type="button"
-                  onClick={() => submitLogin(d.email, d.pass, d.dest)}
-                  className="text-left px-3 py-2 rounded-xl bg-[#F6F7F3] hover:bg-[#E9F6EE] border border-[#E2E7E4] text-xs font-semibold text-[#123D32] cursor-pointer"
-                >
-                  {d.label}
-                </button>
-              ))}
-            </div>
-          </div>
         )}
 
         <div className="text-center text-xs text-[#65716B] pt-2">

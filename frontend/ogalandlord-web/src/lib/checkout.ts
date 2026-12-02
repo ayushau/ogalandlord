@@ -1,6 +1,6 @@
 import { apiFetch } from './api';
 
-export type SupportedPaymentProvider = 'Paystack' | 'Flutterwave';
+export type SupportedPaymentProvider = 'Paystack';
 export type SupportedPaymentPurpose = 'LandlordSubscription' | 'TenantAiCredits';
 
 export interface ProviderEnvironmentInfo {
@@ -61,8 +61,6 @@ const PENDING_WEB_CHECKOUT_KEY = 'ogl_web_pending_checkout_v2';
 const TRUSTED_CHECKOUT_HOST_SUFFIXES = [
   'paystack.com',
   'paystack.co',
-  'flutterwave.com',
-  'ravemodal-dev.herokuapp.com',
 ];
 
 export function isTrustedHostedCheckoutUrl(rawUrl: string): boolean {
@@ -128,7 +126,7 @@ export async function initiateHostedPlatformCheckout(
 
   if (!isTrustedHostedCheckoutUrl(authorizationUrl)) {
     throw new Error(
-      'Payment provider did not return a trusted HTTPS Paystack or Flutterwave checkout URL. Please check payment gateway configuration.'
+      'Payment provider did not return a trusted HTTPS Paystack checkout URL. Please check payment gateway configuration.'
     );
   }
 
@@ -140,7 +138,7 @@ export async function initiateHostedPlatformCheckout(
   const result: InitiatedCheckoutSession = {
     paymentId: init?.paymentId || '',
     paymentReference: reference,
-    provider: session.provider === 'Flutterwave' ? 'Flutterwave' : 'Paystack',
+    provider: 'Paystack',
     authorizationUrl,
     amount: Number(session.amount ?? input.amount),
     currency: session.currency || 'NGN',

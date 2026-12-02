@@ -10,6 +10,8 @@
     "backgroundColor": "#F6F7F3",
     "newArchEnabled": false,
     "splash": {
+      "image": "./assets/splash-bg-lite.jpg",
+      "resizeMode": "cover",
       "backgroundColor": "#123D32"
     },
     "ios": {

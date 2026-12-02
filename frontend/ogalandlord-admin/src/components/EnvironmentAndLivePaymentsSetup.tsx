@@ -28,7 +28,6 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
   const [syncingSecrets, setSyncingSecrets] = useState(false);
 
   const [envMode, setEnvMode] = useState<'Development' | 'Live'>('Development');
-  const [provider, setProvider] = useState<'Paystack' | 'Flutterwave'>('Paystack');
   const [callbackUrl, setCallbackUrl] = useState('http://127.0.0.1:5173/payment-callback');
   const [allowTestEntitlements, setAllowTestEntitlements] = useState(true);
 
@@ -37,14 +36,6 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
   const [pskTestSec, setPskTestSec] = useState('');
   const [pskLivePub, setPskLivePub] = useState('');
   const [pskLiveSec, setPskLiveSec] = useState('');
-
-  // Flutterwave TEST + LIVE credentials
-  const [flwTestPub, setFlwTestPub] = useState('');
-  const [flwTestSec, setFlwTestSec] = useState('');
-  const [flwTestHash, setFlwTestHash] = useState('');
-  const [flwLivePub, setFlwLivePub] = useState('');
-  const [flwLiveSec, setFlwLiveSec] = useState('');
-  const [flwLiveHash, setFlwLiveHash] = useState('');
 
   const [googlePlayUrl, setGooglePlayUrl] = useState(
     'https://play.google.com/store/apps/details?id=ng.ogalandlord.app'
@@ -64,7 +55,6 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
       if (gsm) setGsmHealth(gsm);
       const m = s?.isLiveMode ? 'Live' : 'Development';
       setEnvMode(m);
-      setProvider(s?.activePaymentProvider === 'Flutterwave' ? 'Flutterwave' : 'Paystack');
       setCallbackUrl(s?.paymentCallbackUrl || 'http://127.0.0.1:5173/payment-callback');
       setAllowTestEntitlements(s?.allowTestPaymentEntitlements ?? true);
 
@@ -72,13 +62,6 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
       setPskTestSec('');
       setPskLivePub(s?.paystackLivePublicKey || '');
       setPskLiveSec('');
-
-      setFlwTestPub(s?.flutterwaveTestPublicKey || '');
-      setFlwTestSec('');
-      setFlwTestHash('');
-      setFlwLivePub(s?.flutterwaveLivePublicKey || '');
-      setFlwLiveSec('');
-      setFlwLiveHash('');
 
       if (s?.googlePlayStoreUrl) setGooglePlayUrl(s.googlePlayStoreUrl);
       if (s?.appleAppStoreUrl) setAppleStoreUrl(s.appleAppStoreUrl);
@@ -94,54 +77,57 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
     loadSettings();
   }, []);
 
+  const [savingSettings, setSavingSettings] = useState(false);
+
   const handleQuickSwitch = async (nextMode: 'Development' | 'Live') => {
-    const updated = await adminFetch<any>('/admin/runtime-settings/mode', {
-      method: 'PATCH',
-      body: JSON.stringify({ environmentMode: nextMode }),
-    });
-    setSettings(updated);
-    setEnvMode(nextMode);
-    onModeChanged(nextMode);
-    onBanner(
-      nextMode === 'Live'
-        ? 'Platform payment mode switched to LIVE. Provider checkouts use LIVE keys (falling back to TEST hosted checkout with prominent warning if LIVE keys are missing).'
-        : 'Platform payment mode switched to TEST. Provider checkouts strictly use genuine hosted TEST checkout.'
-    );
+    try {
+      const updated = await adminFetch<any>('/admin/runtime-settings/mode', {
+        method: 'PATCH',
+        body: JSON.stringify({ environmentMode: nextMode }),
+      });
+      setSettings(updated);
+      setEnvMode(nextMode);
+      onModeChanged(nextMode);
+      onBanner(
+        nextMode === 'Live'
+          ? 'Platform payment mode switched to LIVE. Provider checkouts use LIVE keys (falling back to TEST hosted checkout with prominent warning if LIVE keys are missing).'
+          : 'Platform payment mode switched to TEST. Provider checkouts strictly use genuine hosted TEST checkout.'
+      );
+    } catch (err: any) {
+      onBanner(err?.message || 'Unable to switch payment environment mode.');
+    }
   };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    const updated = await adminFetch<any>('/admin/runtime-settings', {
-      method: 'PUT',
-      body: JSON.stringify({
-        environmentMode: envMode,
-        activePaymentProvider: provider,
-        paystackTestPublicKey: pskTestPub,
-        paystackTestSecretKey: pskTestSec || null,
-        paystackLivePublicKey: pskLivePub,
-        paystackLiveSecretKey: pskLiveSec || null,
-        flutterwaveTestPublicKey: flwTestPub,
-        flutterwaveTestSecretKey: flwTestSec || null,
-        flutterwaveTestWebhookHash: flwTestHash || null,
-        flutterwaveLivePublicKey: flwLivePub,
-        flutterwaveLiveSecretKey: flwLiveSec || null,
-        flutterwaveLiveWebhookHash: flwLiveHash || null,
-        allowTestPaymentEntitlements: allowTestEntitlements,
-        paymentCallbackUrl: callbackUrl,
-        googlePlayStoreUrl: googlePlayUrl.trim(),
-        appleAppStoreUrl: appleStoreUrl.trim(),
-      }),
-    });
-    setSettings(updated);
-    setPskTestSec('');
-    setPskLiveSec('');
-    setFlwTestSec('');
-    setFlwTestHash('');
-    setFlwLiveSec('');
-    setFlwLiveHash('');
-    onModeChanged(envMode);
-    onBanner(`Saved unified payment configuration (Application Mode: ${envMode === 'Live' ? 'LIVE' : 'TEST'}).`);
-    await loadSettings();
+    setSavingSettings(true);
+    try {
+      const updated = await adminFetch<any>('/admin/runtime-settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          environmentMode: envMode,
+          activePaymentProvider: 'Paystack',
+          paystackTestPublicKey: pskTestPub,
+          paystackTestSecretKey: pskTestSec || null,
+          paystackLivePublicKey: pskLivePub,
+          paystackLiveSecretKey: pskLiveSec || null,
+          allowTestPaymentEntitlements: allowTestEntitlements,
+          paymentCallbackUrl: callbackUrl,
+          googlePlayStoreUrl: googlePlayUrl.trim(),
+          appleAppStoreUrl: appleStoreUrl.trim(),
+        }),
+      });
+      setSettings(updated);
+      setPskTestSec('');
+      setPskLiveSec('');
+      onModeChanged(envMode);
+      onBanner(`Saved payment configuration (Application Mode: ${envMode === 'Live' ? 'LIVE' : 'TEST'}).`);
+      await loadSettings();
+    } catch (err: any) {
+      onBanner(err?.message || 'Unable to save payment & environment settings.');
+    } finally {
+      setSavingSettings(false);
+    }
   };
 
   const handleSyncToGoogleSecretManager = async () => {
@@ -167,7 +153,6 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
   const isLive = envMode === 'Live';
   const appModeLabel = settings?.applicationPaymentMode || (isLive ? 'LIVE' : 'TEST');
   const pskCard = settings?.paystackStatus;
-  const flwCard = settings?.flutterwaveStatus;
   const lastVerif = settings?.lastSuccessfulVerification;
 
   if (loading && !settings) {
@@ -222,7 +207,7 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
           </h2>
           <p className={`text-xs leading-relaxed ${isLive ? 'text-emerald-100/85' : 'text-amber-900'}`}>
             All Landlord SaaS Subscriptions and Tenant Pay-As-You-Go AI Credit purchases execute strictly through genuine{' '}
-            <strong>Paystack</strong> and <strong>Flutterwave</strong> hosted checkout pages across Web, Android, and iOS.
+            <strong>Paystack</strong> hosted checkout pages across Web, Android, and iOS.
             Rent, service charges, caution deposits, legal/agency fees, and utility bills are never collected on OgaLandLord.
           </p>
         </div>
@@ -248,7 +233,7 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
       </div>
 
       {/* Authorised Administrative Payment Telemetry Summary (Section 12) */}
-      <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
         <div className="bg-white rounded-lg border border-[#D8E2DD] p-4 space-y-1.5">
           <div className="text-[11px] font-bold uppercase tracking-wider text-[#65716B]">
             Application vs Actual Mode
@@ -257,12 +242,12 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
             App: {appModeLabel} → Actual: {settings?.actualEnvironmentSelected || 'UNAVAILABLE'}
           </div>
           <div className="text-[11px] text-[#65716B]">
-            Default Provider: <strong>{settings?.activePaymentProvider || 'Paystack'}</strong>
+            Payment Provider: <strong>Paystack</strong>
             {settings?.isFallbackToTest ? ` · Fallback (${settings.fallbackReason})` : ''}
           </div>
         </div>
 
-        {[pskCard, flwCard].filter(Boolean).map((card: any) => (
+        {[pskCard].filter(Boolean).map((card: any) => (
           <div key={card.provider} className="bg-white rounded-lg border border-[#D8E2DD] p-4 space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-bold uppercase tracking-wider text-[#123D32]">
@@ -349,7 +334,7 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
         </div>
       </div>
 
-      {/* Unified Paystack & Flutterwave TEST + LIVE Credentials Form */}
+      {/* Paystack TEST + LIVE Credentials Form */}
       <form
         onSubmit={handleSaveSettings}
         className="bg-white rounded-lg border border-[#D8E2DD] p-6 space-y-6 text-xs"
@@ -357,15 +342,15 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
         <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#E2E7E4]">
           <div>
             <h3 className="font-bold text-base text-[#17211D] flex items-center gap-2">
-              <CreditCard className="w-4 h-4 text-[#16845B]" /> Unified Paystack &amp; Flutterwave Credentials (TEST &amp; LIVE)
+              <CreditCard className="w-4 h-4 text-[#16845B]" /> Paystack Credentials (TEST &amp; LIVE)
             </h3>
             <p className="text-[#65716B] mt-0.5">
-              Configure independent TEST and LIVE credentials for both providers. Secret key inputs are write-only and masked once stored.
+              Configure independent TEST and LIVE Paystack credentials. Secret key inputs are write-only and masked once stored.
             </p>
           </div>
         </div>
 
-        <div className="grid sm:grid-cols-3 gap-4">
+        <div className="grid sm:grid-cols-2 gap-4">
           <div>
             <label className="block font-semibold mb-1">Application Payment Mode</label>
             <select
@@ -379,24 +364,12 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
           </div>
 
           <div>
-            <label className="block font-semibold mb-1">Default Payment Provider</label>
-            <select
-              value={provider}
-              onChange={(e) => setProvider(e.target.value as 'Paystack' | 'Flutterwave')}
-              className="w-full rounded-md border border-[#D8DFDC] px-3 py-2 text-sm font-semibold"
-            >
-              <option value="Paystack">Paystack</option>
-              <option value="Flutterwave">Flutterwave</option>
-            </select>
-          </div>
-
-          <div>
             <label className="block font-semibold mb-1">Web Payment Callback URL</label>
             <input
               required
               value={callbackUrl}
               onChange={(e) => setCallbackUrl(e.target.value)}
-              placeholder="https://app.ogalandlord.ng/payment-callback"
+              placeholder="https://oga-landlord.com/payment-callback"
               className="w-full rounded-md border border-[#D8DFDC] px-3 py-2 text-sm font-mono"
             />
           </div>
@@ -503,113 +476,6 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
           </div>
         </div>
 
-        {/* FLUTTERWAVE TEST & LIVE CREDENTIALS */}
-        <div className="grid md:grid-cols-2 gap-5">
-          <div className="rounded-lg bg-[#F6F7F3] border border-[#D8E2DD] p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="font-bold text-xs text-[#123D32] uppercase tracking-wider">
-                Flutterwave TEST Credentials
-              </span>
-              <span
-                className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                  settings?.hasFlutterwaveTestSecretKey
-                    ? 'bg-[#E9F6EE] text-[#16845B]'
-                    : 'bg-slate-200 text-slate-600'
-                }`}
-              >
-                {settings?.hasFlutterwaveTestSecretKey
-                  ? `Secret Configured (${settings.maskedFlutterwaveTestSecretKey || '••••'})`
-                  : 'Test Secret Missing'}
-              </span>
-            </div>
-            <div>
-              <label className="block font-semibold mb-1">Flutterwave Test Public Key</label>
-              <input
-                value={flwTestPub}
-                onChange={(e) => setFlwTestPub(e.target.value)}
-                placeholder="FLWPUBK_TEST-..."
-                className="w-full rounded-md bg-white border border-[#D8DFDC] px-3 py-2 text-xs font-mono"
-              />
-            </div>
-            <div>
-              <label className="block font-semibold mb-1">
-                Flutterwave Test Secret Key (Leave blank to keep existing)
-              </label>
-              <input
-                type="password"
-                value={flwTestSec}
-                onChange={(e) => setFlwTestSec(e.target.value)}
-                placeholder={settings?.maskedFlutterwaveTestSecretKey || 'FLWSECK_TEST-...'}
-                className="w-full rounded-md bg-white border border-[#D8DFDC] px-3 py-2 text-xs font-mono"
-              />
-            </div>
-            <div>
-              <label className="block font-semibold mb-1">
-                Flutterwave Test Webhook Secret Hash
-              </label>
-              <input
-                type="password"
-                value={flwTestHash}
-                onChange={(e) => setFlwTestHash(e.target.value)}
-                placeholder={settings?.maskedFlutterwaveTestWebhookHash || 'Test webhook verif-hash'}
-                className="w-full rounded-md bg-white border border-[#D8DFDC] px-3 py-2 text-xs font-mono"
-              />
-            </div>
-          </div>
-
-          <div className="rounded-lg bg-[#F6F7F3] border border-[#D8E2DD] p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="font-bold text-xs text-[#123D32] uppercase tracking-wider">
-                Flutterwave LIVE Credentials
-              </span>
-              <span
-                className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                  settings?.hasFlutterwaveLiveSecretKey
-                    ? 'bg-[#E9F6EE] text-[#16845B]'
-                    : 'bg-slate-200 text-slate-600'
-                }`}
-              >
-                {settings?.hasFlutterwaveLiveSecretKey
-                  ? `Secret Configured (${settings.maskedFlutterwaveLiveSecretKey || '••••'})`
-                  : 'Live Secret Missing'}
-              </span>
-            </div>
-            <div>
-              <label className="block font-semibold mb-1">Flutterwave Live Public Key</label>
-              <input
-                value={flwLivePub}
-                onChange={(e) => setFlwLivePub(e.target.value)}
-                placeholder="FLWPUBK-..."
-                className="w-full rounded-md bg-white border border-[#D8DFDC] px-3 py-2 text-xs font-mono"
-              />
-            </div>
-            <div>
-              <label className="block font-semibold mb-1">
-                Flutterwave Live Secret Key (Leave blank to keep existing)
-              </label>
-              <input
-                type="password"
-                value={flwLiveSec}
-                onChange={(e) => setFlwLiveSec(e.target.value)}
-                placeholder={settings?.maskedFlutterwaveLiveSecretKey || 'FLWSECK-...'}
-                className="w-full rounded-md bg-white border border-[#D8DFDC] px-3 py-2 text-xs font-mono"
-              />
-            </div>
-            <div>
-              <label className="block font-semibold mb-1">
-                Flutterwave Live Webhook Secret Hash
-              </label>
-              <input
-                type="password"
-                value={flwLiveHash}
-                onChange={(e) => setFlwLiveHash(e.target.value)}
-                placeholder={settings?.maskedFlutterwaveWebhookHash || 'Live webhook verif-hash'}
-                className="w-full rounded-md bg-white border border-[#D8DFDC] px-3 py-2 text-xs font-mono"
-              />
-            </div>
-          </div>
-        </div>
-
         {/* Mobile App Store Links */}
         <div className="rounded-lg bg-[#F6F7F3] border border-[#D8E2DD] p-4 space-y-3">
           <div className="font-bold text-xs text-[#123D32] uppercase tracking-wider">
@@ -640,8 +506,13 @@ export const EnvironmentAndLivePaymentsSetup: React.FC<EnvironmentAndLivePayment
         </div>
 
         <div className="flex justify-end pt-2">
-          <ActionButton type="submit" variant="primary" loadingText="Saving Configuration…">
-            Save Unified Payment &amp; Environment Settings
+          <ActionButton
+            type="submit"
+            variant="primary"
+            loading={savingSettings}
+            loadingText="Saving Configuration…"
+          >
+            Save Payment &amp; Environment Settings
           </ActionButton>
         </div>
       </form>

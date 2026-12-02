@@ -644,9 +644,7 @@ public class FinanceAndPaymentsController : ControllerBase
 
         var envs = await _gateway.GetAllProviderEnvironmentsAsync(ct);
         string appMode = runtime?.IsLiveMode == true ? "LIVE" : "TEST";
-        string defaultProvider = string.Equals(runtime?.ActivePaymentProvider, "Flutterwave", StringComparison.OrdinalIgnoreCase)
-            ? "Flutterwave"
-            : "Paystack";
+        string defaultProvider = "Paystack";
 
         var byProvider = envs.ToDictionary(
             e => e.Provider,
@@ -744,9 +742,7 @@ public class FinanceAndPaymentsController : ControllerBase
         [FromQuery] string? purpose = null)
     {
         string cleanRef = (reference ?? trxref ?? tx_ref ?? string.Empty).Trim();
-        string cleanProvider = string.Equals(provider?.Trim(), "Flutterwave", StringComparison.OrdinalIgnoreCase)
-            ? "Flutterwave"
-            : "Paystack";
+        string cleanProvider = "Paystack";
         string cleanPurpose = (purpose ?? string.Empty).Trim();
 
         string deepLink = $"ogalandlord://payment-callback?reference={Uri.EscapeDataString(cleanRef)}&provider={Uri.EscapeDataString(cleanProvider)}" +

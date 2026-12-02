@@ -180,5 +180,11 @@ public class PlatformRuntimeSettings : BaseEntity
             ? $"ollama:{(string.IsNullOrWhiteSpace(LandlordAiModel) ? "qwen3:8b" : LandlordAiModel.Trim())}"
             : $"openai:{(string.IsNullOrWhiteSpace(LandlordAiModel) ? "gpt-5-nano" : LandlordAiModel.Trim())}";
 
+    /// <summary>
+    /// JSON-serialised Platform Brand &amp; Design Theme configuration (logo setup, colours, brand name, tagline).
+    /// Null means the built-in OgaLandLord default Executive Forest design theme is active across Web, Admin, and Mobile.
+    /// </summary>
+    public string? BrandSettingsJson { get; set; }
+
     public Guid? UpdatedByUserId { get; set; }
 }

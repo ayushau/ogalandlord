@@ -157,7 +157,7 @@ export const PublicNavbar: React.FC = () => {
           </p>
           {!user && (
             <Link
-              to={isLiveMode ? '/login' : '/login?demo=tenant'}
+              to="/login"
               className="hidden md:inline-flex items-center shrink-0 font-semibold text-[#D9F2E4] hover:text-white transition-colors"
             >
               Existing Tenant Portal →

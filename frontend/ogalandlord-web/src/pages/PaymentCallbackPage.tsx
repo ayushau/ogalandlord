@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, CheckCircle2, Clock, Loader2, RefreshCw, XCircle } from 'lucide-react';
 import { PublicNavbar } from '../components/PublicNavbar';
@@ -24,6 +24,9 @@ export const PaymentCallbackPage: React.FC = () => {
   );
   const [tx, setTx] = useState<any | null>(null);
   const [rechecking, setRechecking] = useState(false);
+  const refreshMeRef = useRef(refreshMe);
+  refreshMeRef.current = refreshMe;
+  const autoVerifiedRef = useRef<string | null>(null);
 
   // Extract ONLY navigation reference — never trust status, amount, or environment from query params!
   const reference =
@@ -60,12 +63,12 @@ export const PaymentCallbackPage: React.FC = () => {
         setState(vState);
 
         if (vState === 'Succeeded') {
-          await refreshMe().catch(() => {});
           setMessage(
             txDto?.actualProviderMode === 'TEST'
               ? 'Test payment verified with provider. No real money was collected.'
               : 'Your payment has been independently verified and your entitlement is active.'
           );
+          await refreshMeRef.current().catch(() => {});
         } else if (vState === 'Pending') {
           setMessage(
             'Your payment is still awaiting confirmation from the payment provider. Click Re-check Status below once completed.'
@@ -92,12 +95,15 @@ export const PaymentCallbackPage: React.FC = () => {
         setRechecking(false);
       }
     },
-    [reference, subscriptionPlanId, clientCancelledHint, refreshMe]
+    [reference, subscriptionPlanId, clientCancelledHint]
   );
 
   useEffect(() => {
+    const key = `${reference}|${subscriptionPlanId}|${clientCancelledHint}`;
+    if (autoVerifiedRef.current === key) return;
+    autoVerifiedRef.current = key;
     verifyWithBackend(false);
-  }, [verifyWithBackend]);
+  }, [reference, subscriptionPlanId, clientCancelledHint, verifyWithBackend]);
 
   const effectivePurpose = tx?.purpose || purposeParam;
   const returnHref =

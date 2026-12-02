@@ -14,6 +14,10 @@ project.lock.json
 project.fragment.lock.json
 artifacts/
 backend/.tools/
+backups/
+publish/
+*.sql
+dist.zip
 
 # Local & Environment-Specific AppSettings / Secrets
 appsettings.Development.json

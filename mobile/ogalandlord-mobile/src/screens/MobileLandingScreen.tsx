@@ -15,6 +15,7 @@ import {
   FLAT_GLOSS,
   useResponsiveLayout,
 } from '../theme/colors';
+import { useBrandTheme } from '../theme/BrandThemeProvider';
 import { LANGUAGE_OPTIONS, usePreferences } from '../i18n/translations';
 import {
   AppIcon,
@@ -49,6 +50,7 @@ export const MobileLandingScreen: React.FC<{
   onOpenAuth: (mode: 'login' | 'register', role?: LandingAuthRole) => void;
 }> = ({ onOpenAuth }) => {
   const { language, textScale, fs } = usePreferences();
+  const { brand } = useBrandTheme();
   const { isUltraNarrow } = useResponsiveLayout();
   const [subScreen, setSubScreen] = useState<'none' | 'language' | 'directory' | 'fair_rent'>('none');
   const [audienceTab, setAudienceTab] = useState<'landlord' | 'tenant'>('landlord');
@@ -99,15 +101,15 @@ export const MobileLandingScreen: React.FC<{
   return (
     <SafeAreaView style={styles.safeRoot}>
       {/* Top Executive Navigation Bar */}
-      <View style={styles.topNav}>
+      <View style={[styles.topNav, { backgroundColor: brand.primaryColor }]}>
         <View style={styles.brandRow}>
           <OgaHouseLogo size={36} />
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text style={[styles.brandTitle, { fontSize: fs(16) }]} numberOfLines={1}>
-              OgaLandLord®
+              {brand.brandName}®
             </Text>
-            <Text style={[styles.brandSub, { fontSize: fs(10.5) }]} numberOfLines={1}>
-              Property &amp; Rental Intelligence
+            <Text style={[styles.brandSub, { fontSize: fs(10.5), color: brand.lightMintColor }]} numberOfLines={1}>
+              {brand.tagline}
             </Text>
           </View>
         </View>
@@ -172,12 +174,12 @@ export const MobileLandingScreen: React.FC<{
           {/* Spacer reveals the photograph above the headline */}
           <View style={{ height: isUltraNarrow ? 36 : 48 }} />
 
-          <Text style={[styles.heroHeadline, { fontSize: fs(isUltraNarrow ? 21 : 23.5) }]}>
-            Institutional Property Management &amp; Fair-Rent Intelligence
+          <Text style={[styles.heroHeadline, { fontSize: fs(isUltraNarrow ? 21 : 24) }]}>
+            {'Manage Properties.\nFind Better Homes.\nMake Smarter Decisions.'}
           </Text>
 
           <Text style={[styles.heroLead, { fontSize: fs(13) }]}>
-            Manage apartments, signed tenancy agreements, upcoming service bills, maintenance costs, and AI rental benchmarks from one structured workspace.
+            One intelligent property platform for landlords, property managers and tenants — combining property management, AI-powered house hunting and rental price intelligence.
           </Text>
 
           {/* Primary & Secondary CTAs */}

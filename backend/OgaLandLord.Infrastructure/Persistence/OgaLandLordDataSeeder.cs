@@ -357,6 +357,7 @@ public static class OgaLandLordDataSeeder
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""ActiveAiModel"" text NOT NULL DEFAULT 'gpt-4o-mini';
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""LandlordAiProvider"" text NOT NULL DEFAULT 'OpenAI';
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""LandlordAiModel"" text NOT NULL DEFAULT 'gpt-5-nano';
+                ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""BrandSettingsJson"" text NULL;
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""UsdToNgnExchangeRate"" numeric(18,2) NOT NULL DEFAULT 1600.00;
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""ExchangeRateSource"" text NOT NULL DEFAULT 'OANDA';
                 ALTER TABLE lookup.""PlatformRuntimeSettings"" ADD COLUMN IF NOT EXISTS ""OandaDailyBid"" numeric(18,4) NULL;

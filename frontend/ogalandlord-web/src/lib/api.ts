@@ -1,12 +1,20 @@
 import { formatErrorMessage, parseApiErrorResponse } from '@shared-ui/StatusBanner';
 import { getAccessToken, setAccessToken, takeLegacyRefreshToken } from './tokenStore';
 
+import { resolveRuntimeApiBase, resolveRuntimeHubUrl } from '@shared-ui/runtimeConfig';
+
 // Dev: same-origin through the Vite proxy so the SameSite=Strict refresh cookie is first-party.
-// Production builds must set VITE_API_BASE_URL (e.g. https://api.ogalandlord.ng/api/v1 — same site as app.ogalandlord.ng).
-export const API_BASE =
-  import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? '/api/v1' : 'http://localhost:5088/api/v1');
-export const HUB_URL =
-  import.meta.env.VITE_HUB_URL || (import.meta.env.DEV ? '/hubs/communications' : 'http://localhost:5088/hubs/communications');
+// Production: edit dist/config.js (window.__OGL_CONFIG__.API_BASE_URL) on the server without rebuilding,
+// or set VITE_API_BASE_URL at build time.
+export const API_BASE = resolveRuntimeApiBase(
+  import.meta.env.VITE_API_BASE_URL,
+  import.meta.env.DEV ? '/api/v1' : 'http://localhost:5088/api/v1'
+);
+export const HUB_URL = resolveRuntimeHubUrl(
+  import.meta.env.VITE_HUB_URL,
+  import.meta.env.VITE_API_BASE_URL,
+  import.meta.env.DEV ? '/hubs/communications' : 'http://localhost:5088/hubs/communications'
+);
 
 export interface OrganisationMembership {
   organisationId: string;

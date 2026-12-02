@@ -41,7 +41,45 @@ export const COLORS = {
   errorBg: '#FDF2F2',
   info: '#2B6CB0',
   infoBg: '#EEF5FC',
-} as const;
+};
+
+export interface MobileBrandColorTokens {
+  primaryColor: string;
+  secondaryColor: string;
+  deepAccentColor: string;
+  lightMintColor: string;
+  mintAccentColor: string;
+  backgroundColor: string;
+  surfaceColor: string;
+  accentGoldColor: string;
+  textPrimaryColor: string;
+  textSecondaryColor: string;
+}
+
+/**
+ * Synchronises the active Admin Brand & Design Theme into runtime mobile tokens.
+ * Preserves OgaLandLord Executive Forest defaults when unchanged.
+ */
+export function applyMobileBrandColors(tokens: MobileBrandColorTokens): void {
+  COLORS.forest = tokens.primaryColor;
+  COLORS.emerald = tokens.secondaryColor;
+  COLORS.success = tokens.secondaryColor;
+  COLORS.deepGreen = tokens.deepAccentColor;
+  COLORS.lightMint = tokens.lightMintColor;
+  COLORS.mintAccent = tokens.mintAccentColor;
+  COLORS.warmIvory = tokens.backgroundColor;
+  COLORS.cardBg = tokens.surfaceColor;
+  COLORS.mutedGold = tokens.accentGoldColor;
+  COLORS.gold = tokens.accentGoldColor;
+  COLORS.charcoal = tokens.textPrimaryColor;
+  COLORS.slate = tokens.textSecondaryColor;
+
+  FLAT_GLOSS.card.backgroundColor = tokens.surfaceColor;
+  FLAT_GLOSS.darkHero.backgroundColor = tokens.primaryColor;
+  FLAT_GLOSS.primaryButton.backgroundColor = tokens.deepAccentColor;
+  FLAT_GLOSS.pillActive.borderColor = tokens.secondaryColor;
+  FLAT_GLOSS.segmentSolidActive.backgroundColor = tokens.deepAccentColor;
+}
 
 export const RADIUS = {
   xs: 4,

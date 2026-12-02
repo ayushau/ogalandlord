@@ -670,14 +670,6 @@ export const LandingPage: React.FC = () => {
               >
                 Open AI House Hunting <ArrowRight className="w-4 h-4" />
               </Link>
-              {!isLiveMode && (
-                <Link
-                  to="/login?demo=hunter"
-                  className="text-sm font-semibold text-[#16845B] hover:underline"
-                >
-                  Try Demo →
-                </Link>
-              )}
             </div>
           </div>
 
@@ -878,14 +870,6 @@ export const LandingPage: React.FC = () => {
               >
                 Manage Properties <ArrowRight className="w-4 h-4" />
               </Link>
-              {!isLiveMode && (
-                <Link
-                  to="/login?demo=landlord"
-                  className="text-sm font-semibold text-[#123D32] hover:text-[#16845B] hover:underline"
-                >
-                  Live Landlord Demo →
-                </Link>
-              )}
             </div>
           </div>
         </div>
@@ -908,7 +892,7 @@ export const LandingPage: React.FC = () => {
 
             <div className="flex flex-wrap items-center gap-4 pt-1">
               <Link
-                to={isLiveMode ? '/login' : '/login?demo=tenant'}
+                to="/login"
                 className="inline-flex items-center gap-2 px-6 py-3.5 rounded-xl bg-[#123D32] hover:bg-[#16845B] text-white text-sm font-semibold transition-colors"
               >
                 Access Tenant Portal <ArrowRight className="w-4 h-4" />
@@ -1172,23 +1156,11 @@ export const LandingPage: React.FC = () => {
               Find a Home
             </Link>
           </div>
-          <div className="pt-5 border-t border-white/15 flex flex-col items-center gap-3">
-            <p className="text-xs sm:text-sm font-semibold text-emerald-100/90">
-              Install OgaLandLord on Android or iPhone — manage properties, tenancies &amp; chats anywhere:
-            </p>
-            <MobileAppStoreBadges
-              googlePlayUrl={googlePlayStoreUrl}
-              appleAppStoreUrl={appleAppStoreUrl}
-              variant="dark"
-              size="md"
-              className="justify-center"
-            />
-          </div>
         </div>
       </section>
 
       {/* 12. FOOTER */}
-      <PublicFooter />
+      <PublicFooter hideAppBadges />
     </div>
   );
 };

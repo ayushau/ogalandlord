@@ -60,6 +60,14 @@ public sealed class GoogleSecretManagerConfigurationProvider : ConfigurationProv
             }
         }
 
+        // Respect an explicit DB connection string configured in appsettings / appsettings.{Env}.json first;
+        // only fall back to Google Secret Manager when ConnectionStrings:Postgres is missing, empty, or a placeholder.
+        string? configuredPostgres = _source.BootstrapConfiguration["ConnectionStrings:Postgres"];
+        bool hasAppsettingsPostgres = !string.IsNullOrWhiteSpace(configuredPostgres)
+            && !configuredPostgres.Trim().StartsWith("gcp-secret://", StringComparison.OrdinalIgnoreCase)
+            && !configuredPostgres.Contains("CHANGE_ME", StringComparison.OrdinalIgnoreCase)
+            && !configuredPostgres.Contains("YOUR_PG", StringComparison.OrdinalIgnoreCase);
+
         // Load all latest secret versions in parallel with bounded concurrency
         using var gate = new SemaphoreSlim(8, 8);
         var fetched = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -67,6 +75,12 @@ public sealed class GoogleSecretManagerConfigurationProvider : ConfigurationProv
 
         var tasks = GoogleSecretCatalog.All.Select(async descriptor =>
         {
+            if (hasAppsettingsPostgres &&
+                string.Equals(descriptor.ConfigKey, "ConnectionStrings:Postgres", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
             await gate.WaitAsync(cts.Token);
             try
             {

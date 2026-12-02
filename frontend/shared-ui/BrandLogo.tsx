@@ -1,4 +1,5 @@
 import React from 'react';
+import { useBrandTheme } from './BrandThemeContext';
 
 export interface BrandLogoProps {
   variant?: 'horizontal' | 'stacked' | 'icon-only';
@@ -13,15 +14,43 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
   size = 'md',
   className = '',
 }) => {
+  const { brand } = useBrandTheme();
   const iconDim = size === 'sm' ? 28 : size === 'lg' ? 42 : 34;
   const textClass =
     size === 'sm' ? 'text-lg' : size === 'lg' ? 'text-2xl' : 'text-[21px]';
 
-  const roofPrimary = theme === 'dark' ? '#34D399' : theme === 'monochrome' ? 'currentColor' : '#16845B';
-  const houseBase = theme === 'dark' ? '#FFFFFF' : theme === 'monochrome' ? 'currentColor' : '#123D32';
-  const wordColor = theme === 'dark' ? '#FFFFFF' : theme === 'monochrome' ? 'currentColor' : '#17211D';
+  const roofPrimary =
+    theme === 'dark'
+      ? brand.mintAccentColor || '#34D399'
+      : theme === 'monochrome'
+        ? 'currentColor'
+        : brand.secondaryColor || '#16845B';
+  const houseBase =
+    theme === 'dark'
+      ? '#FFFFFF'
+      : theme === 'monochrome'
+        ? 'currentColor'
+        : brand.primaryColor || '#123D32';
+  const wordColor =
+    theme === 'dark'
+      ? '#FFFFFF'
+      : theme === 'monochrome'
+        ? 'currentColor'
+        : brand.textPrimaryColor || '#17211D';
 
-  const iconSvg = (
+  const brandName = brand.brandName || 'OgaLandLord';
+  const useCustomLogo = brand.logoMode === 'custom' && Boolean(brand.customLogoUrl);
+
+  const iconEl = useCustomLogo ? (
+    <img
+      src={brand.customLogoUrl!}
+      alt={`${brandName} logo`}
+      width={iconDim}
+      height={iconDim}
+      style={{ width: iconDim, height: iconDim }}
+      className="object-contain rounded-md shrink-0"
+    />
+  ) : (
     <svg
       width={iconDim}
       height={iconDim}
@@ -29,8 +58,9 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       aria-hidden="true"
+      className="shrink-0"
     >
-      {/* Clean geometric house silhouette with subtle upward growth roof peak */}
+      {/* Uniform OgaLandLord geometric house silhouette with upward-growth roof peak */}
       <path
         d="M5 19.5L20 6.5L35 19.5"
         stroke={roofPrimary}
@@ -53,7 +83,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
   );
 
   if (variant === 'icon-only') {
-    return <span className={`inline-flex items-center ${className}`}>{iconSvg}</span>;
+    return <span className={`inline-flex items-center ${className}`}>{iconEl}</span>;
   }
 
   return (
@@ -62,12 +92,12 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
         variant === 'stacked' ? 'flex-col items-center gap-1.5' : 'items-center gap-2.5'
       } select-none ${className}`}
     >
-      {iconSvg}
+      {iconEl}
       <span
         style={{ color: wordColor }}
         className={`font-extrabold tracking-tight leading-none ${textClass}`}
       >
-        OgaLandLord
+        {brandName}
         <sup className="text-[10px] font-semibold ml-0.5 opacity-75">®</sup>
       </span>
     </span>

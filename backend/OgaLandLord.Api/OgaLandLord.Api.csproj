@@ -26,4 +26,8 @@
     <ProjectReference Include="..\OgaLandLord.Infrastructure\OgaLandLord.Infrastructure.csproj" />
   </ItemGroup>
 
+  <ItemGroup Condition="Exists('..\OgaLandLord.Infrastructure\Credentials\gcp-service-account.json')">
+    <Content Include="..\OgaLandLord.Infrastructure\Credentials\gcp-service-account.json" Link="Credentials\gcp-service-account.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

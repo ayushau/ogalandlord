@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { resolveRuntimeApiBase } from '@shared-ui/runtimeConfig';
 import {
   ArrowUpRight,
   BarChart3,
@@ -163,7 +164,7 @@ export const AiProfitModule: React.FC<AiProfitModuleProps> = ({
   const handleExportProfitCsv = async () => {
     try {
       const token = localStorage.getItem('ogl_admin_token') || '';
-      const base = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5088/api/v1';
+      const base = resolveRuntimeApiBase(import.meta.env.VITE_API_BASE_URL, 'http://localhost:5088/api/v1');
       const qs = buildQueryString();
       const resp = await fetch(`${base}/admin/ai-profit/export-csv?${qs}`, {
         headers: { Authorization: `Bearer ${token}` },

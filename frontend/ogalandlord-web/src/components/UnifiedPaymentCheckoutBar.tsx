@@ -33,8 +33,8 @@ export const UnifiedPaymentCheckoutBar: React.FC<UnifiedPaymentCheckoutBarProps>
       const cfg = await fetchUnifiedCheckoutConfig();
       if (!mounted) return;
       setConfig(cfg);
-      if (cfg?.defaultProvider && (cfg.defaultProvider === 'Paystack' || cfg.defaultProvider === 'Flutterwave')) {
-        onSelectProvider(cfg.defaultProvider);
+      if (cfg?.defaultProvider === 'Paystack') {
+        onSelectProvider('Paystack');
       }
       onConfigLoaded?.(cfg);
       setLoading(false);
@@ -58,15 +58,15 @@ export const UnifiedPaymentCheckoutBar: React.FC<UnifiedPaymentCheckoutBarProps>
         <div className="space-y-0.5">
           <div className="font-bold text-[#17211D] flex items-center gap-1.5">
             <CreditCard className="w-4 h-4 text-[#16845B]" />
-            <span>Select Hosted Payment Provider</span>
+            <span>Hosted Payment Gateway (Paystack)</span>
           </div>
           <p className="text-[11px] text-[#65716B]">
-            Redirects securely to the official hosted checkout page of your selected payment gateway.
+            Redirects securely to the official Paystack hosted checkout page.
           </p>
         </div>
 
         <div className="inline-flex flex-wrap gap-1.5 bg-white p-1 rounded-md border border-[#D8E2DD]">
-          {(['Paystack', 'Flutterwave'] as SupportedPaymentProvider[]).map((prov) => {
+          {(['Paystack'] as SupportedPaymentProvider[]).map((prov) => {
             const pInfo = config?.providers?.[prov];
             const active = selectedProvider === prov;
             return (

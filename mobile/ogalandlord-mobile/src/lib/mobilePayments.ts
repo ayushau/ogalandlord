@@ -11,7 +11,7 @@ try {
   // Safe no-op outside browser/auth session context
 }
 
-export type MobilePaymentProvider = 'Paystack' | 'Flutterwave';
+export type MobilePaymentProvider = 'Paystack';
 export type MobilePaymentPurpose = 'LandlordSubscription' | 'TenantAiCredits';
 
 export type MobileCheckoutUxState =
@@ -105,8 +105,6 @@ const TRUSTED_DEEP_LINK_HOSTS = new Set([
 const TRUSTED_PROVIDER_CHECKOUT_DOMAINS = [
   'paystack.com',
   'paystack.co',
-  'flutterwave.com',
-  'ravepay.co',
 ];
 
 export async function generatePaymentIdempotencyKey(): Promise<string> {
@@ -230,7 +228,7 @@ export async function initiateMobileHostedCheckout(
     paymentReference: reference,
     userId: input.userId,
     purpose: input.purpose,
-    provider: session.provider === 'Flutterwave' ? 'Flutterwave' : 'Paystack',
+    provider: 'Paystack',
     itemTitle: input.itemTitle,
     amount: Number(session.amount ?? input.amount),
     currency: String(session.currency || 'NGN'),
@@ -353,9 +351,7 @@ export async function parseAndValidateMobilePaymentDeepLink(
     };
   }
 
-  const rawProv = String(queryParams.provider || savedIntent?.provider || 'Paystack');
-  const normProv: MobilePaymentProvider =
-    rawProv.toLowerCase() === 'flutterwave' ? 'Flutterwave' : 'Paystack';
+  const normProv: MobilePaymentProvider = 'Paystack';
 
   // Intentionally discard any status, amount, paid, or environment params from deep link!
   return {

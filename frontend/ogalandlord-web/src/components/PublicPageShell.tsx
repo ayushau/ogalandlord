@@ -68,7 +68,7 @@ export const PublicHeroBanner: React.FC<{
   );
 };
 
-export const PublicFooter: React.FC = () => {
+export const PublicFooter: React.FC<{ hideAppBadges?: boolean }> = ({ hideAppBadges = false }) => {
   const { googlePlayStoreUrl, appleAppStoreUrl } = useRuntimeMode();
   return (
     <footer className="relative overflow-hidden ogl-hero-gradient text-emerald-100/85 py-12 mt-auto border-t border-white/10">
@@ -82,17 +82,19 @@ export const PublicFooter: React.FC = () => {
               prospective tenants across Nigeria — combining property management, AI-powered house
               hunting and rental price intelligence.
             </p>
-            <div className="pt-1 space-y-2">
-              <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-200/90">
-                Get the Mobile App (Android &amp; iOS)
+            {!hideAppBadges && (
+              <div className="pt-1 space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-200/90">
+                  Get the Mobile App (Android &amp; iOS)
+                </div>
+                <MobileAppStoreBadges
+                  googlePlayUrl={googlePlayStoreUrl}
+                  appleAppStoreUrl={appleAppStoreUrl}
+                  variant="dark"
+                  size="sm"
+                />
               </div>
-              <MobileAppStoreBadges
-                googlePlayUrl={googlePlayStoreUrl}
-                appleAppStoreUrl={appleAppStoreUrl}
-                variant="dark"
-                size="sm"
-              />
-            </div>
+            )}
           </div>
         <div className="space-y-2.5 text-sm">
           <div className="font-bold text-white">Platform</div>

@@ -44,10 +44,8 @@ public sealed class PaymentEnvironmentResolver
 
         if (string.Equals(candidate, "Paystack", StringComparison.OrdinalIgnoreCase))
             return "Paystack";
-        if (string.Equals(candidate, "Flutterwave", StringComparison.OrdinalIgnoreCase))
-            return "Flutterwave";
 
-        throw new InvalidOperationException($"Unsupported payment provider '{rawProvider}'. Supported providers are Paystack and Flutterwave.");
+        throw new InvalidOperationException($"Unsupported payment provider '{rawProvider}'. Only Paystack is supported.");
     }
 
     public ResolvedCredentialsBundle Resolve(string? requestedProvider, PlatformRuntimeSettings? settings)

@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, StyleSheet, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { COLORS } from './src/theme/colors';
+import { BrandThemeProvider } from './src/theme/BrandThemeProvider';
 import {
   ACCESS_TOKEN_KEY,
   ACTIVE_ORG_ID_KEY,
@@ -22,12 +23,14 @@ import {
 import { TenantMobileShell } from './src/screens/TenantMobileShell';
 import { LandlordMobileShell } from './src/screens/LandlordMobileShell';
 import { MobileSimulatorFrame } from './src/components/MobileSimulatorFrame';
+import { MobileSplashScreen } from './src/screens/MobileSplashScreen';
 import { configureForegroundNotificationHandling } from './src/lib/pushNotifications';
 
 configureForegroundNotificationHandling();
 
 export default function App() {
   const [booting, setBooting] = useState(true);
+  const [splashVisible, setSplashVisible] = useState(true);
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<MobileUserSummary | null>(null);
   const [activeOrgId, setActiveOrgId] = useState<string | null>(null);
@@ -97,57 +100,60 @@ export default function App() {
     }
   };
 
-  if (booting) {
-    return (
-      <View style={styles.bootContainer}>
-        <StatusBar style="light" backgroundColor={COLORS.forest} />
-        <ActivityIndicator size="large" color={COLORS.mintAccent} />
-      </View>
-    );
-  }
-
   const lockedPortal = user ? resolveLockedPortalForUser(user) : null;
 
   return (
-    <PreferencesProvider>
-      <MobileSimulatorFrame>
-        <StatusBar style="light" backgroundColor={COLORS.forest} />
-        {!token || !user ? (
-          guestScreen === 'landing' ? (
-            <MobileLandingScreen
-              onOpenAuth={(mode, role) => {
-                setAuthInitialMode(mode);
-                setAuthInitialRole(role || 'OrganisationOwner');
-                setGuestScreen('auth');
-              }}
-            />
-          ) : (
-            <AuthScreen
-              initialMode={authInitialMode}
-              initialRole={authInitialRole}
-              onBackToLanding={() => setGuestScreen('landing')}
-              onAuthenticated={handleAuthenticated}
-            />
-          )
-        ) : lockedPortal === 'landlord' ? (
-          <LandlordMobileShell
-            user={user}
-            initialOrgId={activeOrgId}
-            onLogout={handleLogout}
-          />
-        ) : (
-          <TenantMobileShell user={user} onLogout={handleLogout} />
-        )}
-      </MobileSimulatorFrame>
-    </PreferencesProvider>
+    <BrandThemeProvider>
+      <PreferencesProvider>
+        <MobileSimulatorFrame>
+          <View style={[styles.rootWrap, { backgroundColor: COLORS.forest }]}>
+            <StatusBar style="light" backgroundColor={COLORS.forest} />
+            {!booting ? (
+              !token || !user ? (
+                guestScreen === 'landing' ? (
+                  <MobileLandingScreen
+                    onOpenAuth={(mode, role) => {
+                      setAuthInitialMode(mode);
+                      setAuthInitialRole(role || 'OrganisationOwner');
+                      setGuestScreen('auth');
+                    }}
+                  />
+                ) : (
+                  <AuthScreen
+                    initialMode={authInitialMode}
+                    initialRole={authInitialRole}
+                    onBackToLanding={() => setGuestScreen('landing')}
+                    onAuthenticated={handleAuthenticated}
+                  />
+                )
+              ) : lockedPortal === 'landlord' ? (
+                <LandlordMobileShell
+                  user={user}
+                  initialOrgId={activeOrgId}
+                  onLogout={handleLogout}
+                />
+              ) : (
+                <TenantMobileShell user={user} onLogout={handleLogout} />
+              )
+            ) : null}
+
+            {splashVisible ? (
+              <MobileSplashScreen
+                ready={!booting}
+                onFinished={() => setSplashVisible(false)}
+              />
+            ) : null}
+          </View>
+        </MobileSimulatorFrame>
+      </PreferencesProvider>
+    </BrandThemeProvider>
   );
 }
 
 const styles = StyleSheet.create({
-  bootContainer: {
+  rootWrap: {
     flex: 1,
+    position: 'relative',
     backgroundColor: COLORS.forest,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
 });

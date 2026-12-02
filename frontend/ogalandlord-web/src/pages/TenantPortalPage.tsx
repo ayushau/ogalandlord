@@ -526,7 +526,7 @@ export const TenantPortalPage: React.FC = () => {
   useEffect(() => {
     if (loading) return;
     if (!user) {
-      navigate(isLiveMode ? '/login' : '/login?demo=tenant');
+      navigate('/login');
       return;
     }
     if (user.organisations && user.organisations.length > 0) {

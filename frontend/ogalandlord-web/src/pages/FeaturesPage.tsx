@@ -41,8 +41,8 @@ export const PLATFORM_MODULES: PlatformModuleSpec[] = [
     badge: 'AI Flagship · For Landlords & Managers',
     isAiFlagship: true,
     audience: 'Landlords & Property Managers',
-    ctaLabel: 'Try Landlord AI Assistant',
-    ctaTo: '/login?demo=landlord',
+    ctaLabel: 'Open Landlord AI Assistant',
+    ctaTo: '/login',
     icon: Bot,
     features: [
       'Ask plain-English questions about your entire property portfolio anytime',
@@ -101,7 +101,7 @@ export const PLATFORM_MODULES: PlatformModuleSpec[] = [
     badge: 'Core Module · Tenancies & Legal',
     audience: 'Landlords, Managers & Tenants',
     ctaLabel: 'Manage Tenancies',
-    ctaTo: '/login?demo=landlord',
+    ctaTo: '/login',
     icon: FileText,
     features: [
       'One-click "Rent Out Apartment" workflow that creates an active tenancy and initial rent obligation immediately',
@@ -120,7 +120,7 @@ export const PLATFORM_MODULES: PlatformModuleSpec[] = [
     badge: 'Core Module · Subscriptions & Lease Terms',
     audience: 'Landlords & Prospective Tenants',
     ctaLabel: 'View Subscription Plans',
-    ctaTo: '/login?demo=landlord',
+    ctaTo: '/login',
     icon: CreditCard,
     features: [
       'Portal payments strictly limited to Landlord Annual Subscriptions and Tenant Pay-As-You-Go AI Credits',
@@ -139,7 +139,7 @@ export const PLATFORM_MODULES: PlatformModuleSpec[] = [
     badge: 'Core Module · Tenant Experience & Operations',
     audience: 'Existing Tenants & Estate Teams',
     ctaLabel: 'Open Free Tenant Portal',
-    ctaTo: '/login?demo=tenant',
+    ctaTo: '/login',
     icon: Wrench,
     features: [
       'Always-free Existing Tenant Portal with explicit invitation-code consent onboarding',

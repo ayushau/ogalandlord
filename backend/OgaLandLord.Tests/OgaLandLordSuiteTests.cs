@@ -6048,19 +6048,25 @@ public class OgaLandLordSuiteTests
         Assert.Contains("\"IdempotentReplay\":true", System.Text.Json.JsonSerializer.Serialize(replayRes.Value));
         Assert.Equal(1, await db.Payments.CountAsync());
 
-        // Tenant AI Credits on Android (Flutterwave TEST) & iOS (Paystack TEST)
+        // Flutterwave is retired and MUST be rejected; Tenant AI Credits on Android & iOS use Paystack TEST
         userCtx.UserId = tenant.Id;
         userCtx.ActiveOrganisationId = null;
         userCtx.Roles = new[] { SystemRole.Tenant };
 
-        var androidFlwTest = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await finCtrl.InitiateCheckout(
+        await Assert.ThrowsAsync<InvalidOperationException>(() => finCtrl.InitiateCheckout(
             new InitiateGatewayCheckoutRequest(
                 PaymentPurpose.TenantAiCredits, 0m, "Flutterwave",
                 CreditsQuantity: 20m, ClientPlatform: "Android", IdempotencyKey: "idem-android-flw-1"),
+            CancellationToken.None));
+
+        var androidPskTest = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await finCtrl.InitiateCheckout(
+            new InitiateGatewayCheckoutRequest(
+                PaymentPurpose.TenantAiCredits, 0m, "Paystack",
+                CreditsQuantity: 20m, ClientPlatform: "Android", IdempotencyKey: "idem-android-psk-1"),
             CancellationToken.None)).Result);
-        string androidFlwJson = System.Text.Json.JsonSerializer.Serialize(androidFlwTest.Value);
-        Assert.Contains("https://checkout.flutterwave.com/v3/hosted/pay/test-", androidFlwJson);
-        Assert.Contains("\"ClientPlatform\":\"Android\"", androidFlwJson);
+        string androidPskJson = System.Text.Json.JsonSerializer.Serialize(androidPskTest.Value);
+        Assert.Contains("https://checkout.paystack.com/test/", androidPskJson);
+        Assert.Contains("\"ClientPlatform\":\"Android\"", androidPskJson);
 
         var iosPskTest = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await finCtrl.InitiateCheckout(
             new InitiateGatewayCheckoutRequest(
@@ -6087,7 +6093,7 @@ public class OgaLandLordSuiteTests
         userCtx.IsPlatformAdmin = false;
         var fallbackRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await finCtrl.InitiateCheckout(
             new InitiateGatewayCheckoutRequest(
-                PaymentPurpose.TenantAiCredits, 0m, "Flutterwave",
+                PaymentPurpose.TenantAiCredits, 0m, "Paystack",
                 CreditsQuantity: 25m, ClientPlatform: "Android", IdempotencyKey: "idem-fallback-1"),
             CancellationToken.None)).Result);
         var fallbackPayment = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-fallback-1");
@@ -6186,10 +6192,7 @@ public class OgaLandLordSuiteTests
         var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Payments:PaystackSecretKey"] = "sk_test_unit_psk_123",
-            ["Payments:FlutterwaveSecretKey"] = "FLWSECK_TEST-unit_flw_123",
-            ["Payments:FlutterwaveWebhookSecretHash"] = "flw_test_verif_hash_123",
-            ["Payments:FlutterwaveLiveSecretKey"] = "FLWSECK-live_unit_flw_999",
-            ["Payments:FlutterwaveLiveWebhookHash"] = "flw_live_verif_hash_999"
+            ["Payments:PaystackLiveSecretKey"] = "sk_live_unit_psk_999"
         }).Build();
 
         var mockHttp = new MockHostedPaymentProvidersHttpHandler();
@@ -6244,15 +6247,15 @@ public class OgaLandLordSuiteTests
         Assert.Contains("\"TotalPlatformRevenue\":0", finRepBeforeJson);
         Assert.Contains("\"TestTransactionsVolumeExcluded\":2000", finRepBeforeJson);
 
-        // 3. Scenarios #18, #19, #20, #21, #22 & #23: LIVE Flutterwave checkout + Webhook & Verification Security!
+        // 3. Scenarios #18, #19, #20, #21, #22 & #23: LIVE Paystack checkout + Webhook & Verification Security!
         userCtx.UserId = tenantA.Id;
         userCtx.IsPlatformAdmin = false;
 
         // Failed payment (#22) MUST NOT allocate AI credits
         await finCtrl.InitiateCheckout(
-            new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 0m, "Flutterwave", CreditsQuantity: 20m, IdempotencyKey: "idem-flw-fail"),
+            new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 0m, "Paystack", CreditsQuantity: 20m, IdempotencyKey: "idem-psk-fail"),
             CancellationToken.None);
-        var failedPay = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-flw-fail");
+        var failedPay = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-psk-fail");
         mockHttp.VerificationOverrides[failedPay.PaymentReference] = ("failed", null, null, null, null);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             finCtrl.VerifyPaymentServerSide(failedPay.PaymentReference, null, ct: CancellationToken.None));
@@ -6261,58 +6264,60 @@ public class OgaLandLordSuiteTests
 
         // Currency mismatch (#21) MUST be rejected!
         await finCtrl.InitiateCheckout(
-            new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 0m, "Flutterwave", CreditsQuantity: 20m, IdempotencyKey: "idem-flw-cur"),
+            new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 0m, "Paystack", CreditsQuantity: 20m, IdempotencyKey: "idem-psk-cur"),
             CancellationToken.None);
-        var curMismatchPay = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-flw-cur");
-        mockHttp.VerificationOverrides[curMismatchPay.PaymentReference] = ("successful", 1000m, "USD", null, null);
+        var curMismatchPay = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-psk-cur");
+        mockHttp.VerificationOverrides[curMismatchPay.PaymentReference] = ("success", 1000m, "USD", null, null);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             finCtrl.VerifyPaymentServerSide(curMismatchPay.PaymentReference, null, ct: CancellationToken.None));
         Assert.Equal(PaymentStatus.Failed, (await db.Payments.AsNoTracking().SingleAsync(p => p.Id == curMismatchPay.Id)).Status);
 
         // Amount mismatch (#20) MUST be rejected!
         await finCtrl.InitiateCheckout(
-            new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 0m, "Flutterwave", CreditsQuantity: 30m, IdempotencyKey: "idem-flw-amt"),
+            new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 0m, "Paystack", CreditsQuantity: 30m, IdempotencyKey: "idem-psk-amt"),
             CancellationToken.None);
-        var amtMismatchPay = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-flw-amt");
-        mockHttp.VerificationOverrides[amtMismatchPay.PaymentReference] = ("successful", 500m, "NGN", null, null);
+        var amtMismatchPay = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-psk-amt");
+        mockHttp.VerificationOverrides[amtMismatchPay.PaymentReference] = ("success", 500m, "NGN", null, null);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             finCtrl.VerifyPaymentServerSide(amtMismatchPay.PaymentReference, null, ct: CancellationToken.None));
         Assert.Equal(PaymentStatus.Failed, (await db.Payments.AsNoTracking().SingleAsync(p => p.Id == amtMismatchPay.Id)).Status);
 
-        // Genuine LIVE Flutterwave payment via signed webhook + server-side verification (#18, #19, #23)
+        // Genuine LIVE Paystack payment via HMAC-SHA512 signed webhook + server-side verification (#18, #19, #23)
         await finCtrl.InitiateCheckout(
-            new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 0m, "Flutterwave", CreditsQuantity: 50m, IdempotencyKey: "idem-flw-live-ok"),
+            new InitiateGatewayCheckoutRequest(PaymentPurpose.TenantAiCredits, 0m, "Paystack", CreditsQuantity: 50m, IdempotencyKey: "idem-psk-live-ok"),
             CancellationToken.None);
-        var liveFlwPay = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-flw-live-ok");
-        Assert.Equal("LIVE", liveFlwPay.ActualProviderMode);
-        Assert.Equal(2500.00m, liveFlwPay.Amount);
+        var livePskPay = await db.Payments.AsNoTracking().SingleAsync(p => p.IdempotencyKey == "idem-psk-live-ok");
+        Assert.Equal("LIVE", livePskPay.ActualProviderMode);
+        Assert.Equal(2500.00m, livePskPay.Amount);
 
-        string flwWebhookJson = $"{{\"event\":\"charge.completed\",\"data\":{{\"id\":881122,\"tx_ref\":\"{liveFlwPay.PaymentReference}\",\"amount\":2500.00,\"currency\":\"NGN\",\"status\":\"successful\"}}}}";
+        string pskWebhookJson = $"{{\"event\":\"charge.success\",\"data\":{{\"id\":881122,\"reference\":\"{livePskPay.PaymentReference}\",\"amount\":250000,\"currency\":\"NGN\",\"status\":\"success\"}}}}";
+        using var hmac = new System.Security.Cryptography.HMACSHA512(Encoding.UTF8.GetBytes("sk_live_unit_psk_999"));
+        string validPskSig = Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(pskWebhookJson))).ToLowerInvariant();
 
-        // #18: Invalid Flutterwave verif-hash MUST be rejected (401 Unauthorized)
+        // #18: Invalid Paystack HMAC signature MUST be rejected (401 Unauthorized)
         var badWhCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
-        badWhCtx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(flwWebhookJson));
-        badWhCtx.Request.Headers["verif-hash"] = "forged_wrong_hash";
+        badWhCtx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(pskWebhookJson));
+        badWhCtx.Request.Headers["x-paystack-signature"] = "forged_wrong_sig";
         finCtrl.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = badWhCtx };
-        var badWhRes = await finCtrl.ReceiveGatewayWebhook("Flutterwave", CancellationToken.None);
+        var badWhRes = await finCtrl.ReceiveGatewayWebhook("Paystack", CancellationToken.None);
         Assert.IsType<Microsoft.AspNetCore.Mvc.UnauthorizedObjectResult>(badWhRes);
         Assert.Equal(0m, await aiOrch.GetTenantCreditBalanceAsync(tenantA.Id));
 
-        // Valid Flutterwave webhook -> verifies server-side & allocates 50 LIVE credits!
+        // Valid Paystack webhook -> verifies server-side & allocates 50 LIVE credits!
         var goodWhCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
-        goodWhCtx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(flwWebhookJson));
-        goodWhCtx.Request.Headers["verif-hash"] = "flw_live_verif_hash_999";
+        goodWhCtx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(pskWebhookJson));
+        goodWhCtx.Request.Headers["x-paystack-signature"] = validPskSig;
         finCtrl.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = goodWhCtx };
-        var goodWhRes = await finCtrl.ReceiveGatewayWebhook("Flutterwave", CancellationToken.None);
+        var goodWhRes = await finCtrl.ReceiveGatewayWebhook("Paystack", CancellationToken.None);
         Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(goodWhRes);
         Assert.Equal(50.0000m, await aiOrch.GetTenantCreditBalanceAsync(tenantA.Id));
 
         // #19: Replaying the exact same webhook MUST be idempotent (still 50.0000m credits, never 100!)
         var replayWhCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
-        replayWhCtx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(flwWebhookJson));
-        replayWhCtx.Request.Headers["verif-hash"] = "flw_live_verif_hash_999";
+        replayWhCtx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(pskWebhookJson));
+        replayWhCtx.Request.Headers["x-paystack-signature"] = validPskSig;
         finCtrl.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = replayWhCtx };
-        var replayWhRes = await finCtrl.ReceiveGatewayWebhook("Flutterwave", CancellationToken.None);
+        var replayWhRes = await finCtrl.ReceiveGatewayWebhook("Paystack", CancellationToken.None);
         Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(replayWhRes);
         Assert.Equal(50.0000m, await aiOrch.GetTenantCreditBalanceAsync(tenantA.Id));
 

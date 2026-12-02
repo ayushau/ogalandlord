@@ -398,10 +398,7 @@ public class PaystackFlutterwaveGatewayService : IPaymentGatewayService
             .FirstOrDefaultAsync(ct);
     }
 
-    private IPaymentProvider SelectProviderImpl(string normalizedProvider) =>
-        string.Equals(normalizedProvider, "Flutterwave", StringComparison.OrdinalIgnoreCase)
-            ? _flutterwave
-            : _paystack;
+    private IPaymentProvider SelectProviderImpl(string normalizedProvider) => _paystack;
 
     public async Task<ResolvedPaymentEnvironment> ResolveProviderEnvironmentAsync(string? provider, CancellationToken ct = default)
     {
@@ -414,8 +411,7 @@ public class PaystackFlutterwaveGatewayService : IPaymentGatewayService
         var runtime = await GetRuntimeSettingsAsync(ct);
         return new[]
         {
-            _resolver.Resolve("Paystack", runtime).PublicSummary,
-            _resolver.Resolve("Flutterwave", runtime).PublicSummary
+            _resolver.Resolve("Paystack", runtime).PublicSummary
         };
     }
 
