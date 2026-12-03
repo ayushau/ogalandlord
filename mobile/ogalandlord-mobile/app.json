@@ -1,6 +1,7 @@
 {
   "expo": {
-    "name": "OgaLandLord",
+	"owner": "ogalandlord-inc",
+    "name": "Oga-Landlord",
     "slug": "ogalandlord-mobile",
     "version": "2.0.0",
     "orientation": "portrait",
@@ -8,6 +9,7 @@
     "userInterfaceStyle": "light",
     "primaryColor": "#123D32",
     "backgroundColor": "#F6F7F3",
+    "icon": "./assets/icon.png",
     "newArchEnabled": false,
     "splash": {
       "image": "./assets/splash-bg-lite.jpg",
@@ -34,13 +36,15 @@
       "package": "ng.ogalandlord.mobile",
       "versionCode": 200,
       "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#123D32"
       },
       "permissions": [
-        "CAMERA",
-        "READ_MEDIA_IMAGES",
-        "RECORD_AUDIO",
-        "POST_NOTIFICATIONS"
+        "android.permission.CAMERA",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.RECORD_AUDIO"
       ],
       "intentFilters": [
         {
@@ -88,8 +92,8 @@
       [
         "expo-image-picker",
         {
-          "photosPermission": "Allow OgaLandLord to select photos for maintenance tickets and chat messages.",
-          "cameraPermission": "Allow OgaLandLord to take photos of property defects and inspections."
+          "photosPermission": "Allow Oga-Landlord to select photos for maintenance tickets and chat messages.",
+          "cameraPermission": "Allow Oga-Landlord to take photos of property defects and inspections."
         }
       ],
       "expo-document-picker",
@@ -99,6 +103,11 @@
           "color": "#16845B"
         }
       ]
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "ecaee59a-d899-40ed-9553-eba00dd83a14"
+      }
+    }
   }
 }

@@ -422,7 +422,7 @@ public class FinanceAndPaymentsController : ControllerBase
 .tbl td{{padding:12px 8px;border-bottom:1px solid #e5e7eb;}}
 .badge{{display:inline-block;padding:4px 10px;border-radius:999px;background:#D9F2E4;color:#16845B;font-weight:600;font-size:12px;}}
 </style></head><body>
-<div class='hdr'><div><h2 style='margin:0;'>OgaLandLord® Official Receipt</h2><p style='margin:4px 0 0;opacity:.85;'>Smarter Property Decisions. Better Rental Experiences.</p></div>
+<div class='hdr'><div><h2 style='margin:0;'>Oga-Landlord® Official Receipt</h2><p style='margin:4px 0 0;opacity:.85;'>Smarter Property Decisions. Better Rental Experiences.</p></div>
 <div style='text-align:right;'><strong>#{encReceiptNo}</strong><br/><small>{r.PaymentDateUtc:dd MMM yyyy HH:mm} UTC</small></div></div>
 {(r.IsVoidedByReversal ? "<p style='color:#C94B4B;font-weight:bold;'>VOIDED BY AUDITABLE REVERSAL</p>" : "")}
 <table class='tbl'>
@@ -756,7 +756,7 @@ public class FinanceAndPaymentsController : ControllerBase
 <head>
   <meta charset=""utf-8"" />
   <meta name=""viewport"" content=""width=device-width, initial-scale=1"" />
-  <title>Returning to OgaLandLord…</title>
+  <title>Returning to Oga-Landlord…</title>
   <meta http-equiv=""refresh"" content=""0;url={encodedHtmlUrl}"" />
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; background: #F6F7F3; color: #17211D; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
@@ -767,9 +767,9 @@ public class FinanceAndPaymentsController : ControllerBase
 </head>
 <body>
   <div class=""panel"">
-    <strong>Returning to OgaLandLord App…</strong>
-    <div class=""sub"">Your payment status will be verified securely by OgaLandLord servers.</div>
-    <a class=""btn"" href=""{encodedHtmlUrl}"">Return to OgaLandLord</a>
+    <strong>Returning to Oga-Landlord App…</strong>
+    <div class=""sub"">Your payment status will be verified securely by Oga-Landlord servers.</div>
+    <a class=""btn"" href=""{encodedHtmlUrl}"">Return to Oga-Landlord</a>
   </div>
 </body>
 </html>";
@@ -816,7 +816,7 @@ public class FinanceAndPaymentsController : ControllerBase
             req.Purpose != PaymentPurpose.TenantAiCredits)
         {
             throw new InvalidOperationException(
-                "OgaLandLord cannot be used to pay rent, service charges, caution deposits, legal fees, agency fees, or recurring utility bills. Only Landlord SaaS subscriptions and Tenant Pay-As-You-Go AI credit purchases are permitted.");
+                "Oga-Landlord cannot be used to pay rent, service charges, caution deposits, legal fees, agency fees, or recurring utility bills. Only Landlord SaaS subscriptions and Tenant Pay-As-You-Go AI credit purchases are permitted.");
         }
 
         string normProvider = PaymentEnvironmentResolver.NormalizeProviderName(req.Provider);

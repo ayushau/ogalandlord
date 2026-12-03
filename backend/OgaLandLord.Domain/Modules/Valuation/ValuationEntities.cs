@@ -88,7 +88,7 @@ public class ValuationComparable : BaseEntity
     public double? DistanceMeters { get; set; }
     public decimal SimilarityWeight { get; set; } // 0.00 - 1.00
     public string SelectionRationale { get; set; } = string.Empty;
-    public string DataSourceName { get; set; } = "OgaLandLord Marketplace";
+    public string DataSourceName { get; set; } = "Oga-Landlord Marketplace";
     public DataPriceBasis PriceBasis { get; set; } = DataPriceBasis.AdvertisedAskingRent;
     public bool WasExcludedAsOutlier { get; set; }
 }

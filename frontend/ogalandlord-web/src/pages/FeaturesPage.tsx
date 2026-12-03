@@ -185,7 +185,7 @@ export const FeaturesPage: React.FC = () => {
         badgeLabel="Complete Module-by-Module Capability Directory"
         title={
           <>
-            Every OgaLandLord Feature — Powered by{' '}
+            Every Oga-Landlord Feature — Powered by{' '}
             <span className="text-[#D9F2E4]">Practical Real-Estate AI</span>
           </>
         }
@@ -225,7 +225,7 @@ export const FeaturesPage: React.FC = () => {
               AI That Works on Real Portfolio Data &amp; Verified Market Evidence
             </h2>
             <p className="text-sm sm:text-base text-emerald-50/90 leading-relaxed">
-              Unlike generic chat widgets, OgaLandLord embeds purpose-built AI directly into both
+              Unlike generic chat widgets, Oga-Landlord embeds purpose-built AI directly into both
               sides of the rental market: a <strong>Landlord AI Assistant</strong> with live
               read-access to your properties, apartments, tenancies, arrears, and repairs, and{' '}
               <strong>AI House Hunting &amp; Rental Price Intelligence</strong> that benchmarks

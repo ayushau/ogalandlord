@@ -75,7 +75,7 @@ export const MobileAppLinksSetup: React.FC<MobileAppLinksSetupProps> = ({
           </h2>
           <p className="text-xs text-emerald-100/90 leading-relaxed">
             Configure the official Google Play Store and Apple App Store installation URLs embedded
-            automatically across <strong>all 18 outgoing OgaLandLord HTML emails</strong> — including
+            automatically across <strong>all 18 outgoing Oga-Landlord HTML emails</strong> — including
             tenancy creation invitations, OTP verifications, receipts, and notifications.
           </p>
         </div>
@@ -168,7 +168,7 @@ export const MobileAppLinksSetup: React.FC<MobileAppLinksSetupProps> = ({
 
           <div className="rounded-2xl bg-[#FAFBF9] border border-[#E2E7E4] p-5 space-y-3">
             <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#123D32]">
-              Install the OgaLandLord Mobile App (Android &amp; iOS)
+              Install the Oga-Landlord Mobile App (Android &amp; iOS)
             </div>
             <p className="text-[#4A5550] text-xs leading-relaxed">
               Manage tenancies, view agreements, receive instant alerts, and activate landlord

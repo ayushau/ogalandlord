@@ -276,7 +276,7 @@ public class NotificationDispatchService : INotificationService
 
                     var (ok, resp) = await _email.SendTemplatedEmailAsync(
                         recipient.Email,
-                        $"OgaLandLord — {title}",
+                        $"Oga-Landlord — {title}",
                         templateFile,
                         new Dictionary<string, string>
                         {
@@ -323,7 +323,7 @@ public class NotificationDispatchService : INotificationService
                 .FirstOrDefaultAsync(ct);
             var sms = string.IsNullOrWhiteSpace(phone)
                 ? new OutboundDeliveryResult(OutboundDeliveryStatus.Skipped, "No phone number on account")
-                : await _sms.SendAsync(phone, $"OgaLandLord: {title}. {safePushPreviewText}", ct);
+                : await _sms.SendAsync(phone, $"Oga-Landlord: {title}. {safePushPreviewText}", ct);
             _db.NotificationDeliveries.Add(new NotificationDelivery
             {
                 NotificationId = notification.Id,

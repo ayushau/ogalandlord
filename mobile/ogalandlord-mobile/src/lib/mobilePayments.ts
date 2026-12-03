@@ -180,7 +180,7 @@ export async function clearPendingMobilePayment(): Promise<void> {
 }
 
 /**
- * Initiates a genuine Paystack or Flutterwave hosted checkout session on the backend.
+ * Initiates a genuine Paystack checkout session on the backend.
  * Persists the transaction intent locally before opening the secure browser so interrupted
  * sessions can always be recovered from the backend.
  */

@@ -94,7 +94,7 @@ export const TRANSLATIONS: Record<SupportedLanguage, Record<string, string>> = {
     messageLandlord: 'Message Landlord',
     myAgreement: 'House Agreement',
     directSettlementRule:
-      'Na direct to your landlord you go pay rent & bills — OgaLandLord no dey collect rent money.',
+      'Na direct to your landlord you go pay rent & bills — Oga-Landlord no dey collect rent money.',
     navHome: 'Home',
     navProperties: 'Houses',
     navTenants: 'Tenants',
@@ -182,7 +182,7 @@ export const TRANSLATIONS: Record<SupportedLanguage, Record<string, string>> = {
     messageLandlord: 'agwa Onye Nwe Ụlọ',
     myAgreement: 'Akwụkwọ Nkwekọrịta',
     directSettlementRule:
-      'A na-akwụ ụgwọ ụlọ na ụgwọ ọrụ ozugbo n’aka onye nwe ụlọ — OgaLandLord anaghị anakọta ụgwọ ụlọ.',
+      'A na-akwụ ụgwọ ụlọ na ụgwọ ọrụ ozugbo n’aka onye nwe ụlọ — Oga-Landlord anaghị anakọta ụgwọ ụlọ.',
     navHome: 'Ụlọ',
     navProperties: 'Ụlọ M',
     navTenants: 'Ndị Bi',

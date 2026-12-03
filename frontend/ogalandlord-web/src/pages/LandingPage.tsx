@@ -111,7 +111,7 @@ const VALUATION_PRESETS: PresetScenario[] = [
 
 const FAQ_ITEMS = [
   {
-    question: 'How are existing tenants different from prospective house hunters on OgaLandLord?',
+    question: 'How are existing tenants different from prospective house hunters on Oga-Landlord?',
     answer:
       'Existing tenants use the Tenancy Portal completely free after accepting a landlord invitation. Tenants do not subscribe to recurring packages — instead, house hunters buy pay-as-you-go AI Credits (1 Credit = 1,000 input / 250 output tokens at a 4:1 ratio) and track their live credit balance and usage.',
   },
@@ -121,7 +121,7 @@ const FAQ_ITEMS = [
       'It compares compatible properties in the same area, trims statistical outliers, and rates the rent as Low, Moderate, High or Very High. When local data is sparse, it displays "Insufficient Market Data" rather than guessing.',
   },
   {
-    question: 'Does OgaLandLord separate advertised asking rents from verified tenancies?',
+    question: 'Does Oga-Landlord separate advertised asking rents from verified tenancies?',
     answer:
       'Yes. Every rent assessment clearly shows how many comparables come from verified completed tenancies versus advertised asking prices.',
   },
@@ -259,7 +259,7 @@ export const LandingPage: React.FC = () => {
 
             <div className="pt-2 space-y-2.5 border-t border-white/15 max-w-xl">
               <div className="text-xs font-semibold uppercase tracking-wider text-emerald-100/90">
-                Download the OgaLandLord Mobile App (Android &amp; iOS)
+                Download the Oga-Landlord Mobile App (Android &amp; iOS)
               </div>
               <MobileAppStoreBadges
                 googlePlayUrl={googlePlayStoreUrl}

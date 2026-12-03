@@ -317,7 +317,7 @@ const SENDER_PALETTE = [
 ];
 
 export function getWhatsAppSenderColor(seed?: string | null): string {
-  const s = String(seed || 'OgaLandLord');
+  const s = String(seed || 'Oga-Landlord');
   let hash = 0;
   for (let i = 0; i < s.length; i += 1) {
     hash = (hash * 31 + s.charCodeAt(i)) | 0;
@@ -537,7 +537,7 @@ export const WhatsAppMessageStream: React.FC<{
       {/* WhatsApp-style privacy banner pill */}
       <div className="flex justify-center mb-3">
         <div className="max-w-md px-3.5 py-1.5 rounded-lg bg-[#FFF5C4]/95 shadow-[0_1px_0.5px_rgba(11,20,26,0.12)] text-[11px] text-[#54656F] text-center leading-snug">
-          🔒 Messages and PDF/image attachments are private to authorised OgaLandLord participants in this chat.
+          🔒 Messages and PDF/image attachments are private to authorised Oga-Landlord participants in this chat.
         </div>
       </div>
 

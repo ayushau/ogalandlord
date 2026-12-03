@@ -205,14 +205,47 @@ var signalR = builder.Services.AddSignalR(hub =>
 });
 
 // Redis backplane so realtime chat/notifications reach users connected to any API instance.
+// Only attach Redis backplane when the configured Redis endpoint is actually reachable so
+// single-server deployments without Redis never stall 5,000ms on every SignalR broadcast.
 var signalRRedis = builder.Configuration.GetConnectionString("Redis");
-if (!string.IsNullOrWhiteSpace(signalRRedis) && builder.Configuration.GetValue("SignalR:UseRedisBackplane", true))
+if (!string.IsNullOrWhiteSpace(signalRRedis) &&
+    builder.Configuration.GetValue("SignalR:UseRedisBackplane", true))
 {
-    signalR.AddStackExchangeRedis(signalRRedis, redis =>
+    bool redisReachable = false;
+    try
     {
-        redis.Configuration.ChannelPrefix = StackExchange.Redis.RedisChannel.Literal("ogalandlord-signalr");
-        redis.Configuration.AbortOnConnectFail = false;
-    });
+        var probeOpts = StackExchange.Redis.ConfigurationOptions.Parse(signalRRedis, ignoreUnknown: true);
+        if (probeOpts.EndPoints.Count > 0 && probeOpts.EndPoints[0] is System.Net.DnsEndPoint dnsEp)
+        {
+            using var tcp = new System.Net.Sockets.TcpClient();
+            using var probeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+            await tcp.ConnectAsync(dnsEp.Host, dnsEp.Port, probeCts.Token);
+            redisReachable = tcp.Connected;
+        }
+        else if (probeOpts.EndPoints.Count > 0 && probeOpts.EndPoints[0] is System.Net.IPEndPoint ipEp)
+        {
+            using var tcp = new System.Net.Sockets.TcpClient();
+            using var probeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+            await tcp.ConnectAsync(ipEp.Address, ipEp.Port, probeCts.Token);
+            redisReachable = tcp.Connected;
+        }
+    }
+    catch
+    {
+        redisReachable = false;
+    }
+
+    if (redisReachable)
+    {
+        signalR.AddStackExchangeRedis(signalRRedis, redis =>
+        {
+            redis.Configuration.ChannelPrefix = StackExchange.Redis.RedisChannel.Literal("ogalandlord-signalr");
+            redis.Configuration.AbortOnConnectFail = false;
+            redis.Configuration.ConnectTimeout = 1000;
+            redis.Configuration.SyncTimeout = 1000;
+            redis.Configuration.AsyncTimeout = 1000;
+        });
+    }
 }
 
 builder.Services.AddControllers()
@@ -316,7 +349,7 @@ if (!app.Environment.IsProduction())
 
 app.MapGet("/api/v1/health", () => Results.Ok(new
 {
-    Product = "OgaLandLord API",
+    Product = "Oga-Landlord API",
     Version = "2.0.0",
     Status = "Healthy",
     TimestampUtc = DateTime.UtcNow

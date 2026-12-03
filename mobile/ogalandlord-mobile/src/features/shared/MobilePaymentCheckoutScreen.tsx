@@ -3,10 +3,16 @@ import {
   ActivityIndicator,
   AppState,
   AppStateStatus,
+  Modal,
+  Platform,
+  SafeAreaView,
+  StatusBar,
   StyleSheet,
   Text,
+  TouchableOpacity,
   View,
 } from 'react-native';
+import { WebView } from 'react-native-webview';
 import * as Linking from 'expo-linking';
 import { COLORS, FLAT_GLOSS, formatNaira } from '../../theme/colors';
 import { usePreferences } from '../../i18n/translations';
@@ -68,6 +74,8 @@ export const MobilePaymentCheckoutScreen: React.FC<MobilePaymentCheckoutScreenPr
     recoveryIntent || null
   );
   const [verifiedTx, setVerifiedTx] = useState<any | null>(null);
+  const [inAppWebViewOpen, setInAppWebViewOpen] = useState(false);
+  const [webViewLoading, setWebViewLoading] = useState(true);
   const [detailMessage, setDetailMessage] = useState<string>(
     recoveryIntent || recoveryReference
       ? 'Verifying transaction status directly with the payment provider…'
@@ -136,7 +144,7 @@ export const MobilePaymentCheckoutScreen: React.FC<MobilePaymentCheckoutScreenPr
     (async () => {
       setUxState('preparing');
       setDetailMessage(
-        `Preparing ${initialRequest.provider} hosted checkout session on OgaLandLord servers…`
+        `Preparing ${initialRequest.provider} hosted checkout session on Oga-Landlord servers…`
       );
       try {
         const created = await initiateMobileHostedCheckout(initialRequest);
@@ -189,14 +197,47 @@ export const MobilePaymentCheckoutScreen: React.FC<MobilePaymentCheckoutScreenPr
     };
   }, [intent?.paymentReference, recoveryReference, userId, runServerVerification]);
 
+  const isPaystackCallbackUrl = (url: string): boolean => {
+    if (!url) return false;
+    const lower = url.toLowerCase();
+    return (
+      lower.startsWith('ogalandlord://') ||
+      lower.startsWith('ng.ogalandlord.mobile://') ||
+      lower.includes('/payment-callback') ||
+      lower.includes('/payments/mobile-return') ||
+      lower.includes('standard.paystack.co/close') ||
+      lower.includes('paystack.com/close')
+    );
+  };
+
+  const handleInAppWebViewComplete = useCallback(
+    async (clientCancelled: boolean) => {
+      if (!intent) return;
+      setInAppWebViewOpen(false);
+      browserActiveRef.current = false;
+      launchLockRef.current = false;
+      await runServerVerification(intent.paymentReference, clientCancelled);
+    },
+    [intent, runServerVerification]
+  );
+
   const handleConfirmAndOpenCheckout = async () => {
     if (!intent || launchLockRef.current) return;
     launchLockRef.current = true;
 
+    // On Android & iOS, keep Paystack checkout 100% IN-APP using WebView (no external browser redirect!)
+    if (Platform.OS !== 'web') {
+      setUxState('awaiting_confirmation');
+      setDetailMessage('Completing secure Paystack payment inside Oga-Landlord…');
+      setWebViewLoading(true);
+      setInAppWebViewOpen(true);
+      return;
+    }
+
     try {
       setUxState('opening_checkout');
       setDetailMessage(
-        `Launching official ${intent.provider} secure hosted checkout browser…`
+        `Launching official ${intent.provider} secure checkout…`
       );
 
       browserActiveRef.current = true;
@@ -210,13 +251,11 @@ export const MobilePaymentCheckoutScreen: React.FC<MobilePaymentCheckoutScreenPr
           userId
         );
         if (!validated.valid) {
-          // Even if callback link validation fails, verify the authenticated reference server-side
           await runServerVerification(intent.paymentReference, false);
           return;
         }
         await runServerVerification(validated.reference || intent.paymentReference, false);
       } else {
-        // Browser closed or cancelled: NEVER assume success OR skip server verification!
         await runServerVerification(intent.paymentReference, true);
       }
     } catch (err: any) {
@@ -224,7 +263,7 @@ export const MobilePaymentCheckoutScreen: React.FC<MobilePaymentCheckoutScreenPr
       setUxState('status_unavailable');
       setDetailMessage(
         err?.message ||
-          'Secure browser session was interrupted. Tap Check Payment Status to verify with the server.'
+          'Secure checkout session was interrupted. Tap Check Payment Status to verify with the server.'
       );
     } finally {
       launchLockRef.current = false;
@@ -405,6 +444,99 @@ export const MobilePaymentCheckoutScreen: React.FC<MobilePaymentCheckoutScreenPr
       {uxState === 'config_blocked' && (
         <SecondaryButton label="Back" onPress={onBack} />
       )}
+
+      {/* Full-Screen In-App Paystack Checkout Modal (No External Browser Redirect!) */}
+      <Modal
+        visible={inAppWebViewOpen && Boolean(intent?.authorizationUrl)}
+        animationType="slide"
+        presentationStyle="fullScreen"
+        onRequestClose={() => handleInAppWebViewComplete(true)}
+      >
+        <StatusBar barStyle="light-content" backgroundColor={COLORS.forest} />
+        <SafeAreaView style={{ flex: 1, backgroundColor: COLORS.forest }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              paddingHorizontal: 14,
+              paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 34) + 8 : 10,
+              paddingBottom: 12,
+              backgroundColor: COLORS.forest,
+              gap: 10,
+            }}
+          >
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={{ color: '#FFFFFF', fontSize: fs(15), fontWeight: '800' }} numberOfLines={1}>
+                🔒 Paystack Secure Checkout
+              </Text>
+              <Text style={{ color: COLORS.lightMint, fontSize: fs(11.5), fontWeight: '600' }} numberOfLines={1}>
+                {formatNaira(activeAmount)} · {isTestMode ? 'TEST MODE' : 'LIVE MODE'}
+              </Text>
+            </View>
+            <TouchableOpacity
+              onPress={() => handleInAppWebViewComplete(true)}
+              style={{
+                paddingHorizontal: 12,
+                paddingVertical: 7,
+                borderRadius: 8,
+                backgroundColor: 'rgba(255,255,255,0.16)',
+              }}
+              accessibilityLabel="Cancel payment"
+            >
+              <Text style={{ color: '#FFFFFF', fontSize: fs(12.5), fontWeight: '800' }}>✕ Close</Text>
+            </TouchableOpacity>
+          </View>
+
+          <View style={{ flex: 1, backgroundColor: '#FFFFFF' }}>
+            {webViewLoading ? (
+              <View
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  zIndex: 10,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: '#FFFFFF',
+                  gap: 10,
+                }}
+              >
+                <ActivityIndicator size="large" color={COLORS.emerald} />
+                <Text style={{ fontSize: fs(13), fontWeight: '700', color: COLORS.forest }}>
+                  Loading Paystack Checkout…
+                </Text>
+              </View>
+            ) : null}
+
+            {intent?.authorizationUrl ? (
+              <WebView
+                source={{ uri: intent.authorizationUrl }}
+                style={{ flex: 1 }}
+                javaScriptEnabled
+                domStorageEnabled
+                sharedCookiesEnabled
+                thirdPartyCookiesEnabled
+                onLoadEnd={() => setWebViewLoading(false)}
+                onShouldStartLoadWithRequest={(req) => {
+                  if (isPaystackCallbackUrl(req.url)) {
+                    void handleInAppWebViewComplete(false);
+                    return false;
+                  }
+                  return true;
+                }}
+                onNavigationStateChange={(navState) => {
+                  if (navState?.url && isPaystackCallbackUrl(navState.url)) {
+                    void handleInAppWebViewComplete(false);
+                  }
+                }}
+              />
+            ) : null}
+          </View>
+        </SafeAreaView>
+      </Modal>
     </View>
   );
 };

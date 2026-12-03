@@ -182,7 +182,7 @@ public class PlatformRuntimeSettings : BaseEntity
 
     /// <summary>
     /// JSON-serialised Platform Brand &amp; Design Theme configuration (logo setup, colours, brand name, tagline).
-    /// Null means the built-in OgaLandLord default Executive Forest design theme is active across Web, Admin, and Mobile.
+    /// Null means the built-in Oga-Landlord default Executive Forest design theme is active across Web, Admin, and Mobile.
     /// </summary>
     public string? BrandSettingsJson { get; set; }
 

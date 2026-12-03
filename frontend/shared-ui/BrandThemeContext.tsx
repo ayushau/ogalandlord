@@ -21,8 +21,8 @@ export interface PlatformBrandTheme {
 }
 
 export const DEFAULT_BRAND_THEME: PlatformBrandTheme = {
-  themeName: 'OgaLandLord Executive Forest (Default)',
-  brandName: 'OgaLandLord',
+  themeName: 'Oga-Landlord Executive Forest (Default)',
+  brandName: 'Oga-Landlord',
   tagline: 'Smarter Property Decisions. Better Rental Experiences.',
   logoMode: 'default-web-logo',
   customLogoUrl: null,

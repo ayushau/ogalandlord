@@ -197,7 +197,7 @@ export const TenantInvitationActivationView: React.FC<{
               ) : null}
             </View>
             <Text style={{ flex: 1, fontSize: fs(12.5), fontWeight: '700', color: COLORS.charcoal }}>
-              I confirm this is my apartment and give explicit consent to link my free OgaLandLord Tenant Portal to this tenancy.
+              I confirm this is my apartment and give explicit consent to link my free Oga-Landlord Tenant Portal to this tenancy.
             </Text>
           </TouchableOpacity>
 
@@ -758,8 +758,12 @@ export const TenantHelpAndRepairsView: React.FC<{
     });
   };
 
+  const submitRepairLockRef = React.useRef(false);
+
   const handleSubmitRepair = async () => {
     if (!activeTenancy?.id || !description.trim()) return;
+    if (submitRepairLockRef.current || submitting) return;
+    submitRepairLockRef.current = true;
     setSubmitting(true);
     try {
       const created = await mobileApiFetch<any>('/maintenance', {
@@ -778,8 +782,10 @@ export const TenantHelpAndRepairsView: React.FC<{
       setDescription('');
       setPhotoKeys([]);
       setFeedback(`Submitted! Your ticket number is #${created?.ticketNumber || 'Created'}.`);
-      await onRefresh();
+      // Refresh in background so UI responds immediately
+      Promise.resolve(onRefresh()).catch(() => {});
     } finally {
+      submitRepairLockRef.current = false;
       setSubmitting(false);
     }
   };

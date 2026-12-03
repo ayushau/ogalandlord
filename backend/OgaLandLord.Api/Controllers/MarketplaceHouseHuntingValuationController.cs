@@ -11,12 +11,20 @@ using OgaLandLord.Application.Modules.Valuation;
 using OgaLandLord.Contracts.Common;
 using OgaLandLord.Contracts.Modules;
 using OgaLandLord.Domain.Common;
+using OgaLandLord.Domain.Modules.Communications;
 using OgaLandLord.Domain.Modules.HouseHunting;
 using OgaLandLord.Domain.Modules.Marketplace;
 using OgaLandLord.Domain.Modules.Subscriptions;
 using OgaLandLord.Domain.Modules.Valuation;
 
 namespace OgaLandLord.Api.Controllers;
+
+public record ApproveTenantMessageRequest(
+    string? Subject = null,
+    string? Body = null,
+    List<string>? Channels = null,
+    Guid? OrganisationId = null,
+    Guid? TenantId = null);
 
 [ApiController]
 [Route("api/v1")]
@@ -30,6 +38,9 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
     private readonly IAuditService _audit;
     private readonly OgaLandLord.Infrastructure.Connectors.ILiveConnectorWebScraperService? _liveScraper;
     private readonly IFileStorageService? _storage;
+    private readonly IEmailService? _email;
+    private readonly INotificationService? _notifications;
+    private readonly IRealtimeMessenger? _realtime;
 
     public MarketplaceHouseHuntingValuationController(
         IAppDbContext db,
@@ -39,7 +50,10 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
         GroundedAIOrchestrator ai,
         IAuditService audit,
         OgaLandLord.Infrastructure.Connectors.ILiveConnectorWebScraperService? liveScraper = null,
-        IFileStorageService? storage = null)
+        IFileStorageService? storage = null,
+        IEmailService? email = null,
+        INotificationService? notifications = null,
+        IRealtimeMessenger? realtime = null)
     {
         _db = db;
         _currentUser = currentUser;
@@ -49,6 +63,9 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
         _audit = audit;
         _liveScraper = liveScraper;
         _storage = storage;
+        _email = email;
+        _notifications = notifications;
+        _realtime = realtime;
     }
 
     private async Task<string> ResolveListingImageReadUrlAsync(string rawUrl, CancellationToken ct)
@@ -676,7 +693,9 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
         var rawReqs = await _db.AIRequests.AsNoTracking()
             .Where(r => r.UserId == uid &&
                         r.OrganisationId == null &&
-                        r.AssistantDomain.ToLower() != "agreement")
+                        r.AssistantDomain.ToLower() != "agreement" &&
+                        r.AssistantDomain.ToLower() != "maintenance" &&
+                        r.AssistantDomain.ToLower() != "repair")
             .OrderByDescending(r => r.CreatedAtUtc)
             .Take(200)
             .ToListAsync(ct);
@@ -1444,32 +1463,33 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
         int scraperPromptTokens = nanoPrompt.PromptTokensUsed;
         int scraperCompletionTokens = nanoPrompt.CompletionTokensUsed;
 
-        if (_liveScraper is not null && !nanoPrompt.IsRentFairnessQuestion)
+        if (_liveScraper is not null)
         {
             var activeConns = await _db.SourceConnectors.AsNoTracking()
                 .Include(c => c.Source)
                 .Where(c => !c.IsDisabled &&
-                            c.ExtractionEnabled &&
                             c.ConnectorImplementationKey != "InternalMarketplace" &&
                             c.Source != null &&
                             c.Source.IsEnabled &&
                             c.Source.Code != "NG-PARTNER-FEED")
                 .OrderBy(c => c.Source!.Code)
-                .Take(3)
                 .ToListAsync(ct);
 
             if (activeConns.Count > 0)
             {
+                if (onStatusAsync is not null)
+                    await onStatusAsync($"Searching Oga-Landlord and {activeConns.Count} external data connectors…");
+
                 try
                 {
                     using var scrapeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    scrapeCts.CancelAfter(TimeSpan.FromSeconds(7));
+                    scrapeCts.CancelAfter(TimeSpan.FromSeconds(22));
 
                     var parallelRes = await _liveScraper.ScrapeConnectorsInParallelAsync(
                         activeConns,
                         nanoPrompt.RephrasedPrompt,
                         effectiveSearchState,
-                        maxAdsPerConnector: 3,
+                        maxAdsPerConnector: 4,
                         aiEngine: "default",
                         ollamaModel: null,
                         persistToBackgroundPool: false,
@@ -1616,6 +1636,596 @@ public class MarketplaceHouseHuntingValuationController : ControllerBase
                 : "The AI assistant encountered an error while processing your request. Please try again.";
             await WriteSseAsync("error", new { message = safeMessage });
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Human-in-the-Loop (HITL) Tenant Outreach Approval Endpoints
+    // -------------------------------------------------------------------------
+
+    private async Task<bool> IsAuthorizedForOrganisationAsync(Guid userId, Guid orgId, CancellationToken ct)
+    {
+        if (_currentUser.IsPlatformAdmin) return true;
+        bool isOwner = await _db.Organisations.AsNoTracking()
+            .AnyAsync(o => o.Id == orgId && o.OwnerUserId == userId, ct);
+        if (isOwner) return true;
+        return await _db.UserOrganisationMemberships.AsNoTracking()
+            .AnyAsync(m => m.OrganisationId == orgId && m.UserId == userId && m.IsActive, ct);
+    }
+
+    private async Task<AiPendingTenantMessageDto?> ResolvePendingApprovalAsync(
+        Guid approvalId,
+        Guid? fallbackOrgId,
+        Guid? fallbackTenantId,
+        string? fallbackSubject,
+        string? fallbackBody,
+        IReadOnlyList<string>? fallbackChannels,
+        CancellationToken ct)
+    {
+        var cached = GroundedAIOrchestrator.GetPendingApproval(approvalId);
+        if (cached is not null)
+            return cached;
+
+        string idKey = approvalId.ToString();
+        var auditRows = await _db.AuditLogs.AsNoTracking()
+            .Where(a => a.EntityId == idKey &&
+                        (a.Action == "AI.TenantMessageDraftedForApproval" ||
+                         a.Action == "AI.TenantMessageApprovedAndSent" ||
+                         a.Action == "AI.TenantMessageRejected"))
+            .OrderByDescending(a => a.CreatedAtUtc)
+            .ToListAsync(ct);
+
+        string resolvedStatus = auditRows.Any(a => a.Action == "AI.TenantMessageApprovedAndSent")
+            ? "ApprovedAndSent"
+            : auditRows.Any(a => a.Action == "AI.TenantMessageRejected")
+                ? "Rejected"
+                : "PendingApproval";
+
+        var draftAudit = auditRows.FirstOrDefault(a => a.Action == "AI.TenantMessageDraftedForApproval");
+        if (draftAudit is not null && !string.IsNullOrWhiteSpace(draftAudit.MetadataJson))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(draftAudit.MetadataJson);
+                var root = doc.RootElement;
+                Guid orgId = root.TryGetProperty("OrganisationId", out var oProp) && oProp.TryGetGuid(out var og)
+                    ? og
+                    : (draftAudit.OrganisationId ?? Guid.Empty);
+                Guid tenantId = root.TryGetProperty("TenantId", out var tProp) && tProp.TryGetGuid(out var tg)
+                    ? tg
+                    : Guid.Empty;
+                if (orgId != Guid.Empty && tenantId != Guid.Empty)
+                {
+                    Guid? tenantUserId = root.TryGetProperty("TenantUserId", out var tuProp) && tuProp.TryGetGuid(out var tug) ? tug : null;
+                    string tenantName = root.TryGetProperty("TenantName", out var tn) ? tn.GetString() ?? "Tenant" : "Tenant";
+                    string tenantEmail = root.TryGetProperty("TenantEmail", out var te) ? te.GetString() ?? string.Empty : string.Empty;
+                    string? tenantPhone = root.TryGetProperty("TenantPhone", out var tp) ? tp.GetString() : null;
+                    string? propertyName = root.TryGetProperty("PropertyName", out var pn) ? pn.GetString() : null;
+                    string? apartment = root.TryGetProperty("Apartment", out var ap) ? ap.GetString() : null;
+                    string subj = root.TryGetProperty("Subject", out var sj) ? sj.GetString() ?? "Message from Your Landlord" : "Message from Your Landlord";
+                    string body = root.TryGetProperty("Body", out var bd) ? bd.GetString() ?? string.Empty : string.Empty;
+                    var chList = new List<string>();
+                    if (root.TryGetProperty("Channels", out var chArr) && chArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var c in chArr.EnumerateArray())
+                        {
+                            if (c.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(c.GetString()))
+                                chList.Add(c.GetString()!);
+                        }
+                    }
+                    if (chList.Count == 0) chList.Add("Email");
+
+                    var restored = new AiPendingTenantMessageDto(
+                        ApprovalId: approvalId,
+                        OrganisationId: orgId,
+                        TenantId: tenantId,
+                        TenantUserId: tenantUserId,
+                        TenantName: tenantName,
+                        TenantEmail: tenantEmail,
+                        TenantPhone: tenantPhone,
+                        PropertyName: propertyName,
+                        Apartment: apartment,
+                        Channels: chList,
+                        Subject: subj,
+                        Body: body,
+                        Status: resolvedStatus,
+                        CreatedAtUtc: draftAudit.CreatedAtUtc);
+
+                    GroundedAIOrchestrator.UpsertPendingApproval(restored);
+                    return restored;
+                }
+            }
+            catch { }
+        }
+
+        // Fallback for drafts created before DB persistence or loaded from client storage:
+        // verify tenant belongs to the specified organisation directly in PostgreSQL.
+        if (fallbackOrgId.HasValue && fallbackOrgId.Value != Guid.Empty &&
+            fallbackTenantId.HasValue && fallbackTenantId.Value != Guid.Empty)
+        {
+            var tenant = await _db.Tenants.AsNoTracking()
+                .FirstOrDefaultAsync(t => t.Id == fallbackTenantId.Value && t.OrganisationId == fallbackOrgId.Value, ct);
+            if (tenant is not null)
+            {
+                var tenancyInfo = await (
+                    from tc in _db.Tenancies.AsNoTracking()
+                    join p in _db.Properties.AsNoTracking() on tc.PropertyId equals p.Id
+                    join u in _db.Units.AsNoTracking() on tc.UnitId equals u.Id
+                    where tc.OrganisationId == fallbackOrgId.Value && tc.TenantId == tenant.Id
+                    orderby tc.CreatedAtUtc descending
+                    select new { PropertyName = p.Name, Apartment = u.UnitNumber }
+                ).FirstOrDefaultAsync(ct);
+
+                var reconstructed = new AiPendingTenantMessageDto(
+                    ApprovalId: approvalId,
+                    OrganisationId: fallbackOrgId.Value,
+                    TenantId: tenant.Id,
+                    TenantUserId: tenant.UserId,
+                    TenantName: tenant.FullName,
+                    TenantEmail: tenant.Email,
+                    TenantPhone: tenant.PhoneNumber,
+                    PropertyName: tenancyInfo?.PropertyName,
+                    Apartment: tenancyInfo?.Apartment,
+                    Channels: fallbackChannels is { Count: > 0 } ? fallbackChannels : new[] { "Email" },
+                    Subject: string.IsNullOrWhiteSpace(fallbackSubject) ? "Message from Your Landlord" : fallbackSubject.Trim(),
+                    Body: fallbackBody?.Trim() ?? string.Empty,
+                    Status: resolvedStatus,
+                    CreatedAtUtc: DateTime.UtcNow);
+
+                GroundedAIOrchestrator.UpsertPendingApproval(reconstructed);
+                return reconstructed;
+            }
+        }
+
+        return null;
+    }
+
+    [Authorize]
+    [HttpPost("ai/approvals/{approvalId:guid}/approve")]
+    public async Task<ActionResult<ApiEnvelope<object>>> ApprovePendingTenantMessage(
+        Guid approvalId,
+        [FromBody] ApproveTenantMessageRequest? req,
+        CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var draft = await ResolvePendingApprovalAsync(
+            approvalId,
+            req?.OrganisationId,
+            req?.TenantId,
+            req?.Subject,
+            req?.Body,
+            req?.Channels,
+            ct);
+        if (draft is null)
+            return NotFound(new ApiEnvelope<object>(false, null, "Approval request not found or has expired. Ask the assistant to draft a fresh message."));
+
+        if (!await IsAuthorizedForOrganisationAsync(uid, draft.OrganisationId, ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new ApiEnvelope<object>(false, null, "You are not authorised to approve messages for this organisation."));
+
+        if (!string.Equals(draft.Status, "PendingApproval", StringComparison.OrdinalIgnoreCase))
+            return Conflict(new ApiEnvelope<object>(false, new { draft.ApprovalId, draft.Status }, $"This draft has already been processed ({draft.Status})."));
+
+        string finalSubject = string.IsNullOrWhiteSpace(req?.Subject) ? draft.Subject : req!.Subject!.Trim();
+        string finalBody = string.IsNullOrWhiteSpace(req?.Body) ? draft.Body : req!.Body!.Trim();
+        if (string.IsNullOrWhiteSpace(finalBody))
+            return BadRequest(new ApiEnvelope<object>(false, null, "Message body cannot be empty."));
+
+        var rawChannels = req?.Channels is { Count: > 0 } ? req.Channels : draft.Channels.ToList();
+        var finalChannels = rawChannels
+            .Select(c => c.Trim().ToLowerInvariant() switch
+            {
+                "email" or "mail" => "Email",
+                "directchat" or "direct_chat" or "chat" or "message" or "dm" => "DirectChat",
+                "notification" or "notifications" or "push" or "inapp" or "in_app" => "Notification",
+                _ => null
+            })
+            .Where(c => c is not null)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Cast<string>()
+            .ToList();
+
+        if (finalChannels.Count == 0)
+            return BadRequest(new ApiEnvelope<object>(false, null, "Select at least one delivery channel (Email, DirectChat, or Notification)."));
+
+        // Atomically claim the approval so duplicate clicks cannot double-send
+        var transitioned = GroundedAIOrchestrator.UpdatePendingApprovalStatus(approvalId, "PendingApproval", "ApprovedAndSent");
+        if (transitioned is null)
+            return Conflict(new ApiEnvelope<object>(false, null, "This draft was already processed by another request."));
+
+        var org = await _db.Organisations.AsNoTracking().FirstOrDefaultAsync(o => o.Id == draft.OrganisationId, ct);
+        string orgName = org?.Name ?? "Your Landlord";
+        var senderProfile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == uid, ct);
+        var senderUser = await _db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == uid, ct);
+        string senderName = senderProfile is not null && !string.IsNullOrWhiteSpace($"{senderProfile.FirstName} {senderProfile.LastName}".Trim())
+            ? $"{senderProfile.FirstName} {senderProfile.LastName}".Trim()
+            : orgName;
+        var senderContactParts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(senderUser?.Email)) senderContactParts.Add(senderUser.Email.Trim());
+        if (!string.IsNullOrWhiteSpace(senderUser?.PhoneNumber)) senderContactParts.Add(senderUser.PhoneNumber.Trim());
+        string? senderContact = senderContactParts.Count > 0 ? string.Join(" | ", senderContactParts) : null;
+
+        // Populate any remaining [Your Name] / [Your Company/Contact] placeholders and strip stray HTML tags
+        finalSubject = GroundedAIOrchestrator.PopulateLandlordSignaturePlaceholders(finalSubject, senderName, orgName, senderContact);
+        finalBody = GroundedAIOrchestrator.PopulateLandlordSignaturePlaceholders(finalBody, senderName, orgName, senderContact);
+
+        string propertyContext = !string.IsNullOrWhiteSpace(draft.PropertyName)
+            ? $"{draft.PropertyName}{(string.IsNullOrWhiteSpace(draft.Apartment) ? "" : $" — {draft.Apartment}")}"
+            : orgName;
+
+        Guid? tenantUserId = draft.TenantUserId;
+        if (!tenantUserId.HasValue && !string.IsNullOrWhiteSpace(draft.TenantEmail))
+        {
+            string normEmail = draft.TenantEmail.Trim().ToLowerInvariant();
+            tenantUserId = await _db.Users.AsNoTracking()
+                .Where(u => u.Email.ToLower() == normEmail)
+                .Select(u => (Guid?)u.Id)
+                .FirstOrDefaultAsync(ct);
+        }
+
+        var channelResults = new List<object>();
+        bool anyDelivered = false;
+
+        var scopeFactory = HttpContext?.RequestServices.GetService<IServiceScopeFactory>();
+
+        // 1. Email delivery (queued in background so SMTP never holds or times out the HTTP response)
+        if (finalChannels.Contains("Email", StringComparer.OrdinalIgnoreCase))
+        {
+            if (_email is null)
+            {
+                channelResults.Add(new { channel = "Email", delivered = false, detail = "Email service is not configured on this server." });
+            }
+            else if (string.IsNullOrWhiteSpace(draft.TenantEmail))
+            {
+                channelResults.Add(new { channel = "Email", delivered = false, detail = "Tenant has no email address on file." });
+            }
+            else
+            {
+                var tokens = new Dictionary<string, string>
+                {
+                    ["EventType"] = $"Message from {orgName}",
+                    ["Title"] = finalSubject,
+                    ["Body"] = finalBody,
+                    ["SenderName"] = senderName,
+                    ["OrganisationName"] = orgName,
+                    ["PropertyContext"] = propertyContext,
+                    ["ActionUrl"] = "https://www.oga-landlord.com/tenant?tab=messages"
+                };
+
+                if (scopeFactory is not null)
+                {
+                    string targetEmail = draft.TenantEmail;
+                    string emailSubject = finalSubject;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using var bgCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+                            using var scope = scopeFactory.CreateScope();
+                            var bgEmail = scope.ServiceProvider.GetService<IEmailService>();
+                            if (bgEmail is not null)
+                            {
+                                await bgEmail.SendTemplatedEmailAsync(
+                                    targetEmail,
+                                    emailSubject,
+                                    "tenant-outreach-message.html",
+                                    tokens,
+                                    bgCts.Token);
+                            }
+                        }
+                        catch { }
+                    });
+                    anyDelivered = true;
+                    channelResults.Add(new
+                    {
+                        channel = "Email",
+                        delivered = true,
+                        detail = $"Queued for delivery to {draft.TenantEmail}"
+                    });
+                }
+                else
+                {
+                    try
+                    {
+                        var (ok, providerResp) = await _email.SendTemplatedEmailAsync(
+                            draft.TenantEmail,
+                            finalSubject,
+                            "tenant-outreach-message.html",
+                            tokens,
+                            ct);
+                        if (ok) anyDelivered = true;
+                        channelResults.Add(new
+                        {
+                            channel = "Email",
+                            delivered = ok,
+                            detail = ok ? $"Sent to {draft.TenantEmail}" : $"Email dispatch failed: {providerResp}"
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        channelResults.Add(new { channel = "Email", delivered = false, detail = $"Email error: {ex.Message}" });
+                    }
+                }
+            }
+        }
+
+        // 2. Direct Chat delivery
+        Guid? conversationId = null;
+        if (finalChannels.Contains("DirectChat", StringComparer.OrdinalIgnoreCase))
+        {
+            if (!tenantUserId.HasValue)
+            {
+                channelResults.Add(new { channel = "DirectChat", delivered = false, detail = "Tenant does not have an active Oga-Landlord user account yet for direct chat." });
+            }
+            else
+            {
+                try
+                {
+                    var tenantTenancy = await _db.Tenancies.AsNoTracking()
+                        .Where(t => t.OrganisationId == draft.OrganisationId && t.TenantId == draft.TenantId)
+                        .OrderByDescending(t => t.Status == TenancyStatus.Active)
+                        .ThenByDescending(t => t.CreatedAtUtc)
+                        .FirstOrDefaultAsync(ct);
+
+                    var staffIds = (await _db.UserOrganisationMemberships.AsNoTracking()
+                        .Where(m => m.OrganisationId == draft.OrganisationId && m.IsActive)
+                        .Select(m => m.UserId)
+                        .ToListAsync(ct))
+                        .Append(uid)
+                        .Distinct()
+                        .ToList();
+                    if (org is not null && org.OwnerUserId != Guid.Empty && !staffIds.Contains(org.OwnerUserId))
+                        staffIds.Add(org.OwnerUserId);
+
+                    var tenantConvIds = await _db.ConversationMembers.AsNoTracking()
+                        .Where(m => m.UserId == tenantUserId.Value)
+                        .Select(m => m.ConversationId)
+                        .ToListAsync(ct);
+
+                    var conv = await _db.Conversations
+                        .Where(c => c.OrganisationId == draft.OrganisationId &&
+                                    c.ConversationType == ConversationType.PrivateLandlordTenant &&
+                                    tenantConvIds.Contains(c.Id))
+                        .OrderByDescending(c => c.LastMessageAtUtc)
+                        .FirstOrDefaultAsync(ct);
+
+                    if (conv is null)
+                    {
+                        conv = new Conversation
+                        {
+                            OrganisationId = draft.OrganisationId,
+                            PropertyId = tenantTenancy?.PropertyId,
+                            ConversationType = ConversationType.PrivateLandlordTenant,
+                            Subject = string.IsNullOrWhiteSpace(draft.PropertyName)
+                                ? $"{draft.TenantName} — Direct Chat"
+                                : $"{draft.TenantName} ({draft.PropertyName}{(string.IsNullOrWhiteSpace(draft.Apartment) ? "" : $" — {draft.Apartment}")})",
+                            LastMessageAtUtc = DateTime.UtcNow
+                        };
+                        _db.Conversations.Add(conv);
+                        foreach (var mid in staffIds.Append(tenantUserId.Value).Distinct())
+                        {
+                            _db.ConversationMembers.Add(new ConversationMember
+                            {
+                                ConversationId = conv.Id,
+                                UserId = mid,
+                                DisplayRole = mid == tenantUserId.Value ? "Tenant" : "Landlord/Manager"
+                            });
+                        }
+                    }
+                    else
+                    {
+                        var existingMembers = (await _db.ConversationMembers.AsNoTracking()
+                            .Where(m => m.ConversationId == conv.Id)
+                            .Select(m => m.UserId)
+                            .ToListAsync(ct)).ToHashSet();
+
+                        foreach (var mid in staffIds.Append(tenantUserId.Value).Distinct())
+                        {
+                            if (existingMembers.Add(mid))
+                            {
+                                _db.ConversationMembers.Add(new ConversationMember
+                                {
+                                    ConversationId = conv.Id,
+                                    UserId = mid,
+                                    DisplayRole = mid == tenantUserId.Value ? "Tenant" : "Landlord/Manager"
+                                });
+                            }
+                        }
+                    }
+
+                    string chatBody = finalBody.Contains(finalSubject, StringComparison.OrdinalIgnoreCase)
+                        ? finalBody
+                        : $"{finalSubject}\n\n{finalBody}";
+
+                    var msg = new Message
+                    {
+                        ConversationId = conv.Id,
+                        SenderUserId = uid,
+                        SenderName = senderName,
+                        Body = chatBody
+                    };
+                    _db.Messages.Add(msg);
+                    conv.LastMessageAtUtc = DateTime.UtcNow;
+                    await _db.SaveChangesAsync(ct);
+                    conversationId = conv.Id;
+
+                    if (_realtime is not null)
+                    {
+                        await _realtime.BroadcastConversationMessageAsync(conv.Id, new
+                        {
+                            msg.Id,
+                            msg.ConversationId,
+                            msg.SenderUserId,
+                            msg.SenderName,
+                            msg.Body,
+                            msg.CreatedAtUtc
+                        }, ct);
+                    }
+
+                    anyDelivered = true;
+                    channelResults.Add(new { channel = "DirectChat", delivered = true, detail = $"Delivered to tenant direct chat thread ({conv.Subject})", conversationId = conv.Id });
+                }
+                catch (Exception ex)
+                {
+                    channelResults.Add(new { channel = "DirectChat", delivered = false, detail = $"Direct chat error: {ex.Message}" });
+                }
+            }
+        }
+
+        // 3. In-App & Push Notification delivery
+        if (finalChannels.Contains("Notification", StringComparer.OrdinalIgnoreCase))
+        {
+            if (_notifications is null)
+            {
+                channelResults.Add(new { channel = "Notification", delivered = false, detail = "Notification service is not configured on this server." });
+            }
+            else if (!tenantUserId.HasValue)
+            {
+                channelResults.Add(new { channel = "Notification", delivered = false, detail = "Tenant does not have an active Oga-Landlord user account yet for in-app/push notifications." });
+            }
+            else
+            {
+                try
+                {
+                    string singleLinePreview = System.Text.RegularExpressions.Regex
+                        .Replace(finalBody, @"\s+", " ")
+                        .Trim();
+                    string prefixedPreview = $"{senderName} ({orgName}): {singleLinePreview}";
+                    string safePreview = prefixedPreview.Length > 140
+                        ? $"{prefixedPreview[..137]}..."
+                        : prefixedPreview;
+
+                    string notificationTitle = $"{finalSubject} — {orgName}";
+                    if (scopeFactory is not null)
+                    {
+                        Guid targetUid = tenantUserId.Value;
+                        Guid targetOrgId = draft.OrganisationId;
+                        string notifBody = finalBody;
+                        string dedupKey = $"ai-hitl-msg-{approvalId:N}";
+                        _ = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                using var bgCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                                using var scope = scopeFactory.CreateScope();
+                                var bgNotif = scope.ServiceProvider.GetService<INotificationService>();
+                                if (bgNotif is not null)
+                                {
+                                    await bgNotif.NotifyUserAsync(
+                                        targetUid,
+                                        targetOrgId,
+                                        "LandlordMessage",
+                                        notificationTitle,
+                                        notifBody,
+                                        safePreview,
+                                        "/tenant?tab=messages",
+                                        dedupKey,
+                                        bgCts.Token,
+                                        sendEmail: false);
+                                }
+                            }
+                            catch { }
+                        });
+                        anyDelivered = true;
+                        channelResults.Add(new { channel = "Notification", delivered = true, detail = "Queued for in-app & push notification delivery." });
+                    }
+                    else
+                    {
+                        await _notifications.NotifyUserAsync(
+                            tenantUserId.Value,
+                            draft.OrganisationId,
+                            "LandlordMessage",
+                            notificationTitle,
+                            finalBody,
+                            safePreview,
+                            "/tenant?tab=messages",
+                            $"ai-hitl-msg-{approvalId:N}",
+                            ct,
+                            sendEmail: false);
+                        anyDelivered = true;
+                        channelResults.Add(new { channel = "Notification", delivered = true, detail = "Delivered as in-app & push notification." });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    channelResults.Add(new { channel = "Notification", delivered = false, detail = $"Notification error: {ex.Message}" });
+                }
+            }
+        }
+
+        _audit.EnqueueAudit(
+            "AI.TenantMessageApprovedAndSent",
+            "AiTenantMessageApproval",
+            approvalId.ToString(),
+            draft.OrganisationId,
+            uid,
+            new
+            {
+                approvalId,
+                draft.TenantId,
+                draft.TenantName,
+                draft.TenantEmail,
+                subject = finalSubject,
+                channels = finalChannels,
+                anyDelivered,
+                conversationId
+            });
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            approvalId,
+            status = "ApprovedAndSent",
+            tenantName = draft.TenantName,
+            tenantEmail = draft.TenantEmail,
+            subject = finalSubject,
+            body = finalBody,
+            channels = finalChannels,
+            anyDelivered,
+            conversationId,
+            results = channelResults
+        }));
+    }
+
+    [Authorize]
+    [HttpPost("ai/approvals/{approvalId:guid}/reject")]
+    public async Task<ActionResult<ApiEnvelope<object>>> RejectPendingTenantMessage(
+        Guid approvalId,
+        [FromBody] ApproveTenantMessageRequest? req,
+        CancellationToken ct)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var draft = await ResolvePendingApprovalAsync(
+            approvalId,
+            req?.OrganisationId,
+            req?.TenantId,
+            req?.Subject,
+            req?.Body,
+            req?.Channels,
+            ct);
+        if (draft is null)
+            return NotFound(new ApiEnvelope<object>(false, null, "Approval request not found or has already expired."));
+
+        if (!await IsAuthorizedForOrganisationAsync(uid, draft.OrganisationId, ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new ApiEnvelope<object>(false, null, "You are not authorised to manage approvals for this organisation."));
+
+        var updated = GroundedAIOrchestrator.UpdatePendingApprovalStatus(approvalId, "PendingApproval", "Rejected");
+        if (updated is null)
+            return Conflict(new ApiEnvelope<object>(false, new { draft.ApprovalId, draft.Status }, $"This draft has already been processed ({draft.Status})."));
+
+        _audit.EnqueueAudit(
+            "AI.TenantMessageRejected",
+            "AiTenantMessageApproval",
+            approvalId.ToString(),
+            draft.OrganisationId,
+            uid,
+            new { approvalId, draft.TenantId, draft.TenantName, draft.Subject });
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            approvalId,
+            status = "Rejected",
+            message = $"Draft message to {draft.TenantName} was cancelled and not sent."
+        }));
     }
 
     private static List<string> BuildVerificationIndicators(PropertyListing l)

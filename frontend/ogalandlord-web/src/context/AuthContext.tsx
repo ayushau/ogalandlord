@@ -63,11 +63,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const logout = async () => {
-    try {
-      await apiFetch('/auth/logout', { method: 'POST' });
-    } catch {
-      // ignore
-    }
+    // Capture current auth call in background so Sign Out is 0ms instant (never blocks UI/redirect)
+    void apiFetch('/auth/logout', { method: 'POST', keepalive: true }).catch(() => {});
+
     setAccessToken(null);
     localStorage.removeItem('ogl_access_token');
     localStorage.removeItem('ogl_refresh_token');

@@ -93,6 +93,7 @@ export const LandlordReceivablesModule: React.FC<LandlordReceivablesModuleProps>
   const [confirmationNote, setConfirmationNote] = useState('');
   const [confirmSubmitting, setConfirmSubmitting] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+  const confirmLockRef = React.useRef(false);
 
   // Dispute Modal
   const [disputeTargetBills, setDisputeTargetBills] = useState<TenantBillItem[] | null>(null);
@@ -191,31 +192,37 @@ export const LandlordReceivablesModule: React.FC<LandlordReceivablesModuleProps>
 
   const handleConfirmOrMarkPaid = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (confirmLockRef.current) return;
     if (!confirmTargetBills || confirmTargetBills.length === 0) return;
+    confirmLockRef.current = true;
+    const targetBills = [...confirmTargetBills];
+    const note = confirmationNote.trim() || null;
     setConfirmError(null);
     setConfirmSubmitting(true);
     try {
       await apiFetch('/landlord/receivables/confirm-paid', {
         method: 'POST',
         body: JSON.stringify({
-          billIds: confirmTargetBills.map((b) => b.id),
-          confirmationNote: confirmationNote.trim() || null,
+          billIds: targetBills.map((b) => b.id),
+          confirmationNote: note,
         }),
       });
-      const count = confirmTargetBills.length;
-      const total = confirmTargetBills.reduce((s, b) => s + Number(b.amount || 0), 0);
+      const count = targetBills.length;
+      const total = targetBills.reduce((s, b) => s + Number(b.amount || 0), 0);
       setSelectedBillIds((prev) =>
-        prev.filter((id) => !confirmTargetBills.some((b) => b.id === id))
+        prev.filter((id) => !targetBills.some((b) => b.id === id))
       );
       setConfirmTargetBills(null);
       setConfirmationNote('');
-      await onRefresh();
       onBanner(
-        `Confirmed ${count} bill(s) (${formatNaira(total)}) as Paid and notified the tenant.`
+        `Approved ${count} bill(s) (${formatNaira(total)}) as Paid. Tenant push notification & receipt sync queued in background.`
       );
+      // Refresh receivables in background so UI never freezes
+      void Promise.resolve(onRefresh()).catch(() => {});
     } catch (err: any) {
       setConfirmError(err.message || 'Unable to mark bill(s) as paid.');
     } finally {
+      confirmLockRef.current = false;
       setConfirmSubmitting(false);
     }
   };

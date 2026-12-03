@@ -86,6 +86,7 @@ import {
   TenantUpcomingBillsModule,
   TenantUpcomingBillsPayload,
 } from '../components/TenantUpcomingBillsModule';
+import { PaidPaymentsHistoryModule } from '../components/PaidPaymentsHistoryModule';
 import { hideRepairCost, isRepairCostOnlyUpdate } from '../lib/tenantPrivacy';
 import { getAccessToken } from '../lib/tokenStore';
 
@@ -103,6 +104,7 @@ type TenantSection =
   | 'activate-invitation'
   | 'agreements'
   | 'upcoming-bills'
+  | 'paid-payments'
   | 'payments'
   | 'maintenance'
   | 'announcements'
@@ -172,6 +174,13 @@ const TENANT_NAV_GROUPS: TenantNavGroup[] = [
         icon: BellRing,
         label: 'Upcoming Bills',
         pageTitle: 'Upcoming Service Charges & Bills (Next 10 Days)',
+        requiresTenancy: true,
+      },
+      {
+        id: 'paid-payments',
+        icon: CheckCircle2,
+        label: 'Paid Payments',
+        pageTitle: 'Paid Rent & Bill Payments',
         requiresTenancy: true,
       },
       {
@@ -304,6 +313,7 @@ export const TenantPortalPage: React.FC = () => {
     null
   );
   const [upcomingBillsLoading, setUpcomingBillsLoading] = useState<boolean>(false);
+  const [paidPaymentsRefreshKey, setPaidPaymentsRefreshKey] = useState<number>(0);
 
   // Credits & Top-Up State
   const [creditWallet, setCreditWallet] = useState<any | null>(null);
@@ -702,19 +712,24 @@ export const TenantPortalPage: React.FC = () => {
       });
     };
 
-    const onReceiveNotification = () => {
+    const onReceiveNotification = (notif?: any) => {
       apiFetch<any[]>('/notifications')
         .then((list) => {
           if (Array.isArray(list)) setNotifications(list);
         })
         .catch(() => {});
+      const ev = String(notif?.eventType || notif?.EventType || '').toLowerCase();
       if (hasActiveTenancy) {
         loadTenantUpcomingBills(activeTenancy?.id);
+        setPaidPaymentsRefreshKey((k) => k + 1);
         apiFetch<any>('/tenant-portal/summary')
           .then((res) => {
             if (res) setSummary(res);
           })
           .catch(() => {});
+        if (ev.includes('billconfirmed') || ev.includes('servicechargerentbillconfirmed')) {
+          setBanner('Your bill payment was approved by your landlord and moved to Paid Payments.');
+        }
       }
     };
 
@@ -1576,6 +1591,13 @@ export const TenantPortalPage: React.FC = () => {
 
     const route = String(n.actionRoute || '').toLowerCase();
     if (
+      hasActiveTenancy &&
+      (route.includes('paid-payments') || ev.includes('billconfirmed'))
+    ) {
+      await loadTenantUpcomingBills(activeTenancy?.id);
+      setPaidPaymentsRefreshKey((k) => k + 1);
+      switchSection('paid-payments');
+    } else if (
       hasBillsIn10DayWindow &&
       (route.includes('upcoming-bills') || ev.includes('servicecharge') || ev.includes('bill'))
     ) {
@@ -2128,10 +2150,10 @@ export const TenantPortalPage: React.FC = () => {
                   <div className="pt-1 mt-1 border-t border-[#F0F3F1] px-2">
                     <button
                       type="button"
-                      onClick={async () => {
+                      onClick={() => {
                         setProfileOpen(false);
-                        await logout();
-                        navigate('/');
+                        void logout();
+                        navigate('/login', { replace: true });
                       }}
                       className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl font-bold text-[#C94B4B] hover:bg-red-50 cursor-pointer text-left"
                     >
@@ -2968,9 +2990,21 @@ export const TenantPortalPage: React.FC = () => {
                 loadTenantUpcomingBills(activeTenancy?.id),
                 loadAllTenantData(),
               ]);
+              setPaidPaymentsRefreshKey((k) => k + 1);
             }}
             onBanner={(msg) => setBanner(msg)}
             onOpenLandlordChat={handleOpenLandlordDirectChat}
+          />
+        )}
+
+        {/* =================================================================== */}
+        {/* 3B. PAID RENT & BILL PAYMENTS (DATE RANGE FILTER)                   */}
+        {/* =================================================================== */}
+        {!isCurrentSectionLocked && section === 'paid-payments' && (
+          <PaidPaymentsHistoryModule
+            mode="tenant"
+            refreshSignal={paidPaymentsRefreshKey}
+            onBanner={(msg) => setBanner(msg)}
           />
         )}
 
@@ -3833,11 +3867,16 @@ export const TenantPortalPage: React.FC = () => {
                           (x) => x.name
                         );
                         const isPeer = c.conversationType === 'PeerTenantChat';
+                        const isRoom = c.conversationType === 'GroupChatroom' || c.conversationType === 3;
+                        const displayTitle =
+                          !isPeer && !isRoom
+                            ? 'My Landlord'
+                            : String(c.participantSummary || c.subject || 'Chat');
                         return (
                           <WhatsAppConversationRow
                             key={c.id}
                             id={c.id}
-                            title={String(c.participantSummary || c.subject || 'Chat')}
+                            title={displayTitle}
                             subtitlePreview={String(c.lastMessagePreview || c.subject || '')}
                             lastMessageAtUtc={c.lastMessageAtUtc}
                             hasUnread={Boolean(c.hasUnread)}
@@ -3867,7 +3906,7 @@ export const TenantPortalPage: React.FC = () => {
                         <MessageSquare className="w-8 h-8" />
                       </div>
                       <h3 className="text-lg font-bold text-[#111B21]">
-                        OgaLandLord Direct Messenger
+                        Oga-Landlord Direct Messenger
                       </h3>
                       <p className="text-xs text-[#667781] max-w-sm mt-1.5 leading-relaxed">
                         Select a conversation on the left or click <strong>New Chat</strong> to
@@ -3892,11 +3931,21 @@ export const TenantPortalPage: React.FC = () => {
                           className="w-10 h-10 rounded-full text-white font-bold text-xs flex items-center justify-center shrink-0"
                           style={{ backgroundColor: getWhatsAppSenderColor(activeConv.id) }}
                         >
-                          {getWhatsAppInitials(activeConv.participantSummary || activeConv.subject)}
+                          {getWhatsAppInitials(
+                            activeConv.conversationType !== 'PeerTenantChat' &&
+                              activeConv.conversationType !== 'GroupChatroom' &&
+                              activeConv.conversationType !== 3
+                              ? 'My Landlord'
+                              : activeConv.participantSummary || activeConv.subject
+                          )}
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="font-bold text-[14.5px] text-[#111B21] truncate">
-                            {activeConv.participantSummary || activeConv.subject}
+                            {activeConv.conversationType !== 'PeerTenantChat' &&
+                            activeConv.conversationType !== 'GroupChatroom' &&
+                            activeConv.conversationType !== 3
+                              ? 'My Landlord'
+                              : activeConv.participantSummary || activeConv.subject}
                           </div>
                           {directTypingNames.length > 0 ? (
                             <div className="text-[11.5px] font-semibold text-[#00A884] truncate">

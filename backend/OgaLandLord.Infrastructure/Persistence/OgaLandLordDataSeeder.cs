@@ -602,7 +602,7 @@ public static class OgaLandLordDataSeeder
             {
                 Name = roleVal.ToString(),
                 SystemRole = roleVal,
-                Description = $"OgaLandLord {roleVal} role",
+                Description = $"Oga-Landlord {roleVal} role",
                 IsPlatformScoped = roleVal is SystemRole.PlatformAdministrator or SystemRole.SupportAdministrator
             });
         }
@@ -1255,12 +1255,12 @@ public static class OgaLandLordDataSeeder
         // 7. Seed Authorised Listing Sources & Connectors
         var internalSource = new ListingSource
         {
-            Name = "OgaLandLord Direct Verified Marketplace",
+            Name = "Oga-Landlord Direct Verified Marketplace",
             Code = "OGL-INTERNAL",
             ConnectorType = ConnectorType.InternalDatabase,
             PermissionStatus = "ApprovedAuthorised",
             LicenseReference = "OGL-FIRST-PARTY-2026",
-            AttributionRequirement = "Direct Landlord / Verified Agent on OgaLandLord",
+            AttributionRequirement = "Direct Landlord / Verified Agent on Oga-Landlord",
             RetentionDaysLimit = 365,
             IsRealtimeVerified = true
         };
@@ -1549,7 +1549,7 @@ public static class OgaLandLordDataSeeder
                     MatchScore = val.Classification is PriceClassification.Low or PriceClassification.Moderate ? 94m : 78m,
                     PriceClassification = val.Classification,
                     ValuationConfidence = val.Confidence,
-                    SourceAttribution = $"OgaLandLord Marketplace ({l.AttributionName})",
+                    SourceAttribution = $"Oga-Landlord Marketplace ({l.AttributionName})",
                     AlertSent = true
                 });
             }

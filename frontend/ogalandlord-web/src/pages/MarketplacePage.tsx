@@ -136,7 +136,7 @@ export const ListingDetailPage: React.FC = () => {
   const [data, setData] = useState<any | null>(null);
   const [loading, setLoading] = useState(true);
   const [enqMsg, setEnqMsg] = useState(
-    'Hello, I am a registered tenant on OgaLandLord and would like to confirm availability and schedule a physical inspection.'
+    'Hello, I am a registered tenant on Oga-Landlord and would like to confirm availability and schedule a physical inspection.'
   );
   const [preferredDate, setPreferredDate] = useState('');
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -261,7 +261,7 @@ export const ListingDetailPage: React.FC = () => {
     requestStyledPrompt({
       title: 'Flag / Report Property Listing',
       description:
-        'Help keep OgaLandLord accurate — tell our moderation team why you are flagging this listing.',
+        'Help keep Oga-Landlord accurate — tell our moderation team why you are flagging this listing.',
       badgeLabel: 'Listing Trust & Safety',
       tone: 'warning',
       confirmText: 'Submit Report',
@@ -768,7 +768,7 @@ export const ListingDetailPage: React.FC = () => {
               <p className="text-[11px] text-[#65716B] leading-relaxed flex items-start gap-1.5">
                 <MapPin className="w-3.5 h-3.5 text-[#16845B] shrink-0 mt-0.5" />
                 <span>
-                  Always inspect the apartment in person and confirm agreement terms on OgaLandLord
+                  Always inspect the apartment in person and confirm agreement terms on Oga-Landlord
                   before making payment.
                 </span>
               </p>

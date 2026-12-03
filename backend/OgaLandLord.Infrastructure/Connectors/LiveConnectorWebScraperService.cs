@@ -1082,7 +1082,7 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
         var allVerifiedMatches = new List<LiveScrapedAdvertDto>();
         var connectorBreakdowns = new List<AiTestConnectorBreakdownDto>();
 
-        // STEP 2 & 3: Load active connectors from DB, then launch ALL external site searches IN PARALLEL while checking OgaLandLord Marketplace!
+        // STEP 2 & 3: Load active connectors from DB, then launch ALL external site searches IN PARALLEL while checking Oga-Landlord Marketplace!
         var rawActiveConnectors = await _db.SourceConnectors
             .Include(c => c.Source)
             .Where(c => !c.IsDisabled &&
@@ -1169,11 +1169,11 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
                 Breakdown: breakdown);
         }).ToArray();
 
-        // Search OgaLandLord Internal Marketplace concurrently while external portal HTTP tasks are already in flight
+        // Search Oga-Landlord Internal Marketplace concurrently while external portal HTTP tasks are already in flight
         await EmitAsync(new AiTestGroundProgressEvent(
             Stage: "marketplace",
             Status: "running",
-            Title: "Searching OgaLandLord First-Party Marketplace",
+            Title: "Searching Oga-Landlord First-Party Marketplace",
             Detail: "Checking direct landlord listings against strict bedroom, property type, estate, and location filters…"));
 
         var internalMatches = await SearchInternalMarketplaceStrictlyAsync(intent, finalModelUsed, ct);
@@ -1182,7 +1182,7 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
         await EmitAsync(new AiTestGroundProgressEvent(
             Stage: "marketplace",
             Status: "done",
-            Title: "OgaLandLord Marketplace Checked",
+            Title: "Oga-Landlord Marketplace Checked",
             Detail: internalMatches.Count > 0
                 ? $"Found {internalMatches.Count} verified direct-landlord listing(s) matching {intent.DescribeSummary()}."
                 : $"0 direct-landlord listings matched {intent.DescribeSummary()} — awaiting parallel external portal searches.",
@@ -2836,7 +2836,7 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
         }).ToList();
 
         string systemPrompt =
-            "You are OgaLandLord's strict real-estate web-scraping verifier, property reader, and summarizer for Nigeria. " +
+            "You are Oga-Landlord's strict real-estate web-scraping verifier, property reader, and summarizer for Nigeria. " +
             "You receive a user's exact rental query/criteria AND real rental adverts scraped from a Nigerian property portal (including the full `propertyInformation` read from each property's detail page). " +
             "Carefully read all scraped `propertyInformation`, `extractedHighlights`, and `extractedFees` for every candidate, then return ONLY valid JSON with key \"ads\" containing an array of objects with exact fields: " +
             "index (int), " +
@@ -3089,7 +3089,7 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
 
             var dto = new LiveScrapedAdvertDto(
                 ExternalRecordId: raw.ExternalId,
-                SourceName: "OgaLandLord Verified Marketplace",
+                SourceName: "Oga-Landlord Verified Marketplace",
                 SourceCode: "OGL-DIRECT",
                 EvidenceUrl: raw.EvidenceUrl,
                 SearchPageUrl: raw.SearchPageUrl,
@@ -3097,7 +3097,7 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
                 MediaUrls: imgs,
                 Title: l.Title,
                 RawSnippet: l.Description.Length > 240 ? $"{l.Description[..240]}…" : l.Description,
-                AiSummary: $"Verified direct-landlord {l.Bedrooms}-bedroom {l.PropertyType} on OgaLandLord in {l.EstateName ?? l.Neighbourhood}, {l.State}.",
+                AiSummary: $"Verified direct-landlord {l.Bedrooms}-bedroom {l.PropertyType} on Oga-Landlord in {l.EstateName ?? l.Neighbourhood}, {l.State}.",
                 PropertyType: l.PropertyType.ToString(),
                 Condition: l.Condition.ToString(),
                 Furnishing: l.Furnishing.ToString(),
@@ -3150,7 +3150,7 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
         if (matches.Count == 0)
         {
             fallbackReply =
-                $"I searched **{connectorStats.Count} live rental portals** plus the OgaLandLord Marketplace for **{intent.DescribeSummary()}**, scanning **{totalScanned} raw listings** and strictly excluding **{totalRejected} non-matching adverts** (wrong bedroom count, non-{intent.PropertyCategory ?? "matching"} type, or outside {intent.EstateName ?? intent.SubAreaOrRoad ?? intent.CityOrArea ?? "the requested area"}).\n\n" +
+                $"I searched **{connectorStats.Count} live rental portals** plus the Oga-Landlord Marketplace for **{intent.DescribeSummary()}**, scanning **{totalScanned} raw listings** and strictly excluding **{totalRejected} non-matching adverts** (wrong bedroom count, non-{intent.PropertyCategory ?? "matching"} type, or outside {intent.EstateName ?? intent.SubAreaOrRoad ?? intent.CityOrArea ?? "the requested area"}).\n\n" +
                 "No live listing satisfied **100%** of those strict constraints right now. You can ask a follow-up to broaden the estate (e.g. *\"include all of Orchid Road, Lekki\"*) or adjust the bedroom/budget filter.";
         }
         else
@@ -3170,7 +3170,7 @@ public class LiveConnectorWebScraperService : ILiveConnectorWebScraperService
         }
 
         string sysPrompt =
-            "You are OgaLandLord's Interactive AI Test Ground Assistant for Platform Administrators. " +
+            "You are Oga-Landlord's Interactive AI Test Ground Assistant for Platform Administrators. " +
             "Summarise the verified property search results clearly in Markdown. " +
             "STRICT RULES: " +
             "1) Reference ONLY the verified matches provided in `verifiedMatches` — NEVER invent properties, prices, or URLs. " +

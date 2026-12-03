@@ -106,7 +106,7 @@ public class RentalFinanceService
                 "PaymentReceived",
                 "Rent Payment Recorded & Receipt Issued",
                 $"A payment of ₦{roundedAmount:N2} ({payment.PaymentReference}) has been recorded on your tenancy. Receipt #{receipt.ReceiptNumber} is ready to download.",
-                "A new tenancy payment receipt is available in your OgaLandLord portal.",
+                "A new tenancy payment receipt is available in your Oga-Landlord portal.",
                 "/tenant", $"rcp-{receipt.Id}", ct);
         }
 
@@ -117,7 +117,7 @@ public class RentalFinanceService
 
             await _email.SendTemplatedEmailAsync(
                 tenant.Email,
-                $"OgaLandLord Official Payment Receipt #{receipt.ReceiptNumber}",
+                $"Oga-Landlord Official Payment Receipt #{receipt.ReceiptNumber}",
                 "payment-receipt.html",
                 new Dictionary<string, string>
                 {
@@ -213,7 +213,7 @@ public class RentalFinanceService
                 string propSummary = payment.Purpose == PaymentPurpose.HouseHuntingFee
                     ? "Nigeria-Wide Uniform AI House-Hunting Pass"
                     : payment.Purpose == PaymentPurpose.LandlordSubscription
-                        ? "OgaLandLord Landlord SaaS Subscription"
+                        ? "Oga-Landlord Landlord SaaS Subscription"
                         : "Tenancy Rental / Service Charge Payment";
 
                 if (payment.PropertyId.HasValue)
@@ -225,7 +225,7 @@ public class RentalFinanceService
 
                 await _email.SendTemplatedEmailAsync(
                     payer.Email,
-                    $"OgaLandLord Official Receipt — {receipt?.ReceiptNumber ?? payment.PaymentReference}",
+                    $"Oga-Landlord Official Receipt — {receipt?.ReceiptNumber ?? payment.PaymentReference}",
                     "payment-receipt.html",
                     new Dictionary<string, string>
                     {

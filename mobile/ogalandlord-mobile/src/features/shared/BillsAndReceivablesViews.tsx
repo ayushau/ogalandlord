@@ -886,10 +886,12 @@ export const LandlordReceivablesMobileView: React.FC<{
   const [showAllByTenancy, setShowAllByTenancy] = useState<Record<string, boolean>>({});
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
-  // Confirm / Initiate Paid Modal
-  const [confirmTarget, setConfirmTarget] = useState<MobileBillDto | null>(null);
+  // Confirm / Initiate Paid Modal (supports both Individual and Bulk approval!)
+  const [selectedBillIds, setSelectedBillIds] = useState<string[]>([]);
+  const [confirmTargets, setConfirmTargets] = useState<MobileBillDto[] | null>(null);
   const [confirmNote, setConfirmNote] = useState('');
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const confirmLockRef = useRef(false);
 
   // Dispute Modal
   const [disputeTarget, setDisputeTarget] = useState<MobileBillDto | null>(null);
@@ -980,29 +982,44 @@ export const LandlordReceivablesMobileView: React.FC<{
     });
   }, [groups, search, filter, showAllByTenancy]);
 
+  const toggleSelectBill = (billId: string) => {
+    setSelectedBillIds((prev) =>
+      prev.includes(billId) ? prev.filter((id) => id !== billId) : [...prev, billId]
+    );
+  };
+
   const handleConfirmOrInitiatePaid = async () => {
-    if (!confirmTarget) return;
+    if (confirmLockRef.current) return;
+    if (!confirmTargets || confirmTargets.length === 0) return;
+    confirmLockRef.current = true;
+    const targets = [...confirmTargets];
+    const targetIds = targets.map((b) => b.id);
+    const note = confirmNote.trim() || null;
     setConfirmBusy(true);
     try {
       await mobileApiFetch('/landlord/receivables/confirm-paid', {
         method: 'POST',
         organisationId,
         body: {
-          billIds: [confirmTarget.id],
-          confirmationNote: confirmNote.trim() || null,
+          billIds: targetIds,
+          confirmationNote: note,
         },
       });
-      const title = confirmTarget.title;
-      setConfirmTarget(null);
+      const count = targets.length;
+      const label = count === 1 ? `"${targets[0].title}"` : `${count} bill(s)`;
+      setSelectedBillIds((prev) => prev.filter((id) => !targetIds.includes(id)));
+      setConfirmTargets(null);
       setConfirmNote('');
-      await loadReceivables();
       setFeedback({
         tone: 'ok',
-        text: `Marked "${title}" as Paid and notified the tenant.`,
+        text: `Approved ${label} as Paid. Tenant push notification queued in background.`,
       });
+      // Refresh receivables in background so UI responds immediately
+      void loadReceivables();
     } catch (err: any) {
       setFeedback({ tone: 'err', text: err.message || 'Could not confirm payment.' });
     } finally {
+      confirmLockRef.current = false;
       setConfirmBusy(false);
     }
   };
@@ -1081,18 +1098,27 @@ export const LandlordReceivablesMobileView: React.FC<{
     }
   };
 
-  if (confirmTarget) {
+  if (confirmTargets && confirmTargets.length > 0) {
+    const isBulk = confirmTargets.length > 1;
+    const totalSum = confirmTargets.reduce((s, b) => s + Number(b.amount || 0), 0);
+    const first = confirmTargets[0];
     return (
       <View style={{ gap: 12 }}>
         <MobileSubScreenHeader
           title={
-            confirmTarget.status === 'PendingConfirmation'
-              ? 'Confirm Tenant Payment'
-              : 'Mark Bill as Paid'
+            isBulk
+              ? `Approve ${confirmTargets.length} Selected Bills`
+              : first.status === 'PendingConfirmation'
+                ? 'Confirm Tenant Payment'
+                : 'Mark Bill as Paid'
           }
-          subtitle={`${confirmTarget.tenantName} (${confirmTarget.unitNumber}) — ${confirmTarget.title} (${formatNaira(confirmTarget.amount || 0)})`}
+          subtitle={
+            isBulk
+              ? `Total: ${formatNaira(totalSum)} across ${confirmTargets.length} selected bill(s)`
+              : `${first.tenantName} (${first.unitNumber}) — ${first.title} (${formatNaira(first.amount || 0)})`
+          }
           backLabel="Back to Receivables"
-          onBack={() => setConfirmTarget(null)}
+          onBack={() => setConfirmTargets(null)}
         />
         <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
           <FormField
@@ -1104,12 +1130,13 @@ export const LandlordReceivablesMobileView: React.FC<{
           <View style={{ flexDirection: 'row', gap: 10 }}>
             <SecondaryButton
               label="Cancel"
-              onPress={() => setConfirmTarget(null)}
+              onPress={() => setConfirmTargets(null)}
+              disabled={confirmBusy}
               style={{ flex: 1 }}
             />
             <PrimaryButton
               icon="check"
-              label="Confirm Paid"
+              label={isBulk ? `Approve ${confirmTargets.length} Paid` : 'Confirm Paid'}
               loading={confirmBusy}
               onPress={handleConfirmOrInitiatePaid}
               style={{ flex: 1 }}
@@ -1317,6 +1344,39 @@ export const LandlordReceivablesMobileView: React.FC<{
             }}
             style={{ alignSelf: isUltraNarrow ? 'stretch' : 'flex-start' }}
           />
+        </View>
+      ) : null}
+
+      {selectedBillIds.length > 0 ? (
+        <View
+          style={[
+            styles.noticeBanner,
+            { backgroundColor: '#ECFDF5', borderColor: COLORS.emerald, flexWrap: 'wrap', gap: 8 },
+          ]}
+        >
+          <Text style={{ flex: 1, fontSize: fs(12.5), fontWeight: '800', color: COLORS.deepGreen }}>
+            {selectedBillIds.length} bill(s) selected for bulk approval
+          </Text>
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <SecondaryButton
+              label="Clear"
+              onPress={() => setSelectedBillIds([])}
+              style={{ minHeight: 34, paddingVertical: 5 }}
+            />
+            <PrimaryButton
+              icon="check"
+              label={`Approve (${selectedBillIds.length})`}
+              onPress={() => {
+                const allBills = groups.flatMap((g) => g.allTenantBills || []);
+                const chosen = allBills.filter((b) => selectedBillIds.includes(b.id) && b.status !== 'Paid');
+                if (chosen.length > 0) {
+                  setConfirmNote('');
+                  setConfirmTargets(chosen);
+                }
+              }}
+              style={{ minHeight: 34, paddingVertical: 5 }}
+            />
+          </View>
         </View>
       ) : null}
 
@@ -1621,15 +1681,45 @@ export const LandlordReceivablesMobileView: React.FC<{
 
                         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
                           {!isPaid ? (
-                            <PrimaryButton
-                              icon="check"
-                              label={isPending ? 'Confirm Paid' : 'Mark as Paid'}
-                              onPress={() => {
-                                setConfirmNote('');
-                                setConfirmTarget(bill);
-                              }}
-                              style={{ flexGrow: isUltraNarrow ? 1 : 0, minHeight: 36, paddingVertical: 7 }}
-                            />
+                            <>
+                              <TouchableOpacity
+                                onPress={() => toggleSelectBill(bill.id)}
+                                style={{
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 7,
+                                  borderRadius: 8,
+                                  borderWidth: 1,
+                                  borderColor: selectedBillIds.includes(bill.id)
+                                    ? COLORS.emerald
+                                    : COLORS.border,
+                                  backgroundColor: selectedBillIds.includes(bill.id)
+                                    ? '#ECFDF5'
+                                    : COLORS.white,
+                                  justifyContent: 'center',
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: fs(11.5),
+                                    fontWeight: '700',
+                                    color: selectedBillIds.includes(bill.id)
+                                      ? COLORS.deepGreen
+                                      : COLORS.charcoal,
+                                  }}
+                                >
+                                  {selectedBillIds.includes(bill.id) ? '☑ Selected' : '☐ Select'}
+                                </Text>
+                              </TouchableOpacity>
+                              <PrimaryButton
+                                icon="check"
+                                label={isPending ? 'Confirm Paid' : 'Mark as Paid'}
+                                onPress={() => {
+                                  setConfirmNote('');
+                                  setConfirmTargets([bill]);
+                                }}
+                                style={{ flexGrow: isUltraNarrow ? 1 : 0, minHeight: 36, paddingVertical: 7 }}
+                              />
+                            </>
                           ) : null}
 
                           {bill.receiptFileName ? (
@@ -1660,6 +1750,281 @@ export const LandlordReceivablesMobileView: React.FC<{
             </View>
           );
         })
+      )}
+    </View>
+  );
+};
+
+// ============================================================================
+// 3. PAID PAYMENTS / PAYMENTS RECEIVED HISTORY VIEW (DATE RANGE FILTER)
+// ============================================================================
+
+export const PaidPaymentsHistoryMobileView: React.FC<{
+  mode: 'tenant' | 'landlord';
+  organisationId?: string | null;
+  refreshSignal?: number;
+}> = ({ mode, organisationId = null, refreshSignal = 0 }) => {
+  const { fs } = usePreferences();
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  const [search, setSearch] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [items, setItems] = useState<any[]>([]);
+
+  const endpoint =
+    mode === 'tenant' ? '/tenant-portal/paid-payments' : '/landlord/payments-received';
+
+  const loadHistory = async (f = fromDate, t = toDate) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const params: string[] = [];
+      if (f.trim()) params.push(`fromDate=${encodeURIComponent(f.trim())}`);
+      if (t.trim()) params.push(`toDate=${encodeURIComponent(t.trim())}`);
+      const qs = params.length > 0 ? `?${params.join('&')}` : '';
+      const res = await mobileApiFetch<any>(`${endpoint}${qs}`, {
+        organisationId: mode === 'landlord' ? organisationId : undefined,
+      });
+      setItems(Array.isArray(res?.items) ? res.items : []);
+    } catch (err: any) {
+      setError(err?.message || 'Unable to load payment history.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadHistory(fromDate, toDate);
+  }, [endpoint, organisationId, refreshSignal]);
+
+  const applyPreset = (preset: 'all' | 'month' | 'quarter' | 'year') => {
+    const now = new Date();
+    if (preset === 'all') {
+      setFromDate('');
+      setToDate('');
+      loadHistory('', '');
+      return;
+    }
+    const end = now.toISOString().slice(0, 10);
+    const start = new Date(now);
+    if (preset === 'month') start.setDate(1);
+    else if (preset === 'quarter') start.setMonth(start.getMonth() - 3);
+    else start.setMonth(0, 1);
+    const f = start.toISOString().slice(0, 10);
+    setFromDate(f);
+    setToDate(end);
+    loadHistory(f, end);
+  };
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter((it) => {
+      const hay = `${it.title || ''} ${it.category || ''} ${it.propertyName || ''} ${it.unitNumber || ''} ${it.tenantName || ''} ${it.landlordName || ''} ${it.reference || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [items, search]);
+
+  const totalAmount = useMemo(
+    () => filtered.reduce((sum, x) => sum + Number(x.amount || 0), 0),
+    [filtered]
+  );
+
+  const openReceipt = async (it: any) => {
+    try {
+      if (it.receiptUrl) {
+        await openExternalUrlSafely(resolveBackendUrl(it.receiptUrl) || it.receiptUrl);
+        return;
+      }
+      if (it.billId) {
+        const res = await mobileApiFetch<any>(`/tenancy-bills/${it.billId}/receipt-url`, {
+          organisationId: mode === 'landlord' ? organisationId : undefined,
+        });
+        if (res?.url) {
+          await openExternalUrlSafely(resolveBackendUrl(res.url) || res.url);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <View style={{ gap: 12 }}>
+      <View style={{ padding: 14, gap: 6, ...FLAT_GLOSS.card }}>
+        <Text style={{ fontSize: fs(17), fontWeight: '800', color: COLORS.forest }}>
+          {mode === 'tenant' ? 'Paid Rent & Bill Payments' : 'Payments Received'}
+        </Text>
+        <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
+          {mode === 'tenant'
+            ? 'All approved rent & service-charge bills appear here automatically once confirmed by your landlord.'
+            : 'All confirmed tenant rent and bill payments received across your portfolio.'}
+        </Text>
+        <View
+          style={{
+            marginTop: 6,
+            padding: 12,
+            borderRadius: 12,
+            backgroundColor: '#E9F6EE',
+            flexDirection: 'row',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+          }}
+        >
+          <View>
+            <Text style={{ fontSize: fs(10.5), fontWeight: '800', color: COLORS.deepGreen }}>
+              {mode === 'tenant' ? 'TOTAL PAID' : 'TOTAL RECEIVED'} ({filtered.length})
+            </Text>
+            <Text style={{ fontSize: fs(19), fontWeight: '900', color: COLORS.forest }}>
+              {formatNaira(totalAmount)}
+            </Text>
+          </View>
+          <SecondaryButton
+            icon="refresh-cw"
+            label={loading ? 'Refreshing…' : 'Refresh'}
+            disabled={loading}
+            onPress={() => loadHistory(fromDate, toDate)}
+          />
+        </View>
+      </View>
+
+      {/* Date Range Filter */}
+      <View style={{ padding: 14, gap: 10, ...FLAT_GLOSS.card }}>
+        <Text style={{ fontSize: fs(12.5), fontWeight: '800', color: COLORS.charcoal }}>
+          Filter by Date Range
+        </Text>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <View style={{ flex: 1 }}>
+            <FormField
+              label="From (YYYY-MM-DD)"
+              value={fromDate}
+              onChangeText={setFromDate}
+              placeholder="2026-01-01"
+              autoCapitalize="none"
+            />
+          </View>
+          <View style={{ flex: 1 }}>
+            <FormField
+              label="To (YYYY-MM-DD)"
+              value={toDate}
+              onChangeText={setToDate}
+              placeholder="2026-12-31"
+              autoCapitalize="none"
+            />
+          </View>
+        </View>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <PrimaryButton
+            icon="calendar"
+            label="Apply Filter"
+            loading={loading}
+            onPress={() => loadHistory(fromDate, toDate)}
+            style={{ flex: 1 }}
+          />
+          {fromDate || toDate ? (
+            <SecondaryButton
+              label="Clear"
+              onPress={() => applyPreset('all')}
+              style={{ flex: 0.7 }}
+            />
+          ) : null}
+        </View>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+          {(
+            [
+              ['all', 'All Time'],
+              ['month', 'This Month'],
+              ['quarter', 'Last 3M'],
+              ['year', 'This Year'],
+            ] as const
+          ).map(([key, label]) => (
+            <TouchableOpacity
+              key={key}
+              onPress={() => applyPreset(key)}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 999,
+                backgroundColor: '#F3F6F4',
+                borderWidth: 1,
+                borderColor: COLORS.border,
+              }}
+            >
+              <Text style={{ fontSize: fs(11.5), fontWeight: '700', color: COLORS.forest }}>
+                {label}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+        <SearchInputField
+          value={search}
+          onChangeText={setSearch}
+          placeholder={
+            mode === 'tenant'
+              ? 'Search by bill, category, or unit…'
+              : 'Search by tenant, property, or bill…'
+          }
+        />
+      </View>
+
+      {error ? (
+        <View style={[styles.noticeBanner, styles.noticeErr]}>
+          <Text style={{ color: COLORS.error, fontSize: fs(12.5), fontWeight: '700' }}>
+            {error}
+          </Text>
+        </View>
+      ) : null}
+
+      {loading && filtered.length === 0 ? (
+        <View style={{ padding: 28, alignItems: 'center', ...FLAT_GLOSS.card }}>
+          <ActivityIndicator size="large" color={COLORS.emerald} />
+        </View>
+      ) : filtered.length === 0 ? (
+        <EmptyStateCard
+          icon="💳"
+          title="No Paid Payments Found"
+          message={
+            fromDate || toDate
+              ? 'No payments matched the selected date range.'
+              : mode === 'tenant'
+                ? 'Approved rent and service-charge bills will appear here automatically.'
+                : 'Confirmed tenant rent and bill payments will appear here.'
+          }
+        />
+      ) : (
+        filtered.map((it) => (
+          <View key={`${it.source}-${it.id}`} style={{ padding: 14, gap: 6, ...FLAT_GLOSS.card }}>
+            <View style={styles.rowBetween}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: fs(14), fontWeight: '800', color: COLORS.charcoal }}>
+                  {it.title}
+                </Text>
+                <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
+                  {mode === 'landlord' && it.tenantName ? `${it.tenantName} · ` : ''}
+                  {it.propertyName} — {it.unitNumber}
+                </Text>
+              </View>
+              <Text style={{ fontSize: fs(15), fontWeight: '900', color: COLORS.forest }}>
+                {formatNaira(it.amount)}
+              </Text>
+            </View>
+            <View style={[styles.rowBetween, { marginTop: 4 }]}>
+              <Text style={{ fontSize: fs(11.5), color: COLORS.slate }}>
+                Paid {formatShortDate(it.paidAtUtc)} · {it.category}
+              </Text>
+              {it.receiptUrl || it.billId ? (
+                <TouchableOpacity onPress={() => openReceipt(it)}>
+                  <Text style={{ fontSize: fs(12), fontWeight: '800', color: COLORS.emerald }}>
+                    View Receipt ›
+                  </Text>
+                </TouchableOpacity>
+              ) : (
+                <StatusBadge label="Paid" tone="success" />
+              )}
+            </View>
+          </View>
+        ))
       )}
     </View>
   );

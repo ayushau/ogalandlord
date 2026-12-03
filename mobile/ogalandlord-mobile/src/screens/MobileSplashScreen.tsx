@@ -19,7 +19,7 @@ interface MobileSplashScreenProps {
 }
 
 /**
- * Lightweight animated launch splash screen using the OgaLandLord app logo
+ * Lightweight animated launch splash screen using the Oga-Landlord app logo
  * over a 28 KB soft-focus estate backdrop and brand Forest Green gradient.
  */
 export const MobileSplashScreen: React.FC<MobileSplashScreenProps> = ({

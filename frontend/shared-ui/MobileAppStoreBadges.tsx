@@ -110,7 +110,7 @@ export const MobileAppStoreBadges: React.FC<MobileAppStoreBadgesProps> = ({
         href={playHref}
         target="_blank"
         rel="noopener noreferrer"
-        aria-label="Download OgaLandLord for Android on Google Play"
+        aria-label="Download Oga-Landlord for Android on Google Play"
         className={`inline-flex items-center transition-all ${paddingCls} ${badgeStyle}`}
       >
         <AndroidMascotIcon className={iconSize} />
@@ -126,7 +126,7 @@ export const MobileAppStoreBadges: React.FC<MobileAppStoreBadgesProps> = ({
         href={appleHref}
         target="_blank"
         rel="noopener noreferrer"
-        aria-label="Download OgaLandLord for iOS on the Apple App Store"
+        aria-label="Download Oga-Landlord for iOS on the Apple App Store"
         className={`inline-flex items-center transition-all ${paddingCls} ${badgeStyle}`}
       >
         <AppleBrandIcon className={iconSize} />

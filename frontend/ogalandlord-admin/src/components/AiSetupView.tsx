@@ -538,7 +538,7 @@ export const AiSetupView: React.FC<AiSetupViewProps> = ({
                 >
                   {landlordSupportsWeb
                     ? 'Web Tools + External Market Comparison'
-                    : 'OgaLandLord Database Only (No Web)'}
+                    : 'Oga-Landlord Database Only (No Web)'}
                 </span>
               </div>
             </div>

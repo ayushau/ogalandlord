@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{Title}} — Oga-Landlord</title>
+</head>
+<body style="margin:0;padding:0;background-color:#F6F7F3;font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#17211D;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F6F7F3;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;width:100%;background-color:#FFFFFF;border-radius:20px;overflow:hidden;border:1px solid #E2E7E4;">
+          <!-- Header -->
+          <tr>
+            <td style="background-color:#123D32;padding:26px 32px;">
+              <div style="font-size:21px;font-weight:800;color:#FFFFFF;">Oga-Landlord<sup style="font-size:11px;">®</sup></div>
+              <div style="font-size:12px;color:#D9F2E4;margin-top:4px;">Smarter Property Decisions. Better Rental Experiences.</div>
+            </td>
+          </tr>
+
+          <!-- Message Content -->
+          <tr>
+            <td style="padding:32px;">
+              <span style="display:inline-block;background-color:#EAF6EE;color:#16845B;font-size:11px;font-weight:700;padding:4px 12px;border-radius:999px;">{{EventType}}</span>
+              <h1 style="margin:14px 0 12px;font-size:21px;font-weight:700;line-height:1.3;color:#17211D;">{{Title}}</h1>
+
+              <!-- Context Bar -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 20px;background-color:#F6FAF7;border:1px solid #D9EDE1;border-radius:12px;">
+                <tr>
+                  <td style="padding:12px 16px;font-size:13px;color:#2E453D;line-height:1.5;">
+                    <div><strong>From:</strong> {{SenderName}} ({{OrganisationName}})</div>
+                    <div><strong>Property / Unit:</strong> {{PropertyContext}}</div>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Rich Structured Body -->
+              <div style="margin:0 0 24px;font-size:15px;line-height:1.65;color:#33413C;">
+                {{Body}}
+              </div>
+
+              <a href="{{ActionUrl}}" style="display:inline-block;background-color:#16845B;color:#FFFFFF;text-decoration:none;font-weight:700;font-size:14px;padding:12px 24px;border-radius:12px;">Reply in Oga-Landlord →</a>
+            </td>
+          </tr>
+
+          <!-- Mobile App Download -->
+          <tr>
+            <td style="background-color:#FAFBF9;padding:22px 32px;border-top:1px solid #E2E7E4;">
+              <div style="font-size:11px;font-weight:800;color:#123D32;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:6px;">Install the Oga-Landlord Mobile App (Android &amp; iOS)</div>
+              <div style="font-size:12px;color:#4A5550;margin-bottom:14px;line-height:1.5;">Download from the Google Play Store or Apple App Store to reply to your landlord, track repairs, and manage your tenancy anywhere:</div>
+              <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+                <tr>
+                  <td style="padding-right:10px;padding-bottom:6px;">
+                    <a href="{{GooglePlayStoreUrl}}" target="_blank" rel="noopener noreferrer" style="display:inline-block;background-color:#111827;color:#FFFFFF;text-decoration:none;border-radius:10px;padding:9px 15px;border:1px solid #1F2937;">
+                      <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+                        <tr>
+                          <td valign="middle" style="padding-right:9px;line-height:1;">
+                            <img src="{{AndroidMascotSrc}}" alt="Android" width="24" height="24" border="0" style="display:block;width:24px;height:24px;border:0;outline:none;text-decoration:none;" />
+                          </td>
+                          <td valign="middle" style="text-align:left;">
+                            <div style="font-size:9px;font-weight:700;letter-spacing:0.06em;color:#D1D5DB;text-transform:uppercase;line-height:1.1;">ANDROID · GET IT ON</div>
+                            <div style="font-size:13px;font-weight:800;color:#FFFFFF;line-height:1.25;">Google Play</div>
+                          </td>
+                        </tr>
+                      </table>
+                    </a>
+                  </td>
+                  <td style="padding-bottom:6px;">
+                    <a href="{{AppleAppStoreUrl}}" target="_blank" rel="noopener noreferrer" style="display:inline-block;background-color:#111827;color:#FFFFFF;text-decoration:none;border-radius:10px;padding:9px 15px;border:1px solid #1F2937;">
+                      <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+                        <tr>
+                          <td valign="middle" style="padding-right:9px;line-height:1;">
+                            <img src="{{AppleLogoSrc}}" alt="Apple" width="22" height="22" border="0" style="display:block;width:22px;height:22px;border:0;outline:none;text-decoration:none;" />
+                          </td>
+                          <td valign="middle" style="text-align:left;">
+                            <div style="font-size:9px;font-weight:700;letter-spacing:0.06em;color:#D1D5DB;text-transform:uppercase;line-height:1.1;">IOS · DOWNLOAD ON THE</div>
+                            <div style="font-size:13px;font-weight:800;color:#FFFFFF;line-height:1.25;">App Store</div>
+                          </td>
+                        </tr>
+                      </table>
+                    </a>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Footer -->
+          <tr>
+            <td style="background-color:#F6F7F3;padding:18px 32px;border-top:1px solid #E2E7E4;font-size:12px;color:#65716B;">
+              © {{Year}} Oga-Landlord® Nigeria. Sent on behalf of {{OrganisationName}}. Manage your email preferences anytime in Notification Settings.
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>

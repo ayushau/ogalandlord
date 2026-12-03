@@ -108,7 +108,7 @@ public static class AuditLogHumaniser
 
         return code switch
         {
-            "User.Registered" => ("Account", "Created a new OgaLandLord account"),
+            "User.Registered" => ("Account", "Created a new Oga-Landlord account"),
             "User.LoginSucceeded" => ("Account", "Signed in to the portal"),
             "User.PasswordResetRequested" => ("Account", "Requested a password recovery code"),
             "User.PasswordResetCompleted" => ("Account", "Changed account password"),

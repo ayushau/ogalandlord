@@ -58,7 +58,7 @@ export const MobileSimulatorFrame: React.FC<{ children: React.ReactNode }> = ({ 
       <View style={styles.toolbar}>
         <View style={styles.toolbarBrand}>
           <View style={styles.liveDot} />
-          <Text style={styles.toolbarTitle}>OgaLandLord® Mobile Preview</Text>
+          <Text style={styles.toolbarTitle}>Oga-Landlord® Mobile Preview</Text>
         </View>
 
         <View style={styles.deviceToggleGroup}>

@@ -2253,7 +2253,7 @@ public class SubscriptionsAndAdminController : ControllerBase
         <div style=""font-size:12px;color:#16845b;font-weight:800;text-transform:uppercase;"">{H(loc)}</div>
         <h1 style=""margin:6px 0 8px;font-size:24px;"">{H(title)}</h1>
         <p style=""margin:0;color:#4a5550;font-size:14px;line-height:1.6;"">
-          Extracted by OgaLandLord&rsquo;s background AI House-Hunting connector from <strong>{H(source)}</strong> for automated tenant matching and deterministic neighbourhood rent benchmarking. External connector adverts remain strictly internal to AI House-Hunting and are never published as first-party OgaLandLord Marketplace listings.
+          Extracted by Oga-Landlord&rsquo;s background AI House-Hunting connector from <strong>{H(source)}</strong> for automated tenant matching and deterministic neighbourhood rent benchmarking. External connector adverts remain strictly internal to AI House-Hunting and are never published as first-party Oga-Landlord Marketplace listings.
         </p>
         <div class=""price-box"">
           <div>
@@ -2544,7 +2544,7 @@ public class SubscriptionsAndAdminController : ControllerBase
             {
                 Provider = "OpenAI",
                 ModelName = "gpt-4.1-nano",
-                Label = "OpenAI · gpt-4.1-nano (Ultra-Light · OgaLandLord DB Only — No Web)",
+                Label = "OpenAI · gpt-4.1-nano (Ultra-Light · Oga-Landlord DB Only — No Web)",
                 InputCostPer1mUsd = 0.10m,
                 OutputCostPer1mUsd = 0.40m,
                 SupportsWebBrowsing = Domain.Modules.AI.AiModelPricingCatalog.SupportsWebBrowsing("OpenAI", "gpt-4.1-nano")
@@ -2561,7 +2561,7 @@ public class SubscriptionsAndAdminController : ControllerBase
         {
             Provider = "Ollama",
             ModelName = m,
-            Label = $"Ollama Local · {m} ($0 API Token Cost · OgaLandLord DB Only)",
+            Label = $"Ollama Local · {m} ($0 API Token Cost · Oga-Landlord DB Only)",
             InputCostPer1mUsd = 0.00m,
             OutputCostPer1mUsd = 0.00m,
             SupportsWebBrowsing = false
@@ -4316,7 +4316,7 @@ public class SubscriptionsAndAdminController : ControllerBase
                 _currentUser.UserId);
             await _db.SaveChangesAsync(ct);
             throw new UnauthorizedAccessException(
-                "Global tenant and tenancy purge is strictly prohibited when OgaLandLord is operating in Live or Production mode.");
+                "Global tenant and tenancy purge is strictly prohibited when Oga-Landlord is operating in Live or Production mode.");
         }
 
         // 1. Identify protected non-tenant accounts (Admins, Support, Landlords, Property Managers, Organisation Staff)

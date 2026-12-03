@@ -190,7 +190,7 @@ export function formatErrorMessage(
 
   if (!raw) return fallbackMessage;
   if (/failed to fetch|networkerror|load failed/i.test(raw)) {
-    return 'Unable to connect to the OgaLandLord server. Please check your network connection and ensure the API service is running, then try again.';
+    return 'Unable to connect to the Oga-Landlord server. Please check your network connection and ensure the API service is running, then try again.';
   }
   return raw;
 }
@@ -343,7 +343,7 @@ export const ModalErrorAlert: React.FC<ModalErrorAlertProps> = ({
 
 /**
  * Global Styled Alert Interceptor — ensures even unexpected `window.alert(...)` calls
- * across the entire web frontend are rendered as a branded OgaLandLord Styled Alert Modal.
+ * across the entire web frontend are rendered as a branded Oga-Landlord Styled Alert Modal.
  */
 export const GlobalStyledAlertHost: React.FC = () => {
   const [queue, setQueue] = useState<string[]>([]);
@@ -351,7 +351,7 @@ export const GlobalStyledAlertHost: React.FC = () => {
   useEffect(() => {
     const originalAlert = window.alert.bind(window);
     window.alert = (msg?: any) => {
-      const text = String(msg ?? '').trim() || 'Notification from OgaLandLord';
+      const text = String(msg ?? '').trim() || 'Notification from Oga-Landlord';
       setQueue((prev) => [...prev, text]);
     };
     return () => {
@@ -413,7 +413,7 @@ export const GlobalStyledAlertHost: React.FC = () => {
                   isError ? 'bg-red-100/80 text-[#991B1B]' : 'bg-[#E9F6EE] text-[#123D32]'
                 }`}
               >
-                {isError ? 'Attention Required' : 'OgaLandLord Notice'}
+                {isError ? 'Attention Required' : 'Oga-Landlord Notice'}
               </span>
               <p className="text-sm font-semibold text-[#17211D] leading-relaxed break-words">
                 {activeMessage}

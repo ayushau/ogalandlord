@@ -10,6 +10,9 @@ import {
   Platform,
   Image,
   Linking,
+  Modal,
+  SafeAreaView,
+  StatusBar,
 } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { COLORS, FLAT_GLOSS, formatShortDate } from '../theme/colors';
@@ -46,7 +49,7 @@ export const BrandTopBar: React.FC<{
         </View>
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text style={styles.brandText} numberOfLines={1}>
-            OgaLandLord®
+            Oga-Landlord®
           </Text>
           <Text style={styles.welcomeSub} numberOfLines={1}>
             {userName ? `Hi, ${userName} · ${roleLabel}` : `${roleLabel} Portal`}
@@ -156,7 +159,10 @@ export const UnreadNotificationsModal: React.FC<{
               <View style={{ flex: 1 }}>
                 <Text style={styles.notifTitle}>{n.title || 'Platform Update'}</Text>
                 <Text style={styles.notifBody}>
-                  {n.body || n.message || ''}
+                  {String(n.body || n.message || '')
+                    .replace(/<br\s*\/?>/gi, '\n')
+                    .replace(/<[^>]+>/g, '')
+                    .trim()}
                 </Text>
                 <Text style={styles.notifMeta}>{formatShortDate(n.createdAtUtc)}</Text>
               </View>
@@ -293,44 +299,198 @@ export const ChatAttachmentsList: React.FC<{
   isMine: boolean;
   onOpenAttachment: (att: any) => void;
 }> = ({ attachments, isMine, onOpenAttachment }) => {
+  const [previewImg, setPreviewImg] = useState<{ uri: string; name: string; att: any } | null>(
+    null
+  );
+
   if (!Array.isArray(attachments) || attachments.length === 0) return null;
 
   return (
-    <View style={{ gap: 6, marginTop: 6 }}>
+    <View style={{ gap: 6, marginTop: 4 }}>
       {attachments.map((att, idx) => {
         const mime = String(att.contentType || '').toLowerCase();
         const name = String(att.fileName || 'Attachment');
+        const ext = name.includes('.') ? name.split('.').pop()!.toUpperCase().slice(0, 4) : 'FILE';
         const isPdf = mime.includes('pdf') || name.toLowerCase().endsWith('.pdf');
-        const directImg = !isPdf && (att.viewUrl || att.fileUrl);
+        const isImage =
+          !isPdf &&
+          (mime.startsWith('image/') ||
+            Boolean(att.isImage) ||
+            /\.(png|jpe?g|webp|gif|heic)$/i.test(name));
+        const imgUrl = isImage ? String(att.viewUrl || att.fileUrl || '') : '';
+
+        // WhatsApp-style full-bleed rounded photo card with tap-to-zoom lightbox
+        if (isImage && imgUrl.startsWith('http')) {
+          return (
+            <TouchableOpacity
+              key={att.id || att.objectKey || idx}
+              onPress={() => setPreviewImg({ uri: imgUrl, name, att })}
+              activeOpacity={0.9}
+              style={{
+                borderRadius: 10,
+                overflow: 'hidden',
+                backgroundColor: '#0B141A',
+                width: 230,
+                height: 190,
+                position: 'relative',
+              }}
+            >
+              <Image
+                source={{ uri: imgUrl }}
+                style={{ width: '100%', height: '100%' }}
+                resizeMode="cover"
+              />
+              <View
+                style={{
+                  position: 'absolute',
+                  bottom: 6,
+                  right: 6,
+                  backgroundColor: 'rgba(11, 20, 26, 0.65)',
+                  borderRadius: 999,
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                }}
+              >
+                <Feather name="maximize-2" size={11} color="#FFFFFF" />
+                <Text style={{ color: '#FFFFFF', fontSize: 10, fontWeight: '700' }}>Tap to view</Text>
+              </View>
+            </TouchableOpacity>
+          );
+        }
+
+        // WhatsApp-style document / PDF card inside bubble
+        const badgeColor = isPdf
+          ? '#E53935'
+          : ext === 'DOC' || ext === 'DOCX'
+            ? '#1E88E5'
+            : ext === 'XLS' || ext === 'XLSX'
+              ? '#2E7D32'
+              : '#54656F';
 
         return (
           <TouchableOpacity
             key={att.id || att.objectKey || idx}
             onPress={() => onOpenAttachment(att)}
-            style={[
-              styles.msgAttachmentCard,
-              isMine ? styles.msgAttachmentMine : styles.msgAttachmentTheirs,
-            ]}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 10,
+              padding: 10,
+              borderRadius: 10,
+              backgroundColor: isMine ? '#C7F2BF' : '#F2F5F7',
+              borderWidth: 1,
+              borderColor: isMine ? '#B2E6A8' : '#E3E8EC',
+              minWidth: 210,
+            }}
             activeOpacity={0.85}
           >
-            {directImg && String(directImg).startsWith('http') ? (
-              <Image source={{ uri: directImg }} style={styles.msgAttachmentImg} resizeMode="cover" />
-            ) : (
-              <View style={[styles.pdfBadge, { width: 34, height: 34 }]}>
-                <Text style={styles.pdfBadgeText}>{isPdf ? 'PDF' : 'IMG'}</Text>
-              </View>
-            )}
-            <View style={{ flex: 1 }}>
-              <Text style={styles.msgAttName} numberOfLines={1}>
+            <View
+              style={{
+                width: 38,
+                height: 44,
+                borderRadius: 7,
+                backgroundColor: badgeColor,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Text style={{ color: '#FFFFFF', fontSize: 10, fontWeight: '900', letterSpacing: 0.4 }}>
+                {isPdf ? 'PDF' : ext}
+              </Text>
+            </View>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text
+                style={{ fontSize: 13, fontWeight: '700', color: '#111B21' }}
+                numberOfLines={1}
+              >
                 {name}
               </Text>
-              <Text style={styles.msgAttAction}>
-                Tap to view {isPdf ? 'PDF document' : 'image'}
+              <Text style={{ fontSize: 11, color: '#54656F', marginTop: 2 }} numberOfLines={1}>
+                {isPdf ? 'PDF Document' : `${ext} File`} · Tap to open
               </Text>
+            </View>
+            <View
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: 16,
+                backgroundColor: isMine ? '#B2E6A8' : '#E3E8EC',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Feather name="download" size={15} color="#111B21" />
             </View>
           </TouchableOpacity>
         );
       })}
+
+      {/* Full-Screen WhatsApp Image Viewer Lightbox */}
+      <Modal
+        visible={Boolean(previewImg)}
+        transparent={false}
+        animationType="fade"
+        onRequestClose={() => setPreviewImg(null)}
+      >
+        <SafeAreaView style={{ flex: 1, backgroundColor: '#000000' }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              paddingHorizontal: 14,
+              paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 34) + 10 : 12,
+              paddingBottom: 12,
+              backgroundColor: 'rgba(11, 20, 26, 0.9)',
+            }}
+          >
+            <TouchableOpacity
+              onPress={() => setPreviewImg(null)}
+              style={{ padding: 6 }}
+              accessibilityLabel="Close image viewer"
+            >
+              <Feather name="arrow-left" size={22} color="#FFFFFF" />
+            </TouchableOpacity>
+            <Text
+              style={{ flex: 1, color: '#FFFFFF', fontSize: 14, fontWeight: '700', marginHorizontal: 10 }}
+              numberOfLines={1}
+            >
+              {previewImg?.name || 'Photo'}
+            </Text>
+            <TouchableOpacity
+              onPress={() => {
+                const target = previewImg?.att;
+                setPreviewImg(null);
+                if (target) onOpenAttachment(target);
+              }}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 999,
+                backgroundColor: '#00A884',
+              }}
+            >
+              <Feather name="external-link" size={14} color="#FFFFFF" />
+              <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '700' }}>Open</Text>
+            </TouchableOpacity>
+          </View>
+          <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+            {previewImg?.uri ? (
+              <Image
+                source={{ uri: previewImg.uri }}
+                style={{ width: '100%', height: '100%' }}
+                resizeMode="contain"
+              />
+            ) : null}
+          </View>
+        </SafeAreaView>
+      </Modal>
     </View>
   );
 };

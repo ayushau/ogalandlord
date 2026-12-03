@@ -4,12 +4,15 @@ import {
   Platform,
   SafeAreaView,
   ScrollView,
+  StatusBar,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import * as LocalAuthentication from 'expo-local-authentication';
 import { COLORS, FLAT_GLOSS, useResponsiveLayout } from '../theme/colors';
 import {
   ACCESS_TOKEN_KEY,
@@ -23,7 +26,7 @@ import {
   setRuntimeApiBase,
   setSessionContext,
 } from '../lib/api';
-import { setSecureItem } from '../lib/storage';
+import { getSecureItem, removeSecureItem, setSecureItem } from '../lib/storage';
 import { LANGUAGE_OPTIONS, usePreferences } from '../i18n/translations';
 import {
   AppIcon,
@@ -75,6 +78,17 @@ export const AuthScreen: React.FC<{
   const [mfaRequired, setMfaRequired] = useState(false);
   const [mfaCode, setMfaCode] = useState('');
 
+  // Fingerprint / Biometric Login State (opt-in after first login)
+  const BIOMETRIC_CREDS_KEY = 'ogl_biometric_login_creds_v1';
+  const [biometricAvailable, setBiometricAvailable] = useState(false);
+  const [enableBiometricOnLogin, setEnableBiometricOnLogin] = useState(true);
+  const [biometricSaved, setBiometricSaved] = useState<{
+    emailOrPhone: string;
+    password: string;
+    fullName?: string;
+  } | null>(null);
+  const [biometricBusy, setBiometricBusy] = useState(false);
+
   // Forgot / Reset Password State
   const [resetEmail, setResetEmail] = useState('');
   const [resetCode, setResetCode] = useState('');
@@ -102,6 +116,28 @@ export const AuthScreen: React.FC<{
       .catch(() => {
         setDemoEnabled(false);
       });
+
+    // Check device fingerprint/biometric availability and any previously saved credentials
+    (async () => {
+      try {
+        if (Platform.OS === 'web') return;
+        const hasHw = await LocalAuthentication.hasHardwareAsync();
+        const enrolled = hasHw ? await LocalAuthentication.isEnrolledAsync() : false;
+        setBiometricAvailable(Boolean(hasHw && enrolled));
+        if (hasHw && enrolled) {
+          const raw = await getSecureItem(BIOMETRIC_CREDS_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed?.emailOrPhone && parsed?.password) {
+              setBiometricSaved(parsed);
+              setEnableBiometricOnLogin(true);
+            }
+          }
+        }
+      } catch {
+        setBiometricAvailable(false);
+      }
+    })();
   }, []);
 
   const completeSessionLogin = async (authData: any) => {
@@ -124,7 +160,7 @@ export const AuthScreen: React.FC<{
           method: 'POST',
           body: {
             deviceIdentifier: `ogl-${platformName}-${user.id.slice(0, 8)}`,
-            deviceName: Platform.OS === 'ios' ? 'OgaLandLord iOS' : 'OgaLandLord Android',
+            deviceName: Platform.OS === 'ios' ? 'Oga-Landlord iOS' : 'Oga-Landlord Android',
             platform: platformName,
             appVersion: '2.0.0',
             pushToken: pushToken ?? undefined,
@@ -162,10 +198,25 @@ export const AuthScreen: React.FC<{
           mfaCode: mfaCode.trim() || undefined,
           pkceCodeChallenge: challenge,
           deviceIdentifier: `ogl-${platformName}-client`,
-          deviceName: Platform.OS === 'ios' ? 'OgaLandLord iOS' : 'OgaLandLord Android',
+          deviceName: Platform.OS === 'ios' ? 'Oga-Landlord iOS' : 'Oga-Landlord Android',
           platform: platformName,
         },
       });
+
+      if (biometricAvailable) {
+        if (enableBiometricOnLogin) {
+          const toSave = {
+            emailOrPhone: targetEmail,
+            password: targetPass,
+            fullName: authData?.user?.fullName || targetEmail,
+          };
+          await setSecureItem(BIOMETRIC_CREDS_KEY, JSON.stringify(toSave)).catch(() => {});
+          setBiometricSaved(toSave);
+        } else {
+          await removeSecureItem(BIOMETRIC_CREDS_KEY).catch(() => {});
+          setBiometricSaved(null);
+        }
+      }
 
       await completeSessionLogin(authData);
     } catch (err: any) {
@@ -181,6 +232,37 @@ export const AuthScreen: React.FC<{
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleBiometricSignIn = async () => {
+    if (!biometricSaved || biometricBusy || loading) return;
+    setError(null);
+    setInfo(null);
+    setBiometricBusy(true);
+    try {
+      const authRes = await LocalAuthentication.authenticateAsync({
+        promptMessage: 'Sign in to Oga-Landlord',
+        cancelLabel: 'Use Password',
+        fallbackLabel: 'Use Password',
+        disableDeviceFallback: false,
+      });
+      if (authRes.success) {
+        await handleSignIn(biometricSaved.emailOrPhone, biometricSaved.password);
+      } else if (authRes.error && authRes.error !== 'user_cancel' && authRes.error !== 'system_cancel') {
+        setError('Fingerprint verification did not succeed. You can sign in with your password.');
+      }
+    } catch {
+      setError('Unable to launch fingerprint authentication. Please sign in with your password.');
+    } finally {
+      setBiometricBusy(false);
+    }
+  };
+
+  const handleDisableBiometric = async () => {
+    await removeSecureItem(BIOMETRIC_CREDS_KEY).catch(() => {});
+    setBiometricSaved(null);
+    setEnableBiometricOnLogin(false);
+    setInfo('Fingerprint sign-in disabled on this device.');
   };
 
   const handleSendRegOtp = async () => {
@@ -270,6 +352,17 @@ export const AuthScreen: React.FC<{
           registrationToken,
         },
       });
+      if (biometricAvailable && enableBiometricOnLogin) {
+        const regEmailNorm = regEmail.trim().toLowerCase();
+        const toSave = {
+          emailOrPhone: regEmailNorm,
+          password: regPassword,
+          fullName: authData?.user?.fullName || regEmailNorm,
+        };
+        await setSecureItem(BIOMETRIC_CREDS_KEY, JSON.stringify(toSave)).catch(() => {});
+        setBiometricSaved(toSave);
+      }
+
       await completeSessionLogin(authData);
     } catch (err: any) {
       setError(err.message || 'Could not complete registration.');
@@ -375,7 +468,7 @@ export const AuthScreen: React.FC<{
                 <OgaHouseLogo size={38} />
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={[styles.brandName, { fontSize: fs(17) }]} numberOfLines={1}>
-                    OgaLandLord®
+                    Oga-Landlord®
                   </Text>
                   <Text style={[styles.brandTagline, { fontSize: fs(11) }]} numberOfLines={1}>
                     Trusted Property &amp; Tenancy App
@@ -534,11 +627,70 @@ export const AuthScreen: React.FC<{
                   </View>
                 ) : null}
 
+                {biometricAvailable ? (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      backgroundColor: '#F3F7F5',
+                      borderRadius: 12,
+                      paddingHorizontal: 12,
+                      paddingVertical: 8,
+                      borderWidth: 1,
+                      borderColor: COLORS.border,
+                    }}
+                  >
+                    <View style={{ flex: 1, paddingRight: 8 }}>
+                      <Text style={{ fontSize: fs(12.5), fontWeight: '700', color: COLORS.charcoal }}>
+                        Enable Fingerprint Sign-In
+                      </Text>
+                      <Text style={{ fontSize: fs(11), color: COLORS.slate }}>
+                        Use fingerprint on future logins (password still works anytime)
+                      </Text>
+                    </View>
+                    <Switch
+                      value={enableBiometricOnLogin}
+                      onValueChange={setEnableBiometricOnLogin}
+                      trackColor={{ false: '#CBD5D0', true: COLORS.emerald }}
+                    />
+                  </View>
+                ) : null}
+
                 <PrimaryButton
                   label={`${t('signInBtn')} →`}
                   loading={loading}
                   onPress={() => handleSignIn()}
                 />
+
+                {biometricAvailable && biometricSaved ? (
+                  <View
+                    style={{
+                      backgroundColor: '#ECFDF5',
+                      borderWidth: 1.5,
+                      borderColor: COLORS.emerald,
+                      borderRadius: 14,
+                      padding: 12,
+                      gap: 8,
+                    }}
+                  >
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <Text style={{ fontSize: fs(12), fontWeight: '800', color: COLORS.deepGreen }}>
+                        👆 Fingerprint Ready ({biometricSaved.emailOrPhone})
+                      </Text>
+                      <TouchableOpacity onPress={handleDisableBiometric}>
+                        <Text style={{ fontSize: fs(11.5), fontWeight: '700', color: COLORS.slate }}>
+                          Turn Off
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                    <SecondaryButton
+                      label={biometricBusy ? 'Verifying Fingerprint…' : '👆 Sign In with Fingerprint'}
+                      disabled={biometricBusy || loading}
+                      onPress={handleBiometricSignIn}
+                    />
+                  </View>
+                ) : null}
 
                 {/* Tenant Invite Helper Card */}
                 <TouchableOpacity
@@ -890,7 +1042,7 @@ const styles = StyleSheet.create({
   heroHeader: {
     backgroundColor: COLORS.forest,
     paddingHorizontal: 18,
-    paddingTop: Platform.OS === 'android' ? 16 : 12,
+    paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 34) + 14 : 12,
     paddingBottom: 18,
     gap: 14,
   },

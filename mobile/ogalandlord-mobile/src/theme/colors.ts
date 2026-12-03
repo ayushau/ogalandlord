@@ -1,7 +1,7 @@
 import { Platform, ViewStyle, useWindowDimensions } from 'react-native';
 
 /**
- * Official OgaLandLord Brand Palette — Concept A: Executive Gloss
+ * Official Oga-Landlord Brand Palette — Concept A: Executive Gloss
  * Preserves Brand.docx green identity with institutional SaaS precision.
  */
 export const COLORS = {
@@ -58,7 +58,7 @@ export interface MobileBrandColorTokens {
 
 /**
  * Synchronises the active Admin Brand & Design Theme into runtime mobile tokens.
- * Preserves OgaLandLord Executive Forest defaults when unchanged.
+ * Preserves Oga-Landlord Executive Forest defaults when unchanged.
  */
 export function applyMobileBrandColors(tokens: MobileBrandColorTokens): void {
   COLORS.forest = tokens.primaryColor;

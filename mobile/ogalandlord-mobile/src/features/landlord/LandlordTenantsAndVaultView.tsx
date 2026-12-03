@@ -110,6 +110,23 @@ export const LandlordTenantsAndVaultView: React.FC<{
   const [rnNotes, setRnNotes] = useState('');
   const [savingRenew, setSavingRenew] = useState(false);
 
+  // Edit Tenant Information & Resend Invitation Code State
+  const [editTenantTarget, setEditTenantTarget] = useState<{
+    tenantId: string;
+    tenancyId?: string | null;
+    portalConsentAccepted?: boolean;
+    propertyUnitLabel?: string;
+  } | null>(null);
+  const [etFullName, setEtFullName] = useState('');
+  const [etEmail, setEtEmail] = useState('');
+  const [etPhone, setEtPhone] = useState('');
+  const [etOccupation, setEtOccupation] = useState('');
+  const [etEmergencyName, setEtEmergencyName] = useState('');
+  const [etEmergencyPhone, setEtEmergencyPhone] = useState('');
+  const [etResendAfterSave, setEtResendAfterSave] = useState(false);
+  const [savingEditTenant, setSavingEditTenant] = useState(false);
+  const [resendingTenancyId, setResendingTenancyId] = useState<string | null>(null);
+
   // Eligible vacant enabled apartments ONLY (prevents double allocation of occupied units!)
   const eligibleUnits = useMemo(() => {
     const list: Array<{
@@ -375,6 +392,112 @@ export const LandlordTenantsAndVaultView: React.FC<{
     }
   };
 
+  const handleResendInvite = async (tenancyId: string, fallbackEmail?: string) => {
+    setResendingTenancyId(tenancyId);
+    setFeedback(null);
+    try {
+      const res = await mobileApiFetch<any>(`/tenancies/${tenancyId}/invitation/resend`, {
+        method: 'POST',
+        organisationId,
+        body: { reason: 'Resent from Landlord Mobile App' },
+      });
+      setFeedback({
+        type: 'ok',
+        text: `Invitation code (${res?.invitationCode || 'sent'}) resent to ${res?.tenantEmail || fallbackEmail || 'tenant'}.`,
+      });
+      if (overviewOpen && overviewData?.tenancy?.id === tenancyId) {
+        await openTenancyOverview(tenancyId);
+      }
+      await onRefreshPortfolio();
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err.message || 'Could not resend invitation code.' });
+    } finally {
+      setResendingTenancyId(null);
+    }
+  };
+
+  const openEditTenant = (input: {
+    tenantId: string;
+    tenancyId?: string | null;
+    fullName?: string;
+    email?: string;
+    phoneNumber?: string;
+    employerOrOccupation?: string | null;
+    emergencyContactName?: string | null;
+    emergencyContactPhone?: string | null;
+    portalConsentAccepted?: boolean;
+    propertyUnitLabel?: string;
+  }) => {
+    setFeedback(null);
+    setEditTenantTarget({
+      tenantId: input.tenantId,
+      tenancyId: input.tenancyId ?? null,
+      portalConsentAccepted: Boolean(input.portalConsentAccepted),
+      propertyUnitLabel: input.propertyUnitLabel,
+    });
+    setEtFullName(input.fullName || '');
+    setEtEmail(input.email || '');
+    setEtPhone(input.phoneNumber || '');
+    setEtOccupation(input.employerOrOccupation || '');
+    setEtEmergencyName(input.emergencyContactName || '');
+    setEtEmergencyPhone(input.emergencyContactPhone || '');
+    setEtResendAfterSave(false);
+  };
+
+  const handleSaveEditTenant = async () => {
+    if (!editTenantTarget) return;
+    if (!etFullName.trim() || !etEmail.trim() || !etPhone.trim()) {
+      setFeedback({ type: 'err', text: 'Full name, email, and phone number are required.' });
+      return;
+    }
+    setSavingEditTenant(true);
+    setFeedback(null);
+    try {
+      const updated = await mobileApiFetch<any>(`/tenants/${editTenantTarget.tenantId}`, {
+        method: 'PUT',
+        organisationId,
+        body: {
+          fullName: etFullName.trim(),
+          email: etEmail.trim().toLowerCase(),
+          phoneNumber: etPhone.trim(),
+          employerOrOccupation: etOccupation.trim() || null,
+          emergencyContactName: etEmergencyName.trim() || null,
+          emergencyContactPhone: etEmergencyPhone.trim() || null,
+        },
+      });
+
+      let msg = `Tenant information updated for ${updated?.fullName || etFullName.trim()}.`;
+
+      if (
+        etResendAfterSave &&
+        !editTenantTarget.portalConsentAccepted &&
+        editTenantTarget.tenancyId
+      ) {
+        const resendRes = await mobileApiFetch<any>(
+          `/tenancies/${editTenantTarget.tenancyId}/invitation/resend`,
+          {
+            method: 'POST',
+            organisationId,
+            body: { reason: 'Resent after updating tenant information on mobile' },
+          }
+        );
+        msg = `Tenant info updated and invitation code (${resendRes?.invitationCode || 'sent'}) resent to ${resendRes?.tenantEmail || etEmail.trim()}.`;
+      }
+
+      const ovId = overviewOpen ? overviewData?.tenancy?.id : null;
+      setEditTenantTarget(null);
+      setFeedback({ type: 'ok', text: msg });
+      if (ovId) {
+        await openTenancyOverview(ovId);
+      }
+      await onRefreshPortfolio();
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err.message || 'Could not update tenant information.' });
+    } finally {
+      setSavingEditTenant(false);
+    }
+  };
+
   const handleRegenerateInvite = async (tenancyId: string) => {
     try {
       const res = await mobileApiFetch<any>(`/tenancies/${tenancyId}/invitation/regenerate`, {
@@ -433,7 +556,7 @@ export const LandlordTenantsAndVaultView: React.FC<{
           newEndDateUtc: new Date(`${rnEndDate}T23:59:59Z`).toISOString(),
           newRentAmount: Number(rnRent) || 0,
           newServiceChargeAmount: Number(rnService) || 0,
-          notes: rnNotes.trim() || 'Renewed via OgaLandLord Mobile',
+          notes: rnNotes.trim() || 'Renewed via Oga-Landlord Mobile',
         },
       });
       setRenewTarget(null);
@@ -719,6 +842,134 @@ export const LandlordTenantsAndVaultView: React.FC<{
     );
   }
 
+  if (editTenantTarget) {
+    return (
+      <View style={{ gap: 12 }}>
+        <MobileSubScreenHeader
+          title="Edit Tenant Information"
+          subtitle={
+            editTenantTarget.propertyUnitLabel ||
+            'Update tenant contact details and optional emergency / occupation info'
+          }
+          backLabel={overviewOpen ? 'Back to Overview' : 'Back to Tenancies'}
+          onBack={() => setEditTenantTarget(null)}
+        />
+        {feedback ? (
+          <View
+            style={[
+              styles.feedbackBox,
+              feedback.type === 'ok' ? styles.feedbackOk : styles.feedbackErr,
+            ]}
+          >
+            <Text
+              style={{
+                flex: 1,
+                fontSize: fs(12.5),
+                fontWeight: '700',
+                color: feedback.type === 'ok' ? COLORS.deepGreen : '#9F2D2D',
+              }}
+            >
+              {feedback.type === 'ok' ? '✓ ' : '⚠ '}
+              {feedback.text}
+            </Text>
+          </View>
+        ) : null}
+        <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+          <FormField
+            label="Full Name *"
+            value={etFullName}
+            onChangeText={setEtFullName}
+            placeholder="e.g. Chinedu Okafor"
+          />
+          <FormField
+            label="Email Address *"
+            value={etEmail}
+            onChangeText={setEtEmail}
+            keyboardType="email-address"
+            autoCapitalize="none"
+            placeholder="tenant@example.com"
+          />
+          <FormField
+            label="Phone Number *"
+            value={etPhone}
+            onChangeText={setEtPhone}
+            keyboardType="phone-pad"
+            placeholder="+2348012345678"
+          />
+          <FormField
+            label="Occupation / Employer (Optional)"
+            value={etOccupation}
+            onChangeText={setEtOccupation}
+            placeholder="e.g. Engineer, Acme Nigeria Ltd"
+          />
+          <FormField
+            label="Emergency Contact Name (Optional)"
+            value={etEmergencyName}
+            onChangeText={setEtEmergencyName}
+            placeholder="e.g. Ada Okafor"
+          />
+          <FormField
+            label="Emergency Contact Phone (Optional)"
+            value={etEmergencyPhone}
+            onChangeText={setEtEmergencyPhone}
+            keyboardType="phone-pad"
+            placeholder="+2348098765432"
+          />
+
+          {!editTenantTarget.portalConsentAccepted && editTenantTarget.tenancyId ? (
+            <View
+              style={[
+                styles.headerBetween,
+                {
+                  backgroundColor: '#FFFBEB',
+                  borderColor: '#FDE68A',
+                  borderWidth: 1,
+                  borderRadius: 12,
+                  padding: 12,
+                },
+              ]}
+            >
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: fs(12.5), fontWeight: '800', color: '#92400E' }}>
+                  Resend Invitation Code After Saving
+                </Text>
+                <Text style={{ fontSize: fs(11.5), color: '#78350F', marginTop: 2 }}>
+                  Tenancy is not yet linked. Email the code to{' '}
+                  {etEmail.trim() || 'the updated email'}.
+                </Text>
+              </View>
+              <Switch
+                value={etResendAfterSave}
+                onValueChange={setEtResendAfterSave}
+                trackColor={{ false: '#CBD5D0', true: COLORS.emerald }}
+              />
+            </View>
+          ) : null}
+
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <SecondaryButton
+              label="Cancel"
+              onPress={() => setEditTenantTarget(null)}
+              disabled={savingEditTenant}
+              style={{ flex: 1 }}
+            />
+            <PrimaryButton
+              icon="check"
+              label={
+                etResendAfterSave && !editTenantTarget.portalConsentAccepted
+                  ? 'Save & Resend Code'
+                  : 'Save Changes'
+              }
+              loading={savingEditTenant}
+              onPress={handleSaveEditTenant}
+              style={{ flex: 1.5 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
   if (overviewOpen) {
     return (
       <View style={{ gap: 12 }}>
@@ -751,6 +1002,51 @@ export const LandlordTenantsAndVaultView: React.FC<{
                 {formatNaira(overviewData.tenancy?.rentAmount)} · Service:{' '}
                 {formatNaira(overviewData.tenancy?.serviceChargeAmount)}
               </Text>
+              {overviewData.tenant?.employerOrOccupation ? (
+                <Text style={{ fontSize: fs(11.5), color: COLORS.slate, marginTop: 2 }}>
+                  Occupation: {overviewData.tenant.employerOrOccupation}
+                </Text>
+              ) : null}
+              {overviewData.tenant?.emergencyContactName ? (
+                <Text style={{ fontSize: fs(11.5), color: COLORS.slate, marginTop: 2 }}>
+                  Emergency Contact: {overviewData.tenant.emergencyContactName}
+                  {overviewData.tenant.emergencyContactPhone
+                    ? ` (${overviewData.tenant.emergencyContactPhone})`
+                    : ''}
+                </Text>
+              ) : null}
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+                <SecondaryButton
+                  icon="edit"
+                  label="Edit Tenant Info"
+                  onPress={() =>
+                    openEditTenant({
+                      tenantId: overviewData.tenant?.id,
+                      tenancyId: overviewData.tenancy?.id,
+                      fullName: overviewData.tenant?.fullName,
+                      email: overviewData.tenant?.email,
+                      phoneNumber: overviewData.tenant?.phoneNumber,
+                      employerOrOccupation: overviewData.tenant?.employerOrOccupation,
+                      emergencyContactName: overviewData.tenant?.emergencyContactName,
+                      emergencyContactPhone: overviewData.tenant?.emergencyContactPhone,
+                      portalConsentAccepted: overviewData.tenant?.portalConsentAccepted,
+                      propertyUnitLabel: `${overviewData.propertyAndApartment?.propertyName} — ${overviewData.propertyAndApartment?.unitNumber}`,
+                    })
+                  }
+                  style={{ flex: 1 }}
+                />
+                {!overviewData.tenant?.portalConsentAccepted && overviewData.tenancy?.id ? (
+                  <PrimaryButton
+                    icon="send"
+                    label="Resend Code"
+                    loading={resendingTenancyId === overviewData.tenancy.id}
+                    onPress={() =>
+                      handleResendInvite(overviewData.tenancy.id, overviewData.tenant?.email)
+                    }
+                    style={{ flex: 1 }}
+                  />
+                ) : null}
+              </View>
             </View>
 
             <Text style={styles.microLabel}>SIGNED TENANCY AGREEMENT</Text>
@@ -998,10 +1294,11 @@ export const LandlordTenantsAndVaultView: React.FC<{
         />
       </View>
 
-      {/* Structured Wrapping Segmented Sub-Tab Navigation */}
+      {/* Structured 2x2 Fixed-Width Segmented Sub-Tab Navigation */}
       <SegmentedTabBar
         activeKey={subTab}
         onSelect={(next) => setSubTab(next)}
+        columns={2}
         items={[
           { key: 'ongoing', label: 'Ongoing', count: ongoingTenancies.length },
           { key: 'tenants', label: 'Tenants', count: registeredTenants.length },
@@ -1092,6 +1389,36 @@ export const LandlordTenantsAndVaultView: React.FC<{
                   label="Tenancy Overview & Document Vault"
                   onPress={() => openTenancyOverview(t.id)}
                 />
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <SecondaryButton
+                    icon="edit"
+                    label="Edit Tenant"
+                    onPress={() =>
+                      openEditTenant({
+                        tenantId: t.tenantId,
+                        tenancyId: t.id,
+                        fullName: t.tenantName,
+                        email: t.tenantEmail,
+                        phoneNumber: t.tenantPhone,
+                        employerOrOccupation: t.tenantEmployerOrOccupation,
+                        emergencyContactName: t.tenantEmergencyContactName,
+                        emergencyContactPhone: t.tenantEmergencyContactPhone,
+                        portalConsentAccepted: t.portalConsentAccepted,
+                        propertyUnitLabel: `${t.propertyName} — ${t.unitNumber}`,
+                      })
+                    }
+                    style={{ flex: 1 }}
+                  />
+                  {!t.portalConsentAccepted ? (
+                    <PrimaryButton
+                      icon="send"
+                      label="Resend Code"
+                      loading={resendingTenancyId === t.id}
+                      onPress={() => handleResendInvite(t.id, t.tenantEmail)}
+                      style={{ flex: 1 }}
+                    />
+                  ) : null}
+                </View>
                 {t.isOngoing || t.portalConsentAccepted ? (
                   <View style={{ flexDirection: 'row', gap: 8 }}>
                     {t.isOngoing ? (
@@ -1157,6 +1484,38 @@ export const LandlordTenantsAndVaultView: React.FC<{
                   <Text style={{ color: COLORS.emerald, fontWeight: '800' }}>Open ›</Text>
                 </TouchableOpacity>
               ) : null}
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
+                <SecondaryButton
+                  icon="edit"
+                  label="Edit Tenant"
+                  onPress={() =>
+                    openEditTenant({
+                      tenantId: tn.id,
+                      tenancyId: tn.currentTenancy?.tenancyId ?? null,
+                      fullName: tn.fullName,
+                      email: tn.email,
+                      phoneNumber: tn.phoneNumber,
+                      employerOrOccupation: tn.employerOrOccupation,
+                      emergencyContactName: tn.emergencyContactName,
+                      emergencyContactPhone: tn.emergencyContactPhone,
+                      portalConsentAccepted: tn.portalConsentAccepted,
+                      propertyUnitLabel: tn.currentTenancy
+                        ? `${tn.currentTenancy.propertyName} — ${tn.currentTenancy.unitNumber}`
+                        : undefined,
+                    })
+                  }
+                  style={{ flex: 1 }}
+                />
+                {!tn.portalConsentAccepted && tn.currentTenancy?.tenancyId ? (
+                  <PrimaryButton
+                    icon="send"
+                    label="Resend Code"
+                    loading={resendingTenancyId === tn.currentTenancy.tenancyId}
+                    onPress={() => handleResendInvite(tn.currentTenancy.tenancyId, tn.email)}
+                    style={{ flex: 1 }}
+                  />
+                ) : null}
+              </View>
             </View>
           ))
         )
@@ -1182,6 +1541,36 @@ export const LandlordTenantsAndVaultView: React.FC<{
                 <Text style={{ fontSize: fs(16), fontWeight: '900', color: COLORS.forest }}>
                   {t.invitationCode || (t.invitationDeactivated ? 'DEACTIVATED' : 'SENT VIA EMAIL')}
                 </Text>
+              </View>
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                {!t.portalConsentAccepted ? (
+                  <PrimaryButton
+                    icon="send"
+                    label="Resend Code"
+                    loading={resendingTenancyId === t.id}
+                    onPress={() => handleResendInvite(t.id, t.tenantEmail)}
+                    style={{ flex: 1 }}
+                  />
+                ) : null}
+                <SecondaryButton
+                  icon="edit"
+                  label="Edit Tenant"
+                  onPress={() =>
+                    openEditTenant({
+                      tenantId: t.tenantId,
+                      tenancyId: t.id,
+                      fullName: t.tenantName,
+                      email: t.tenantEmail,
+                      phoneNumber: t.tenantPhone,
+                      employerOrOccupation: t.tenantEmployerOrOccupation,
+                      emergencyContactName: t.tenantEmergencyContactName,
+                      emergencyContactPhone: t.tenantEmergencyContactPhone,
+                      portalConsentAccepted: t.portalConsentAccepted,
+                      propertyUnitLabel: `${t.propertyName} — ${t.unitNumber}`,
+                    })
+                  }
+                  style={{ flex: 1 }}
+                />
               </View>
               <View style={{ flexDirection: 'row', gap: 8 }}>
                 <SecondaryButton

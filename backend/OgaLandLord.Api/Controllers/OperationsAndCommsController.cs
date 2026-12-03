@@ -2273,35 +2273,131 @@ public class OperationsAndCommsController : ControllerBase
         conv.LastMessageAtUtc = DateTime.UtcNow;
         await _db.SaveChangesAsync(ct);
 
+        string notifTitle = $"New Message in '{conv.Subject}'";
+        if (notifTitle.Length > 160) notifTitle = notifTitle[..157] + "...";
         string notifPreview = !string.IsNullOrWhiteSpace(msg.Body)
             ? $"{senderName}: {msg.Body}"
             : $"{senderName} shared {msg.Attachments.Count} file(s)";
+        if (notifPreview.Length > 1000) notifPreview = notifPreview[..997] + "...";
 
         var recipientMembers = await _db.ConversationMembers.AsNoTracking()
             .Where(m => m.ConversationId == id && m.UserId != uid && !m.IsBlocked && !m.IsMuted)
             .Select(m => new { m.UserId, m.DisplayRole })
             .ToListAsync(ct);
-        foreach (var rec in recipientMembers)
-        {
-            bool isRecipientTenant = rec.DisplayRole == "Tenant" || rec.DisplayRole == "Resident";
-            string targetRoute = isRecipientTenant
-                ? (conv.ConversationType == ConversationType.GroupChatroom ? "/tenant?tab=chat-room" : "/tenant?tab=messages")
-                : "/landlord";
-            await UpsertUnreadChatNotificationAsync(
-                rec.UserId,
-                conv.OrganisationId,
-                id,
-                msg.Id,
-                $"New Message in '{conv.Subject}'",
-                notifPreview,
-                "You have a new message on OgaLandLord.",
-                targetRoute,
-                ct);
-        }
 
         var mappedPayload = await MapMessageWithSignedAttachmentsAsync(msg, ct);
-        await _realtime.BroadcastConversationMessageAsync(id, mappedPayload, ct);
-        await _realtime.BroadcastTypingStatusAsync(id, uid, senderName, false, ct);
+
+        // Broadcast realtime & queue unread notifications in background so SendMessage returns immediately (<50ms)
+        try
+        {
+            await _realtime.BroadcastConversationMessageAsync(id, mappedPayload, ct);
+            await _realtime.BroadcastTypingStatusAsync(id, uid, senderName, false, ct);
+        }
+        catch { }
+
+        var scopeFactory = HttpContext?.RequestServices.GetService<IServiceScopeFactory>();
+        if (scopeFactory is not null && recipientMembers.Count > 0)
+        {
+            var orgIdSnap = conv.OrganisationId;
+            var convTypeSnap = conv.ConversationType;
+            var msgIdSnap = msg.Id;
+            var recipientsSnap = recipientMembers.Select(r => (r.UserId, r.DisplayRole)).ToList();
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var bgCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                    using var scope = scopeFactory.CreateScope();
+                    var bgDb = scope.ServiceProvider.GetRequiredService<IAppDbContext>();
+                    var bgNotif = scope.ServiceProvider.GetRequiredService<INotificationService>();
+                    var bgRealtime = scope.ServiceProvider.GetRequiredService<IRealtimeMessenger>();
+
+                    foreach (var (recUserId, recRole) in recipientsSnap)
+                    {
+                        try
+                        {
+                            bool isRecipientTenant = recRole == "Tenant" || recRole == "Resident";
+                            string targetRoute = isRecipientTenant
+                                ? (convTypeSnap == ConversationType.GroupChatroom ? "/tenant?tab=chat-room" : "/tenant?tab=messages")
+                                : "/landlord";
+                            string convKeyPrefix = $"chat-conv:{id}:";
+                            string newDedupKey = $"{convKeyPrefix}{msgIdSnap}";
+
+                            var existingUnread = await bgDb.Notifications
+                                .Where(n => n.UserId == recUserId &&
+                                            !n.IsRead &&
+                                            n.EventType == "NewMessage" &&
+                                            n.DeduplicationKey != null &&
+                                            n.DeduplicationKey.StartsWith(convKeyPrefix))
+                                .OrderByDescending(n => n.CreatedAtUtc)
+                                .FirstOrDefaultAsync(bgCts.Token);
+
+                            if (existingUnread is not null)
+                            {
+                                existingUnread.Title = notifTitle;
+                                existingUnread.Body = notifPreview;
+                                existingUnread.SafePushPreviewText = "You have a new message on OgaLandLord.";
+                                existingUnread.ActionRoute = targetRoute;
+                                existingUnread.DeduplicationKey = newDedupKey;
+                                existingUnread.CreatedAtUtc = DateTime.UtcNow;
+                                await bgDb.SaveChangesAsync(bgCts.Token);
+                                await bgRealtime.SendUserNotificationAsync(recUserId, new
+                                {
+                                    existingUnread.Id,
+                                    existingUnread.EventType,
+                                    existingUnread.Title,
+                                    existingUnread.SafePushPreviewText,
+                                    existingUnread.ActionRoute,
+                                    existingUnread.CreatedAtUtc
+                                }, bgCts.Token);
+                            }
+                            else
+                            {
+                                await bgNotif.NotifyUserAsync(
+                                    recUserId,
+                                    orgIdSnap,
+                                    "NewMessage",
+                                    notifTitle,
+                                    notifPreview,
+                                    "You have a new message on OgaLandLord.",
+                                    targetRoute,
+                                    deduplicationKey: newDedupKey,
+                                    sendEmail: false,
+                                    ct: bgCts.Token);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            });
+        }
+        else
+        {
+            // Unit-test fallback when HttpContext/IServiceScopeFactory is null
+            foreach (var rec in recipientMembers)
+            {
+                bool isRecipientTenant = rec.DisplayRole == "Tenant" || rec.DisplayRole == "Resident";
+                string targetRoute = isRecipientTenant
+                    ? (conv.ConversationType == ConversationType.GroupChatroom ? "/tenant?tab=chat-room" : "/tenant?tab=messages")
+                    : "/landlord";
+                try
+                {
+                    await UpsertUnreadChatNotificationAsync(
+                        rec.UserId,
+                        conv.OrganisationId,
+                        id,
+                        msg.Id,
+                        notifTitle,
+                        notifPreview,
+                        "You have a new message on OgaLandLord.",
+                        targetRoute,
+                        ct);
+                }
+                catch { }
+            }
+        }
 
         return Ok(new ApiEnvelope<object>(true, mappedPayload));
     }

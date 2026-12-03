@@ -564,7 +564,7 @@ export const LandlordPropertiesView: React.FC<{
       });
       setFeedback({
         type: 'ok',
-        text: `"${unit.unitNumber}" published to the OgaLandLord Verified Marketplace.`,
+        text: `"${unit.unitNumber}" published to the Oga-Landlord Verified Marketplace.`,
       });
     } catch (err: any) {
       setFeedback({

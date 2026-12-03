@@ -38,7 +38,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
         ? 'currentColor'
         : brand.textPrimaryColor || '#17211D';
 
-  const brandName = brand.brandName || 'OgaLandLord';
+  const brandName = brand.brandName || 'Oga-Landlord';
   const useCustomLogo = brand.logoMode === 'custom' && Boolean(brand.customLogoUrl);
 
   const iconEl = useCustomLogo ? (
@@ -60,7 +60,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
       aria-hidden="true"
       className="shrink-0"
     >
-      {/* Uniform OgaLandLord geometric house silhouette with upward-growth roof peak */}
+      {/* Uniform Oga-Landlord geometric house silhouette with upward-growth roof peak */}
       <path
         d="M5 19.5L20 6.5L35 19.5"
         stroke={roofPrimary}

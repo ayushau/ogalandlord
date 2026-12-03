@@ -1,8 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
+  Easing,
   Image,
+  Linking,
   Modal,
+  PermissionsAndroid,
   Platform,
   ScrollView,
   StyleSheet,
@@ -117,7 +121,7 @@ export const AppIcon: React.FC<{
 };
 
 /**
- * Official Uniform OgaLandLord Geometric Brand Mark
+ * Official Uniform Oga-Landlord Geometric Brand Mark
  * Mirrors frontend/shared-ui/BrandLogo.tsx across Web, Admin, and Mobile,
  * or renders the Admin-configured custom logo when enabled.
  */
@@ -383,11 +387,13 @@ export const SegmentedTabBar = <T extends string = string>({
   activeKey,
   onSelect,
   variant = 'container',
+  columns,
 }: {
   items: SegmentedTabItem<T>[];
   activeKey: T;
   onSelect: (key: T) => void;
   variant?: 'container' | 'chips';
+  columns?: number;
 }) => {
   const { fs } = usePreferences();
   const { isUltraNarrow } = useResponsiveLayout();
@@ -426,6 +432,81 @@ export const SegmentedTabBar = <T extends string = string>({
             </TouchableOpacity>
           );
         })}
+      </View>
+    );
+  }
+
+  const gridCols = columns ?? (items.length === 4 ? 2 : undefined);
+
+  if (gridCols && gridCols > 0) {
+    const rows: SegmentedTabItem<T>[][] = [];
+    for (let i = 0; i < items.length; i += gridCols) {
+      rows.push(items.slice(i, i + gridCols));
+    }
+    return (
+      <View style={[styles.segmentedOuter, { flexDirection: 'column', flexWrap: 'nowrap', gap: 6 }]}>
+        {rows.map((row, rowIdx) => (
+          <View key={rowIdx} style={{ flexDirection: 'row', gap: 6 }}>
+            {row.map((item) => {
+              const active = item.key === activeKey;
+              const countColor = active
+                ? COLORS.white
+                : item.tone === 'danger'
+                  ? COLORS.error
+                  : COLORS.slate;
+              return (
+                <TouchableOpacity
+                  key={item.key}
+                  accessible
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => onSelect(item.key)}
+                  activeOpacity={0.85}
+                  style={[
+                    styles.segmentedCell,
+                    { flex: 1, flexGrow: 1, flexBasis: 0, backgroundColor: '#F6F8F7' },
+                    active && styles.segmentedCellActive,
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.segmentedCellLabel,
+                      { fontSize: fs(12) },
+                      item.tone === 'danger' && !active && { color: COLORS.error },
+                      active && { color: COLORS.white, fontWeight: '700' },
+                    ]}
+                  >
+                    {item.label}
+                  </Text>
+                  {item.count !== undefined ? (
+                    <View
+                      style={[
+                        styles.segmentedCountBadge,
+                        active ? styles.segmentedCountBadgeActive : null,
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: fs(10.5),
+                          fontWeight: '700',
+                          color: countColor,
+                        }}
+                      >
+                        {item.count}
+                      </Text>
+                    </View>
+                  ) : null}
+                </TouchableOpacity>
+              );
+            })}
+            {row.length < gridCols
+              ? Array.from({ length: gridCols - row.length }).map((_, padIdx) => (
+                  <View key={`pad-${padIdx}`} style={{ flex: 1 }} />
+                ))
+              : null}
+          </View>
+        ))}
       </View>
     );
   }
@@ -604,12 +685,14 @@ export const ReadAloudButton: React.FC<{
 }> = ({ speechText, lightOnDark = false }) => {
   const { fs, t } = usePreferences();
   const [speaking, setSpeaking] = useState(false);
+  const speakingRef = useRef(false);
+  speakingRef.current = speaking;
 
   useEffect(() => {
     return () => {
-      if (speaking) stopSpeakingAloud();
+      if (speakingRef.current) stopSpeakingAloud();
     };
-  }, [speaking]);
+  }, []);
 
   const handlePress = async () => {
     if (speaking) {
@@ -724,39 +807,158 @@ export const VoiceAssistantModal: React.FC<{
   const [listening, setListening] = useState(false);
   const [transcript, setTranscript] = useState('');
   const [voiceNote, setVoiceNote] = useState<string | null>(null);
+  const [micPermStatus, setMicPermStatus] = useState<'unknown' | 'granted' | 'denied' | 'blocked'>('unknown');
   const [sessionRef, setSessionRef] = useState<{ stop: () => void } | null>(null);
+  const inputRef = useRef<TextInput | null>(null);
+
+  // Animated 5-bar speaking equalizer + pulsing halo ring
+  const pulseAnim = useRef(new Animated.Value(1)).current;
+  const barAnims = useRef([
+    new Animated.Value(0.35),
+    new Animated.Value(0.7),
+    new Animated.Value(1.0),
+    new Animated.Value(0.6),
+    new Animated.Value(0.4),
+  ]).current;
 
   useEffect(() => {
-    if (!visible && sessionRef) {
-      sessionRef.stop();
+    if (!visible) {
+      if (sessionRef) sessionRef.stop();
       setListening(false);
+      return;
+    }
+    // Check current Android microphone permission status when modal opens
+    if (Platform.OS === 'android') {
+      PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO)
+        .then((has) => setMicPermStatus(has ? 'granted' : 'denied'))
+        .catch(() => {});
+    } else {
+      setMicPermStatus('granted');
     }
   }, [visible, sessionRef]);
 
-  const handleToggleMic = () => {
-    if (listening && sessionRef) {
-      sessionRef.stop();
+  useEffect(() => {
+    if (!listening) {
+      pulseAnim.setValue(1);
+      barAnims.forEach((b, i) => b.setValue([0.35, 0.7, 1.0, 0.6, 0.4][i]));
+      return;
+    }
+
+    const pulseLoop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulseAnim, {
+          toValue: 1.22,
+          duration: 600,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(pulseAnim, {
+          toValue: 1,
+          duration: 600,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ])
+    );
+
+    const barLoops = barAnims.map((anim, idx) =>
+      Animated.loop(
+        Animated.sequence([
+          Animated.delay(idx * 90),
+          Animated.timing(anim, {
+            toValue: 1,
+            duration: 280 + idx * 45,
+            easing: Easing.inOut(Easing.ease),
+            useNativeDriver: true,
+          }),
+          Animated.timing(anim, {
+            toValue: 0.25,
+            duration: 280 + idx * 45,
+            easing: Easing.inOut(Easing.ease),
+            useNativeDriver: true,
+          }),
+        ])
+      )
+    );
+
+    pulseLoop.start();
+    barLoops.forEach((l) => l.start());
+    return () => {
+      pulseLoop.stop();
+      barLoops.forEach((l) => l.stop());
+    };
+  }, [listening, pulseAnim, barAnims]);
+
+  const requestAndroidMicPermission = async (): Promise<boolean> => {
+    if (Platform.OS !== 'android') return true;
+    try {
+      const already = await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
+      if (already) {
+        setMicPermStatus('granted');
+        return true;
+      }
+      const res = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO, {
+        title: 'Microphone Permission',
+        message: 'Oga-Landlord needs microphone access so you can speak your property or tenant requests.',
+        buttonPositive: 'Allow',
+        buttonNegative: 'Deny',
+      });
+      if (res === PermissionsAndroid.RESULTS.GRANTED) {
+        setMicPermStatus('granted');
+        setVoiceNote(null);
+        return true;
+      }
+      if (res === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN) {
+        setMicPermStatus('blocked');
+        setVoiceNote('Microphone permission was permanently denied. Tap "Open Settings" below to enable Microphone for OgaLandLord.');
+        return false;
+      }
+      setMicPermStatus('denied');
+      setVoiceNote('Microphone permission is required to speak. Tap "Allow Microphone" below to grant access.');
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleToggleMic = async () => {
+    if (listening) {
+      if (sessionRef) sessionRef.stop();
       setListening(false);
       return;
     }
     setVoiceNote(null);
-    const session = startSpeechRecognitionCapture({
-      onTranscript: (txt) => setTranscript(txt),
-      onError: (msg) => {
-        setListening(false);
-        setVoiceNote(msg);
-      },
-      onEnd: () => setListening(false),
-    });
-    if (session) {
-      setSessionRef(session);
-      setListening(true);
+
+    const granted = await requestAndroidMicPermission();
+    if (!granted) return;
+
+    if (isLiveSpeechRecognitionSupported()) {
+      const session = startSpeechRecognitionCapture({
+        onTranscript: (txt) => setTranscript(txt),
+        onError: (msg) => {
+          setListening(false);
+          setVoiceNote(msg);
+        },
+        onEnd: () => setListening(false),
+      });
+      if (session) {
+        setSessionRef(session);
+        setListening(true);
+      }
+      return;
     }
+
+    // Native Android/iOS: activate animated listening UI & focus keyboard dictation input
+    setListening(true);
+    setVoiceNote('Microphone active — tap the microphone icon on your keyboard to dictate, or tap any spoken request below.');
+    setTimeout(() => inputRef.current?.focus(), 120);
   };
 
   const submitNow = (val: string) => {
     const trimmed = val.trim();
     if (!trimmed) return;
+    if (sessionRef) sessionRef.stop();
+    setListening(false);
     setTranscript('');
     onClose();
     onSubmitUtterance(trimmed);
@@ -768,26 +970,112 @@ export const VoiceAssistantModal: React.FC<{
     <View style={{ gap: 12 }}>
       <MobileSubScreenHeader
         title={`Voice Helper (${roleLabel})`}
-        subtitle="Optional voice guidance — speak or tap a common request"
+        subtitle="Speak your request or tap a common action below"
         onBack={onClose}
       />
-      <View style={{ padding: 14, gap: 10, ...FLAT_GLOSS.card }}>
-        <View style={styles.voicePermissionBox}>
-          <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8 }}>
-            <View style={{ marginTop: 2 }}>
-              <AppIcon name="lock" size={14} color={COLORS.forest} />
-            </View>
-            <Text style={[styles.voicePermissionText, { fontSize: fs(12), flex: 1 }]}>
-              <Text style={{ fontWeight: '700' }}>Microphone Privacy:</Text> OgaLandLord only listens when you tap Start Speaking. You can also type or tap any common request below.
-            </Text>
-          </View>
-          {isLiveSpeechRecognitionSupported() ? (
-            <PrimaryButton
-              icon={listening ? 'square' : 'mic'}
-              label={listening ? 'Listening… Tap to Stop' : 'Start Speaking Now'}
-              onPress={handleToggleMic}
-              style={{ marginTop: 10 }}
+      <View style={{ padding: 14, gap: 12, ...FLAT_GLOSS.card }}>
+        {/* Interactive Speaking Circle & Animated Equalizer Waveform */}
+        <View
+          style={{
+            alignItems: 'center',
+            paddingVertical: 14,
+            paddingHorizontal: 12,
+            borderRadius: 14,
+            backgroundColor: listening ? '#EAF7F0' : '#F6F9F7',
+            borderWidth: 1,
+            borderColor: listening ? '#9BDCC0' : '#E0EAE4',
+            gap: 10,
+          }}
+        >
+          <TouchableOpacity
+            onPress={handleToggleMic}
+            activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityLabel={listening ? 'Stop listening' : 'Tap microphone to speak'}
+            style={{ alignItems: 'center', justifyContent: 'center', width: 88, height: 88 }}
+          >
+            <Animated.View
+              style={{
+                position: 'absolute',
+                width: 82,
+                height: 82,
+                borderRadius: 41,
+                backgroundColor: listening ? 'rgba(22, 132, 91, 0.22)' : 'rgba(18, 61, 50, 0.08)',
+                transform: [{ scale: pulseAnim }],
+              }}
             />
+            <View
+              style={{
+                width: 62,
+                height: 62,
+                borderRadius: 31,
+                backgroundColor: listening ? COLORS.emerald : COLORS.forest,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <AppIcon name={listening ? 'square' : 'mic'} size={26} color={COLORS.white} />
+            </View>
+          </TouchableOpacity>
+
+          {/* Animated Speaking Equalizer Bars */}
+          {listening ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, height: 28 }}>
+              {barAnims.map((bar, idx) => (
+                <Animated.View
+                  key={idx}
+                  style={{
+                    width: 5,
+                    height: 26,
+                    borderRadius: 3,
+                    backgroundColor: COLORS.emerald,
+                    transform: [{ scaleY: bar }],
+                  }}
+                />
+              ))}
+            </View>
+          ) : null}
+
+          <Text style={{ fontSize: fs(13), fontWeight: '800', color: COLORS.forest, textAlign: 'center' }}>
+            {listening ? 'Listening… Tap to Stop' : 'Tap Microphone to Speak'}
+          </Text>
+          <Text style={{ fontSize: fs(11.5), color: COLORS.mutedText, textAlign: 'center' }}>
+            {micPermStatus === 'denied' || micPermStatus === 'blocked'
+              ? 'Microphone access is currently turned off for OgaLandLord.'
+              : 'Oga-Landlord only listens when you tap the microphone.'}
+          </Text>
+
+          {micPermStatus === 'denied' || micPermStatus === 'blocked' ? (
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
+              <TouchableOpacity
+                onPress={requestAndroidMicPermission}
+                style={{
+                  backgroundColor: COLORS.emerald,
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                }}
+              >
+                <Text style={{ color: '#FFFFFF', fontSize: fs(12), fontWeight: '800' }}>
+                  Allow Microphone
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => Linking.openSettings().catch(() => {})}
+                style={{
+                  backgroundColor: '#FFFFFF',
+                  borderWidth: 1,
+                  borderColor: '#CDD6D1',
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                }}
+              >
+                <Text style={{ color: COLORS.forest, fontSize: fs(12), fontWeight: '700' }}>
+                  Open Settings
+                </Text>
+              </TouchableOpacity>
+            </View>
           ) : null}
         </View>
 
@@ -799,6 +1087,7 @@ export const VoiceAssistantModal: React.FC<{
 
         <View style={{ gap: 8 }}>
           <TextInput
+            ref={inputRef}
             value={transcript}
             onChangeText={setTranscript}
             returnKeyType="send"
@@ -816,7 +1105,7 @@ export const VoiceAssistantModal: React.FC<{
                 submitNow(transcript);
               }
             }}
-            placeholder="Or type your request here in plain language…"
+            placeholder="Speak with keyboard mic or type your request…"
             placeholderTextColor={COLORS.mutedText}
             style={[styles.inputBox, { fontSize: fs(13.5) }]}
           />

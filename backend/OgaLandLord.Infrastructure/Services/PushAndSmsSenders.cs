@@ -214,7 +214,7 @@ public sealed class TermiiSmsSender : ISmsSender
         {
             api_key = apiKey,
             to,
-            from = _config["Notifications:Termii:SenderId"] ?? "OgaLandLord",
+            from = _config["Notifications:Termii:SenderId"] ?? "Oga-Landlord",
             sms = message.Length > 459 ? message[..456] + "..." : message,
             type = "plain",
             channel = _config["Notifications:Termii:Channel"] ?? "generic",

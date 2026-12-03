@@ -1050,7 +1050,7 @@ public class HouseHuntingDiscoveryService
                 "NewPropertyMatch",
                 $"{savedMatches} New AI-Evaluated Property Match(es)",
                 $"Your daily discovery for '{request.Title}' found {savedMatches} new matching property listing(s) with comparable rental assessments.",
-                $"OgaLandLord found {savedMatches} new property match(es) for your search.",
+                $"Oga-Landlord found {savedMatches} new property match(es) for your search.",
                 $"/tenant?tab=house-hunting", $"hh-run-{run.Id}", ct);
         }
 

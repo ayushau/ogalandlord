@@ -4,6 +4,7 @@ import {
   RefreshControl,
   SafeAreaView,
   ScrollView,
+  StatusBar,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -46,9 +47,11 @@ import {
   TenantAiHouseHuntingView,
   TenantDirectoryAndFairRentView,
 } from '../features/shared/AiAndDiscoveryViews';
+import * as Notifications from 'expo-notifications';
 import {
   BlinkingUpcomingBillsBanner,
   MobileTenantUpcomingBillsData,
+  PaidPaymentsHistoryMobileView,
   TenantUpcomingBillsMobileView,
 } from '../features/shared/BillsAndReceivablesViews';
 
@@ -57,6 +60,7 @@ type HouseSeekerTab = 'home' | 'ai_search' | 'rentals' | 'fair_rent';
 type TenantMoreScreen =
   | null
   | 'upcoming_bills'
+  | 'paid_payments'
   | 'activate_invite'
   | 'messages'
   | 'ai_search'
@@ -89,6 +93,12 @@ export const TenantMobileShell: React.FC<{
   const [selectedTenancyId, setSelectedTenancyId] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [upcomingBills, setUpcomingBills] = useState<MobileTenantUpcomingBillsData | null>(null);
+  const [paidPaymentsRefreshKey, setPaidPaymentsRefreshKey] = useState(0);
+  const [directChatRequest, setDirectChatRequest] = useState<{
+    tenancyId: string;
+    title?: string;
+    stamp: number;
+  } | null>(null);
 
   // Cross-Screen Voice & Action Signals
   const [deepLinkPaymentRef, setDeepLinkPaymentRef] = useState<string | null>(null);
@@ -177,6 +187,51 @@ export const TenantMobileShell: React.FC<{
     setNotifications(Array.isArray(notifs) ? notifs.filter((n) => !n.isRead) : []);
   };
 
+  // Auto-refresh upcoming bills & move approved bills into Paid Payments bucket when push notification arrives
+  useEffect(() => {
+    const handleBillNotifPayload = (data: any, openBucket: boolean) => {
+      const route = String(data?.actionRoute || data?.route || '').toLowerCase();
+      const ev = String(data?.eventType || '').toLowerCase();
+      const title = String(data?.title || '').toLowerCase();
+      const isBillEvent =
+        route.includes('paid-payments') ||
+        route.includes('upcoming-bills') ||
+        ev.includes('bill') ||
+        ev.includes('servicecharge') ||
+        title.includes('bill');
+      if (isBillEvent) {
+        void loadTenantSummary();
+        setPaidPaymentsRefreshKey((k) => k + 1);
+        if (openBucket && (route.includes('paid-payments') || ev.includes('billconfirmed') || title.includes('approved'))) {
+          setMoreScreen('paid_payments');
+        }
+      } else {
+        void refreshNotificationsOnly();
+      }
+    };
+
+    const recvSub = Notifications.addNotificationReceivedListener((notification) => {
+      const content = notification?.request?.content;
+      handleBillNotifPayload(
+        { ...(content?.data || {}), title: content?.title },
+        false
+      );
+    });
+
+    const respSub = Notifications.addNotificationResponseReceivedListener((response) => {
+      const content = response?.notification?.request?.content;
+      handleBillNotifPayload(
+        { ...(content?.data || {}), title: content?.title },
+        true
+      );
+    });
+
+    return () => {
+      recvSub.remove();
+      respSub.remove();
+    };
+  }, [selectedTenancyId]);
+
   const handleSelectNotification = async (n: any) => {
     await mobileApiFetch(`/notifications/${n.id}/read`, { method: 'POST' }).catch(() => {});
     await refreshNotificationsOnly();
@@ -184,6 +239,13 @@ export const TenantMobileShell: React.FC<{
     const ev = String(n.eventType || '').toLowerCase();
     const route = String(n.actionRoute || '').toLowerCase();
     if (
+      hasActiveTenancy &&
+      (route.includes('paid-payments') || ev.includes('billconfirmed'))
+    ) {
+      void loadTenantSummary();
+      setPaidPaymentsRefreshKey((k) => k + 1);
+      setMoreScreen('paid_payments');
+    } else if (
       hasActiveTenancy &&
       (route.includes('upcoming-bills') || ev.includes('servicecharge') || ev.includes('bill'))
     ) {
@@ -293,6 +355,35 @@ export const TenantMobileShell: React.FC<{
     scrollRef.current?.scrollTo({ y: 0, animated: false });
   }, [existingTab, seekerTab, moreScreen]);
 
+  const handleOpenDirectLandlordChat = () => {
+    if (activeTenancy?.id) {
+      setDirectChatRequest({
+        tenancyId: activeTenancy.id,
+        title: 'My Landlord',
+        stamp: Date.now(),
+      });
+    }
+    setMoreScreen('messages');
+  };
+
+  if (moreScreen === 'messages' && !notifModalOpen && !voiceModalOpen && !moreDrawerOpen) {
+    return (
+      <MessagingAndCommunityView
+        role="tenant"
+        currentUserId={user.id}
+        currentUserName={`${user.firstName} ${user.lastName}`}
+        activeTenancy={activeTenancy}
+        directChatRequest={directChatRequest}
+        onUnreadCleared={refreshNotificationsOnly}
+        onCloseToDashboard={() => {
+          setDirectChatRequest(null);
+          setMoreScreen(null);
+          setExistingTab('home');
+        }}
+      />
+    );
+  }
+
   return (
     <SafeAreaView style={styles.safeRoot}>
       {/* Executive Gloss Forest-Green Header */}
@@ -373,6 +464,7 @@ export const TenantMobileShell: React.FC<{
         ref={scrollRef}
         style={{ flex: 1 }}
         contentContainerStyle={{ paddingBottom: 28 }}
+        keyboardShouldPersistTaps="always"
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -481,6 +573,12 @@ export const TenantMobileShell: React.FC<{
                 ...(hasActiveTenancy
                   ? [
                       [
+                        'check-circle',
+                        'Paid Rent & Bill Payments',
+                        'View all paid rent-related payments & filter by date range',
+                        () => setMoreScreen('paid_payments'),
+                      ],
+                      [
                         'message-square',
                         'Messages, Community & Neighbours',
                         'Chat with management, building room & fellow tenants',
@@ -587,7 +685,12 @@ export const TenantMobileShell: React.FC<{
                     setMoreScreen(null);
                   }
                 }}
-                onOpenLandlordChat={() => setMoreScreen('messages')}
+                onOpenLandlordChat={handleOpenDirectLandlordChat}
+              />
+            ) : moreScreen === 'paid_payments' ? (
+              <PaidPaymentsHistoryMobileView
+                mode="tenant"
+                refreshSignal={paidPaymentsRefreshKey}
               />
             ) : moreScreen === 'activate_invite' ? (
               <TenantInvitationActivationView
@@ -605,6 +708,10 @@ export const TenantMobileShell: React.FC<{
                 currentUserName={`${user.firstName} ${user.lastName}`}
                 activeTenancy={activeTenancy}
                 onUnreadCleared={refreshNotificationsOnly}
+                onCloseToDashboard={() => {
+                  setMoreScreen(null);
+                  setExistingTab('home');
+                }}
               />
             ) : moreScreen === 'ai_search' ? (
               <TenantAiHouseHuntingView
@@ -741,7 +848,7 @@ export const TenantMobileShell: React.FC<{
                     title={t('messageLandlord')}
                     subtitle="Direct chat & compound room"
                     iconBg={COLORS.infoBg}
-                    onPress={() => setMoreScreen('messages')}
+                    onPress={handleOpenDirectLandlordChat}
                   />
                   <ActionTileCard
                     icon="📄"
@@ -863,7 +970,7 @@ export const TenantMobileShell: React.FC<{
                 announcements={announcements}
                 prefilledDefect={prefilledDefect}
                 onRefresh={loadTenantSummary}
-                onMessageLandlord={() => setMoreScreen('messages')}
+                onMessageLandlord={handleOpenDirectLandlordChat}
               />
             </View>
           )
@@ -903,7 +1010,7 @@ export const TenantMobileShell: React.FC<{
                   fullWidth
                   icon="🏘️"
                   title="Verified Rentals"
-                  subtitle="Browse verified OgaLandLord apartments with 5-photo galleries & clear charges"
+                  subtitle="Browse verified Oga-Landlord apartments with 5-photo galleries & clear charges"
                   badgeText="Free"
                   iconBg={COLORS.infoBg}
                   onPress={() => setSeekerTab('rentals')}
@@ -1044,7 +1151,7 @@ const styles = StyleSheet.create({
   topHeader: {
     backgroundColor: COLORS.forest,
     paddingHorizontal: 12,
-    paddingTop: Platform.OS === 'android' ? 12 : 9,
+    paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 34) + 10 : 9,
     paddingBottom: 10,
     borderBottomWidth: 1,
     borderBottomColor: '#0B2921',

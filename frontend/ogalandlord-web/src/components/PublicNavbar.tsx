@@ -293,10 +293,10 @@ export const PublicNavbar: React.FC = () => {
                       <div className="pt-1 mt-1 border-t border-[#F0F3F1] px-2">
                         <button
                           type="button"
-                          onClick={async () => {
+                          onClick={() => {
                             setProfileOpen(false);
-                            await logout();
-                            navigate('/');
+                            void logout();
+                            navigate('/login', { replace: true });
                           }}
                           className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl font-bold text-[#C94B4B] hover:bg-red-50 cursor-pointer text-left"
                         >
@@ -347,7 +347,7 @@ export const PublicNavbar: React.FC = () => {
             <div className="flex items-center justify-between gap-4 pb-4 border-b border-[#E2E7E4]">
               <div className="flex items-center gap-2.5">
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#123D32] text-[#D9F2E4] text-xs font-bold">
-                  <Sparkles className="w-3.5 h-3.5" /> Powered by OgaLandLord AI
+                  <Sparkles className="w-3.5 h-3.5" /> Powered by Oga-Landlord AI
                 </span>
                 <span className="text-sm font-semibold text-[#4A5550]">
                   Complete features across all 6 platform modules — led by Landlord AI Assistant &amp; AI House Hunting
@@ -517,10 +517,10 @@ export const PublicNavbar: React.FC = () => {
                   </div>
                   <button
                     type="button"
-                    onClick={async () => {
+                    onClick={() => {
                       setMobileOpen(false);
-                      await logout();
-                      navigate('/');
+                      void logout();
+                      navigate('/login', { replace: true });
                     }}
                     className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-red-200 text-xs font-bold text-[#C94B4B] cursor-pointer shrink-0"
                   >

@@ -86,6 +86,11 @@ public static class DependencyInjection
 
         services.AddSingleton<ITokenService, JwtAndPkceTokenService>();
         services.AddSingleton<IPasswordHasher, BcryptPasswordHasher>();
+        services.AddHttpClient("ResendEmail", c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(15);
+            c.MaxResponseContentBufferSize = 512 * 1024;
+        });
         services.AddScoped<IEmailService, SmtpTemplatedEmailService>();
         services.AddScoped<IAuditService, AuditAndOutboxService>();
         services.AddScoped<INotificationService, NotificationDispatchService>();

@@ -1,8 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
+  BackHandler,
+  Keyboard,
+  KeyboardAvoidingView,
+  Modal,
   Platform,
+  Pressable,
+  SafeAreaView,
   ScrollView,
+  StatusBar,
   StyleSheet,
   Switch,
   Text,
@@ -13,6 +21,7 @@ import {
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 import * as signalR from '@microsoft/signalr';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { COLORS, FLAT_GLOSS, formatChatTime } from '../../theme/colors';
 import {
   ACCESS_TOKEN_KEY,
@@ -48,7 +57,9 @@ export const MessagingAndCommunityView: React.FC<{
   properties?: any[];
   activeTenancy?: any | null;
   initialConversationId?: string | null;
+  directChatRequest?: { tenancyId: string; title?: string; stamp: number } | null;
   onUnreadCleared?: () => void;
+  onCloseToDashboard?: () => void;
 }> = ({
   role,
   currentUserId,
@@ -57,7 +68,9 @@ export const MessagingAndCommunityView: React.FC<{
   properties = [],
   activeTenancy,
   initialConversationId,
+  directChatRequest,
   onUnreadCleared,
+  onCloseToDashboard,
 }) => {
   const { fs } = usePreferences();
   const [filterMode, setFilterMode] = useState<'all' | 'unread' | 'groups' | 'neighbours'>('all');
@@ -77,6 +90,43 @@ export const MessagingAndCommunityView: React.FC<{
     Record<string, Record<string, { name: string; expiresAt: number }>>
   >({});
   const [isLocalTyping, setIsLocalTyping] = useState(false);
+  const sendGuardRef = useRef(false);
+
+  useEffect(() => {
+    const showSub = Keyboard.addListener('keyboardDidShow', () => {
+      setTimeout(() => messagesScrollRef.current?.scrollToEnd({ animated: false }), 60);
+    });
+    return () => {
+      showSub.remove();
+    };
+  }, []);
+
+  // Android hardware back button: close active thread -> chat list -> dashboard
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (selectedConv) {
+        setSelectedConv(null);
+        return true;
+      }
+      if (onCloseToDashboard) {
+        onCloseToDashboard();
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [selectedConv, onCloseToDashboard]);
+
+  const getConvDisplayTitle = (c: any): string => {
+    if (!c) return 'Chat';
+    const isRoom = c.conversationType === 'GroupChatroom' || c.conversationType === 3;
+    const isPeer = c.conversationType === 'PeerTenantChat' || c.conversationType === 2;
+    if (role === 'tenant' && !isRoom && !isPeer) {
+      return 'My Landlord';
+    }
+    return String(c.participantSummary || c.subject || 'Chat');
+  };
 
   // Notification Preferences Modal (BR-SHD-008: In-App, Email, Push)
   const [prefOpen, setPrefOpen] = useState(false);
@@ -100,12 +150,114 @@ export const MessagingAndCommunityView: React.FC<{
   selectedConvIdRef.current = selectedConv?.id || null;
   draftBodyRef.current = draftBody;
 
+  const convCacheKey = `ogl_chat_convs_v1:${role}:${organisationId || 'default'}`;
+  const msgCacheKey = (convId: string) => `ogl_chat_msgs_v1:${convId}`;
+  const tenancyConvMapKey = (tenancyId: string) => `ogl_tenancy_conv_v1:${role}:${tenancyId}`;
+
+  // Instant 0ms open when landlord taps "Message Tenant"
+  useEffect(() => {
+    if (!directChatRequest?.tenancyId) return;
+    let cancelled = false;
+    (async () => {
+      const { tenancyId, title } = directChatRequest;
+      // 1. Open chat window immediately using cached conversationId if present
+      let cachedConvId: string | null = null;
+      try {
+        cachedConvId = await AsyncStorage.getItem(tenancyConvMapKey(tenancyId));
+      } catch {}
+
+      if (cachedConvId && !cancelled) {
+        openConversation({
+          id: cachedConvId,
+          subject: title || 'Direct Chat',
+          participantSummary: title || 'Direct Chat',
+          conversationType: 'PrivateLandlordTenant',
+        });
+      } else if (!cancelled) {
+        setSelectedConv({
+          id: '',
+          subject: title || 'Direct Chat',
+          participantSummary: title || 'Direct Chat',
+          conversationType: 'PrivateLandlordTenant',
+        });
+        setMessages([]);
+        setLoadingMsgs(true);
+      }
+
+      // 2. Resolve or create conversation on server in the background
+      try {
+        const conv =
+          role === 'tenant'
+            ? await mobileApiFetch<any>('/tenant-portal/message-landlord', {
+                method: 'POST',
+                body: { tenancyId },
+              })
+            : await mobileApiFetch<any>('/landlord/message-tenant', {
+                method: 'POST',
+                organisationId,
+                body: { tenancyId },
+              });
+        if (!cancelled && conv?.id) {
+          AsyncStorage.setItem(tenancyConvMapKey(tenancyId), conv.id).catch(() => {});
+          if (conv.id !== cachedConvId) {
+            await openConversation(conv);
+          }
+          loadConversations().catch(() => {});
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          setLoadingMsgs(false);
+          setAttError(err?.message || 'Unable to connect to tenant chat right now.');
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [directChatRequest?.stamp]);
+
+  const handleClearCurrentChat = () => {
+    const convId = selectedConv?.id;
+    if (!convId) return;
+    Alert.alert(
+      'Clear Chat History',
+      'Clear all displayed and cached messages for this conversation on your device?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Clear Chat',
+          style: 'destructive',
+          onPress: () => {
+            setMessages([]);
+            AsyncStorage.removeItem(msgCacheKey(convId)).catch(() => {});
+          },
+        },
+      ]
+    );
+  };
+
   const loadConversations = async () => {
-    setLoadingConvs(true);
+    // Hydrate cached conversations immediately for instant UI rendering
+    try {
+      const cachedRaw = await AsyncStorage.getItem(convCacheKey);
+      if (cachedRaw) {
+        const cachedArr = JSON.parse(cachedRaw);
+        if (Array.isArray(cachedArr) && cachedArr.length > 0) {
+          setConversations((prev) => (prev.length === 0 ? cachedArr : prev));
+          if (initialConversationId && !selectedConvIdRef.current) {
+            const cachedFound = cachedArr.find((c: any) => c.id === initialConversationId);
+            if (cachedFound) openConversation(cachedFound);
+          }
+        }
+      }
+    } catch {}
+
+    setLoadingConvs((prev) => (conversations.length === 0 ? true : prev));
     try {
       const list = await mobileApiFetch<any[]>('/conversations', { organisationId });
       const arr = Array.isArray(list) ? list : [];
       setConversations(arr);
+      AsyncStorage.setItem(convCacheKey, JSON.stringify(arr)).catch(() => {});
       if (initialConversationId && !selectedConvIdRef.current) {
         const found = arr.find((c) => c.id === initialConversationId);
         if (found) openConversation(found);
@@ -279,18 +431,49 @@ export const MessagingAndCommunityView: React.FC<{
 
   const openConversation = async (conv: any) => {
     setSelectedConv(conv);
-    setLoadingMsgs(true);
     setAttError(null);
     setIsLocalTyping(false);
+
+    // 1. Hydrate cached messages immediately (0ms open!) — most recent visible right away
+    let hadCache = false;
     try {
-      try {
-        await hubRef.current?.invoke('JoinConversation', conv.id);
-      } catch {}
+      const cachedRaw = await AsyncStorage.getItem(msgCacheKey(conv.id));
+      if (cachedRaw) {
+        const cachedMsgs = JSON.parse(cachedRaw);
+        if (Array.isArray(cachedMsgs)) {
+          setMessages(cachedMsgs);
+          hadCache = cachedMsgs.length > 0;
+          setTimeout(() => messagesScrollRef.current?.scrollToEnd({ animated: false }), 40);
+        }
+      } else {
+        setMessages([]);
+      }
+    } catch {
+      setMessages([]);
+    }
+
+    setLoadingMsgs(!hadCache);
+
+    // 2. Join SignalR & refresh latest history in the background
+    try {
+      hubRef.current?.invoke('JoinConversation', conv.id).catch(() => {});
       const list = await mobileApiFetch<any[]>(`/conversations/${conv.id}/messages`, {
         organisationId,
       });
-      setMessages(Array.isArray(list) ? list : []);
-      setTimeout(() => messagesScrollRef.current?.scrollToEnd({ animated: false }), 90);
+      const fresh = Array.isArray(list) ? list : [];
+      if (selectedConvIdRef.current === conv.id) {
+        setMessages((prev) => {
+          // Preserve any still-in-flight optimistic messages not yet confirmed
+          const pendingLocal = prev.filter((m) => m.deliveryStatus === 'sending');
+          const merged = [...fresh];
+          for (const opt of pendingLocal) {
+            if (!merged.some((x) => x.id === opt.id)) merged.push(opt);
+          }
+          return merged;
+        });
+        setTimeout(() => messagesScrollRef.current?.scrollToEnd({ animated: false }), 60);
+      }
+      AsyncStorage.setItem(msgCacheKey(conv.id), JSON.stringify(fresh.slice(-80))).catch(() => {});
       // Mark conversation unread false locally & sync parent unread bell immediately
       setConversations((prev) =>
         prev.map((c) => (c.id === conv.id ? { ...c, hasUnread: false } : c))
@@ -389,6 +572,21 @@ export const MessagingAndCommunityView: React.FC<{
     setDraftBody('');
     setStagedAttachments([]);
 
+    // Optimistically render the message immediately with single tick (✓) so UI never waits
+    const optimisticId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const optimisticMsg = {
+      id: optimisticId,
+      conversationId: convId,
+      senderUserId: currentUserId,
+      senderName: currentUserName,
+      body: bodyText,
+      attachments: [],
+      createdAtUtc: new Date().toISOString(),
+      deliveryStatus: 'sending' as const,
+    };
+    setMessages((prev) => [...prev, optimisticMsg]);
+    setTimeout(() => messagesScrollRef.current?.scrollToEnd({ animated: true }), 40);
+
     try {
       const uploaded =
         filesToSend.length > 0
@@ -406,13 +604,18 @@ export const MessagingAndCommunityView: React.FC<{
         }
       );
       if (created?.id) {
-        setMessages((prev) =>
-          prev.some((m) => m.id === created.id) ? prev : [...prev, created]
-        );
-        setTimeout(() => messagesScrollRef.current?.scrollToEnd({ animated: true }), 80);
+        setMessages((prev) => {
+          const withoutOpt = prev.filter((m) => m.id !== optimisticId && m.id !== created.id);
+          const next = [...withoutOpt, { ...created, deliveryStatus: 'delivered' }];
+          AsyncStorage.setItem(msgCacheKey(convId), JSON.stringify(next.slice(-80))).catch(() => {});
+          return next;
+        });
+        setTimeout(() => messagesScrollRef.current?.scrollToEnd({ animated: true }), 60);
       }
-      await loadConversations();
+      // Refresh conversation list silently in background
+      loadConversations().catch(() => {});
     } catch (err: any) {
+      setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
       draftBodyRef.current = bodyText;
       setDraftBody(bodyText);
       setStagedAttachments(filesToSend);
@@ -464,14 +667,47 @@ export const MessagingAndCommunityView: React.FC<{
 
   const handleStartDirectLandlordChat = async () => {
     if (!activeTenancy?.id) return;
+    const tenancyId = activeTenancy.id;
+    const fallbackTitle = 'My Landlord';
+
+    // Open chat window immediately (0ms!) using cached conversationId if available
+    let cachedConvId: string | null = null;
+    try {
+      cachedConvId = await AsyncStorage.getItem(tenancyConvMapKey(tenancyId));
+    } catch {}
+
+    if (cachedConvId) {
+      openConversation({
+        id: cachedConvId,
+        subject: fallbackTitle,
+        participantSummary: fallbackTitle,
+        conversationType: 'PrivateLandlordTenant',
+      });
+    } else {
+      setSelectedConv({
+        id: '',
+        subject: fallbackTitle,
+        participantSummary: fallbackTitle,
+        conversationType: 'PrivateLandlordTenant',
+      });
+      setMessages([]);
+      setLoadingMsgs(true);
+    }
+
     try {
       const conv = await mobileApiFetch<any>('/tenant-portal/message-landlord', {
         method: 'POST',
-        body: { tenancyId: activeTenancy.id },
+        body: { tenancyId },
       });
-      await loadConversations();
-      if (conv?.id) await openConversation(conv);
+      if (conv?.id) {
+        AsyncStorage.setItem(tenancyConvMapKey(tenancyId), conv.id).catch(() => {});
+        if (conv.id !== cachedConvId) {
+          await openConversation(conv);
+        }
+        loadConversations().catch(() => {});
+      }
     } catch (err: any) {
+      setLoadingMsgs(false);
       setAttError(err.message || 'Unable to open landlord chat.');
     }
   };
@@ -535,7 +771,7 @@ export const MessagingAndCommunityView: React.FC<{
   ];
 
   const getSenderColor = (seed?: string | null) => {
-    const s = String(seed || 'OgaLandLord');
+    const s = String(seed || 'Oga-Landlord');
     let hash = 0;
     for (let i = 0; i < s.length; i += 1) {
       hash = (hash * 31 + s.charCodeAt(i)) | 0;
@@ -586,7 +822,7 @@ export const MessagingAndCommunityView: React.FC<{
     const isGroupRoom =
       selectedConv.conversationType === 'GroupChatroom' ||
       selectedConv.conversationType === 3;
-    const headerTitle = String(selectedConv.participantSummary || selectedConv.subject || 'Chat');
+    const headerTitle = getConvDisplayTitle(selectedConv);
     const headerSubtitle =
       typingNames.length > 0
         ? typingNames.length === 1
@@ -601,245 +837,303 @@ export const MessagingAndCommunityView: React.FC<{
               : 'Direct chat · online';
 
     return (
-      <View style={styles.waDetailContainer}>
-        {/* WhatsApp Dark Forest-Teal Top App Bar */}
-        <View style={styles.waThreadTopBar}>
-          <TouchableOpacity
-            onPress={() => setSelectedConv(null)}
-            style={styles.waBackBtn}
-            accessibilityLabel="Back to conversation list"
+      <View style={{ flex: 1, backgroundColor: '#075E54' }}>
+        <StatusBar barStyle="light-content" backgroundColor="#075E54" />
+        <SafeAreaView style={{ flex: 1, backgroundColor: '#075E54' }}>
+          <KeyboardAvoidingView
+            style={{
+              flex: 1,
+              backgroundColor: '#EFEAE2',
+            }}
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
           >
-            <Text style={styles.waBackIcon}>←</Text>
-          </TouchableOpacity>
-
-          <View
-            style={[
-              styles.waHeaderAvatar,
-              { backgroundColor: isGroupRoom ? '#0B3B2E' : getSenderColor(selectedConv.id) },
-            ]}
-          >
-            <Text style={styles.waHeaderAvatarText}>
-              {isGroupRoom ? '👥' : getInitials(headerTitle)}
-            </Text>
-          </View>
-
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text style={[styles.waHeaderTitle, { fontSize: fs(15) }]} numberOfLines={1}>
-              {headerTitle}
-            </Text>
-            <Text
+            {/* WhatsApp Full-Screen Top App Bar */}
+            <View
               style={[
-                styles.waHeaderSubtitle,
-                (typingNames.length > 0 || isLocalTyping) && styles.waHeaderSubtitleTyping,
+                styles.waThreadTopBar,
+                {
+                  backgroundColor: '#075E54',
+                  paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 34) + 10 : 8,
+                  paddingBottom: 10,
+                },
               ]}
-              numberOfLines={1}
             >
-              {headerSubtitle}
-            </Text>
-          </View>
+              <TouchableOpacity
+                onPress={() => setSelectedConv(null)}
+                style={styles.waBackBtn}
+                accessibilityLabel="Back to conversation list"
+              >
+                <Text style={styles.waBackIcon}>←</Text>
+              </TouchableOpacity>
 
-          <TouchableOpacity
-            onPress={() => setPrefOpen(true)}
-            style={styles.waHeaderIconBtn}
-            accessibilityLabel="Chat notification alerts"
-          >
-            <Text style={{ fontSize: 16 }}>🔔</Text>
-          </TouchableOpacity>
-        </View>
-
-        {attError ? (
-          <View style={styles.errBar}>
-            <Text style={{ fontSize: fs(12), fontWeight: '700', color: '#9F2D2D' }}>
-              ⚠ {attError}
-            </Text>
-          </View>
-        ) : null}
-
-        {/* Warm Sand WhatsApp Chat Wallpaper Stream */}
-        <ScrollView
-          ref={messagesScrollRef}
-          style={styles.waMessagesCanvas}
-          contentContainerStyle={{ paddingHorizontal: 10, paddingVertical: 12 }}
-        >
-          {/* WhatsApp-Style Encryption / Privacy Pill */}
-          <View style={styles.waSecurityNoticeWrap}>
-            <View style={styles.waSecurityNoticePill}>
-              <Text style={styles.waSecurityNoticeText}>
-                🔒 Messages &amp; PDF/image files (up to 15 MB) are private to authorised OgaLandLord participants.
-              </Text>
-            </View>
-          </View>
-
-          {loadingMsgs ? (
-            <ActivityIndicator size="large" color="#00A884" style={{ marginVertical: 24 }} />
-          ) : messages.length === 0 ? (
-            <View style={styles.waSecurityNoticeWrap}>
-              <View style={styles.waDateChip}>
-                <Text style={styles.waDateChipText}>
-                  No messages yet — say hello below!
+              <View
+                style={[
+                  styles.waHeaderAvatar,
+                  { backgroundColor: isGroupRoom ? '#128C7E' : getSenderColor(selectedConv.id) },
+                ]}
+              >
+                <Text style={styles.waHeaderAvatarText}>
+                  {isGroupRoom ? '👥' : getInitials(headerTitle)}
                 </Text>
               </View>
+
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={[styles.waHeaderTitle, { fontSize: fs(15.5) }]} numberOfLines={1}>
+                  {headerTitle}
+                </Text>
+                <Text
+                  style={[
+                    styles.waHeaderSubtitle,
+                    (typingNames.length > 0 || isLocalTyping) && styles.waHeaderSubtitleTyping,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {headerSubtitle}
+                </Text>
+              </View>
+
+              <TouchableOpacity
+                onPress={handleClearCurrentChat}
+                style={styles.waHeaderIconBtn}
+                accessibilityLabel="Clear chat history"
+              >
+                <Text style={{ fontSize: 15 }}>🗑</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={() => {
+                  setSelectedConv(null);
+                  setPrefOpen(true);
+                }}
+                style={styles.waHeaderIconBtn}
+                accessibilityLabel="Chat notification alerts"
+              >
+                <Text style={{ fontSize: 16 }}>🔔</Text>
+              </TouchableOpacity>
+
+              {onCloseToDashboard ? (
+                <TouchableOpacity
+                  onPress={() => {
+                    setSelectedConv(null);
+                    onCloseToDashboard();
+                  }}
+                  style={[
+                    styles.waHeaderIconBtn,
+                    { backgroundColor: 'rgba(255,255,255,0.16)', marginLeft: 2 },
+                  ]}
+                  accessibilityLabel="Close chat and return to dashboard"
+                >
+                  <Text style={{ fontSize: 16, fontWeight: '800', color: '#FFFFFF' }}>✕</Text>
+                </TouchableOpacity>
+              ) : null}
             </View>
-          ) : (
-            messages.map((m, idx) => {
-              const isMine = m.senderUserId === currentUserId;
-              const prev = idx > 0 ? messages[idx - 1] : null;
-              const dateChip = formatDateDivider(m.createdAtUtc);
-              const prevDateChip = prev ? formatDateDivider(prev.createdAtUtc) : null;
-              const showDateChip = dateChip !== prevDateChip;
-              const isFirstInBurst =
-                showDateChip || !prev || prev.senderUserId !== m.senderUserId;
-              const senderColor = getSenderColor(m.senderUserId || m.senderName);
 
-              return (
-                <React.Fragment key={m.id || idx}>
-                  {showDateChip ? (
-                    <View style={styles.waDateChipRow}>
-                      <View style={styles.waDateChip}>
-                        <Text style={styles.waDateChipText}>{dateChip}</Text>
-                      </View>
-                    </View>
-                  ) : null}
+            {attError ? (
+              <View style={styles.errBar}>
+                <Text style={{ fontSize: fs(12), fontWeight: '700', color: '#9F2D2D' }}>
+                  ⚠ {attError}
+                </Text>
+              </View>
+            ) : null}
 
-                  <View
-                    style={[
-                      styles.waMsgRow,
-                      isMine ? styles.waMsgRowMine : styles.waMsgRowTheirs,
-                      { marginTop: isFirstInBurst ? 8 : 2 },
-                    ]}
-                  >
-                    {/* Mini Avatar in Group Chatrooms */}
-                    {!isMine && isGroupRoom ? (
-                      <View style={{ width: 26, marginRight: 5 }}>
-                        {isFirstInBurst ? (
-                          <View
-                            style={[styles.waGroupSenderMiniAvatar, { backgroundColor: senderColor }]}
-                          >
-                            <Text style={styles.waGroupSenderMiniAvatarText}>
-                              {getInitials(m.senderName)}
-                            </Text>
+            {/* Warm Sand WhatsApp Chat Wallpaper Stream */}
+            <ScrollView
+              ref={messagesScrollRef}
+              style={{ flex: 1, backgroundColor: '#EFEAE2' }}
+              contentContainerStyle={{ paddingHorizontal: 10, paddingVertical: 12, flexGrow: 1 }}
+              keyboardShouldPersistTaps="always"
+              onContentSizeChange={() =>
+                messagesScrollRef.current?.scrollToEnd({ animated: false })
+              }
+            >
+              {/* WhatsApp-Style Encryption / Privacy Pill */}
+              <View style={styles.waSecurityNoticeWrap}>
+                <View style={styles.waSecurityNoticePill}>
+                  <Text style={styles.waSecurityNoticeText}>
+                    🔒 Messages &amp; PDF/image files (up to 15 MB) are private to authorised Oga-Landlord participants.
+                  </Text>
+                </View>
+              </View>
+
+              {loadingMsgs ? (
+                <ActivityIndicator size="large" color="#00A884" style={{ marginVertical: 24 }} />
+              ) : messages.length === 0 ? (
+                <View style={styles.waSecurityNoticeWrap}>
+                  <View style={styles.waDateChip}>
+                    <Text style={styles.waDateChipText}>
+                      No messages yet — say hello below!
+                    </Text>
+                  </View>
+                </View>
+              ) : (
+                messages.map((m, idx) => {
+                  const isMine = m.senderUserId === currentUserId;
+                  const prev = idx > 0 ? messages[idx - 1] : null;
+                  const dateChip = formatDateDivider(m.createdAtUtc);
+                  const prevDateChip = prev ? formatDateDivider(prev.createdAtUtc) : null;
+                  const showDateChip = dateChip !== prevDateChip;
+                  const isFirstInBurst =
+                    showDateChip || !prev || prev.senderUserId !== m.senderUserId;
+                  const senderColor = getSenderColor(m.senderUserId || m.senderName);
+
+                  return (
+                    <React.Fragment key={m.id || idx}>
+                      {showDateChip ? (
+                        <View style={styles.waDateChipRow}>
+                          <View style={styles.waDateChip}>
+                            <Text style={styles.waDateChipText}>{dateChip}</Text>
+                          </View>
+                        </View>
+                      ) : null}
+
+                      <View
+                        style={[
+                          styles.waMsgRow,
+                          isMine ? styles.waMsgRowMine : styles.waMsgRowTheirs,
+                          { marginTop: isFirstInBurst ? 8 : 2 },
+                        ]}
+                      >
+                        {/* Mini Avatar in Group Chatrooms */}
+                        {!isMine && isGroupRoom ? (
+                          <View style={{ width: 26, marginRight: 5 }}>
+                            {isFirstInBurst ? (
+                              <View
+                                style={[styles.waGroupSenderMiniAvatar, { backgroundColor: senderColor }]}
+                              >
+                                <Text style={styles.waGroupSenderMiniAvatarText}>
+                                  {getInitials(m.senderName)}
+                                </Text>
+                              </View>
+                            ) : null}
                           </View>
                         ) : null}
-                      </View>
-                    ) : null}
 
-                    <View
-                      style={[
-                        styles.waBubble,
-                        isMine ? styles.waBubbleMine : styles.waBubbleTheirs,
-                        isFirstInBurst &&
-                          (isMine ? styles.waBubbleMineTail : styles.waBubbleTheirsTail),
-                      ]}
-                    >
-                      {!isMine && isGroupRoom && isFirstInBurst && m.senderName ? (
-                        <Text style={[styles.waSenderLabel, { color: senderColor }]}>
-                          {m.senderName}
-                        </Text>
-                      ) : null}
-
-                      {m.body ? (
-                        <Text
-                          style={{
-                            fontSize: fs(14),
-                            lineHeight: 19.5,
-                            color: '#111B21',
-                          }}
+                        <View
+                          style={[
+                            styles.waBubble,
+                            isMine ? styles.waBubbleMine : styles.waBubbleTheirs,
+                            isFirstInBurst &&
+                              (isMine ? styles.waBubbleMineTail : styles.waBubbleTheirsTail),
+                          ]}
                         >
-                          {m.body}
-                        </Text>
-                      ) : null}
+                          {!isMine && isGroupRoom && isFirstInBurst && m.senderName ? (
+                            <Text style={[styles.waSenderLabel, { color: senderColor }]}>
+                              {m.senderName}
+                            </Text>
+                          ) : null}
 
-                      <ChatAttachmentsList
-                        attachments={m.attachments}
-                        isMine={isMine}
-                        onOpenAttachment={handleOpenSignedAttachment}
-                      />
+                          <ChatAttachmentsList
+                            attachments={m.attachments}
+                            isMine={isMine}
+                            onOpenAttachment={handleOpenSignedAttachment}
+                          />
 
-                      <View style={styles.waMetaRow}>
-                        <Text style={styles.waTimeText}>{formatChatTime(m.createdAtUtc)}</Text>
-                        {isMine ? <Text style={styles.waDoubleTicks}>✓✓</Text> : null}
+                          {m.body ? (
+                            <Text
+                              style={{
+                                fontSize: fs(14.5),
+                                lineHeight: 20,
+                                color: '#111B21',
+                                marginTop: Array.isArray(m.attachments) && m.attachments.length > 0 ? 6 : 0,
+                              }}
+                            >
+                              {m.body}
+                            </Text>
+                          ) : null}
+
+                          <View style={styles.waMetaRow}>
+                            <Text style={styles.waTimeText}>{formatChatTime(m.createdAtUtc)}</Text>
+                            {isMine ? (
+                              <Text
+                                style={[
+                                  styles.waDoubleTicks,
+                                  m.deliveryStatus === 'sending' && { color: '#8696A0' },
+                                ]}
+                              >
+                                {m.deliveryStatus === 'sending' ? '✓' : '✓✓'}
+                              </Text>
+                            ) : null}
+                          </View>
+                        </View>
                       </View>
-                    </View>
-                  </View>
-                </React.Fragment>
-              );
-            })
-          )}
-        </ScrollView>
+                    </React.Fragment>
+                  );
+                })
+              )}
+            </ScrollView>
 
-        <View style={{ backgroundColor: '#EFEAE2' }}>
-          <TypingIndicatorRow
-            names={typingNames}
-            customLabel={
-              typingNames.length === 0 && isLocalTyping
-                ? 'Typing… · Press Enter to send'
-                : undefined
-            }
-          />
-        </View>
-
-        <StagedAttachmentsStrip
-          items={stagedAttachments}
-          onRemove={(id) => setStagedAttachments((p) => p.filter((x) => x.id !== id))}
-        />
-
-        {/* WhatsApp Floating Pill Composer Bar */}
-        <View style={styles.waComposerTray}>
-          <View style={styles.waInputPill}>
-            <TouchableOpacity
-              onPress={() => handlePickAttachment('pdf')}
-              style={styles.waInlineIconBtn}
-              accessibilityLabel="Attach PDF or document"
-            >
-              <Text style={{ fontSize: 17 }}>📎</Text>
-            </TouchableOpacity>
-
-            <TextInput
-              value={draftBody}
-              onChangeText={emitTypingIndicator}
-              returnKeyType="send"
-              blurOnSubmit={false}
-              onSubmitEditing={() => {
-                void handleSendMessage();
-              }}
-              onKeyPress={(e: any) => {
-                if (
-                  Platform.OS === 'web' &&
-                  e.nativeEvent?.key === 'Enter' &&
-                  !e.nativeEvent?.shiftKey
-                ) {
-                  e.preventDefault?.();
-                  void handleSendMessage();
+            <View style={{ backgroundColor: '#EFEAE2' }}>
+              <TypingIndicatorRow
+                names={typingNames}
+                customLabel={
+                  typingNames.length === 0 && isLocalTyping
+                    ? 'Typing…'
+                    : undefined
                 }
-              }}
-              placeholder="Message"
-              placeholderTextColor="#667781"
-              style={[styles.waPillInput, { fontSize: fs(14) }]}
+              />
+            </View>
+
+            <StagedAttachmentsStrip
+              items={stagedAttachments}
+              onRemove={(id) => setStagedAttachments((p) => p.filter((x) => x.id !== id))}
             />
 
-            <TouchableOpacity
-              onPress={() => handlePickAttachment('image')}
-              style={styles.waInlineIconBtn}
-              accessibilityLabel="Attach image"
-            >
-              <Text style={{ fontSize: 17 }}>📷</Text>
-            </TouchableOpacity>
-          </View>
+            {/* WhatsApp Floating Pill Composer Bar */}
+            <View style={[styles.waComposerTray, { paddingBottom: Platform.OS === 'ios' ? 10 : 8 }]}>
+              <View style={styles.waInputPill}>
+                <TouchableOpacity
+                  onPress={() => handlePickAttachment('pdf')}
+                  style={styles.waInlineIconBtn}
+                  accessibilityLabel="Attach PDF or document"
+                >
+                  <Text style={{ fontSize: 18 }}>📎</Text>
+                </TouchableOpacity>
 
-          <TouchableOpacity
-            onPress={handleSendMessage}
-            disabled={sending || (!draftBody.trim() && stagedAttachments.length === 0)}
-            style={[
-              styles.waCircleSendBtn,
-              (sending || (!draftBody.trim() && stagedAttachments.length === 0)) && {
-                backgroundColor: '#94B8AE',
-              },
-            ]}
-            accessibilityLabel="Send message"
-          >
-            <Text style={styles.waCircleSendIcon}>{sending ? '…' : '➤'}</Text>
-          </TouchableOpacity>
-        </View>
+                <TextInput
+                  value={draftBody}
+                  onChangeText={emitTypingIndicator}
+                  multiline
+                  blurOnSubmit={false}
+                  placeholder="Message"
+                  placeholderTextColor="#667781"
+                  style={[styles.waPillInput, { fontSize: fs(14.5), maxHeight: 96 }]}
+                />
+
+                <Pressable
+                  onPress={() => handlePickAttachment('image')}
+                  hitSlop={8}
+                  style={styles.waInlineIconBtn}
+                  accessibilityLabel="Attach image"
+                >
+                  <Text style={{ fontSize: 18 }}>📷</Text>
+                </Pressable>
+              </View>
+
+              <TouchableOpacity
+                onPress={() => {
+                  if (sending || sendGuardRef.current) return;
+                  if (!draftBodyRef.current.trim() && stagedAttachments.length === 0) return;
+                  sendGuardRef.current = true;
+                  void Promise.resolve(handleSendMessage()).finally(() => {
+                    sendGuardRef.current = false;
+                  });
+                }}
+                hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                activeOpacity={0.75}
+                disabled={sending || (!draftBody.trim() && stagedAttachments.length === 0)}
+                style={[
+                  styles.waCircleSendBtn,
+                  (sending || (!draftBody.trim() && stagedAttachments.length === 0)) && {
+                    backgroundColor: '#94B8AE',
+                  },
+                ]}
+                accessibilityLabel="Send message"
+              >
+                <Text style={styles.waCircleSendIcon}>{sending ? '…' : '➤'}</Text>
+              </TouchableOpacity>
+            </View>
+          </KeyboardAvoidingView>
+        </SafeAreaView>
       </View>
     );
   }
@@ -851,7 +1145,7 @@ export const MessagingAndCommunityView: React.FC<{
     if (filterMode === 'groups' && !isRoom) return false;
     if (chatSearch.trim()) {
       const q = chatSearch.trim().toLowerCase();
-      const tStr = String(c.participantSummary || c.subject || '').toLowerCase();
+      const tStr = getConvDisplayTitle(c).toLowerCase();
       const pStr = String(c.lastMessagePreview || '').toLowerCase();
       if (!tStr.includes(q) && !pStr.includes(q)) return false;
     }
@@ -896,9 +1190,16 @@ export const MessagingAndCommunityView: React.FC<{
   }
 
   return (
-    <View style={styles.waMasterShell}>
-      {/* WhatsApp Dark Forest-Teal Master Header */}
-      <View style={styles.waMasterHeader}>
+    <SafeAreaView style={{ flex: 1, backgroundColor: '#075E54' }}>
+      <StatusBar barStyle="light-content" backgroundColor="#075E54" />
+      <View style={[styles.waMasterShell, { flex: 1, borderRadius: 0 }]}>
+        {/* WhatsApp Dark Forest-Teal Master Header */}
+        <View
+          style={[
+            styles.waMasterHeader,
+            { paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 34) + 10 : 12 },
+          ]}
+        >
         <View style={styles.headerBetween}>
           <Text style={[styles.waMasterTitle, { fontSize: fs(20) }]}>Chats</Text>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -918,6 +1219,15 @@ export const MessagingAndCommunityView: React.FC<{
             >
               <Text style={{ fontSize: 16 }}>🔔</Text>
             </TouchableOpacity>
+            {onCloseToDashboard ? (
+              <TouchableOpacity
+                onPress={onCloseToDashboard}
+                style={[styles.waHeaderIconBtn, { backgroundColor: 'rgba(255,255,255,0.16)' }]}
+                accessibilityLabel="Close chats and return to dashboard"
+              >
+                <Text style={{ fontSize: 16, fontWeight: '800', color: '#FFFFFF' }}>✕</Text>
+              </TouchableOpacity>
+            ) : null}
           </View>
         </View>
 
@@ -1043,7 +1353,11 @@ export const MessagingAndCommunityView: React.FC<{
       </View>
 
       {/* Conversation / Neighbour Rows */}
-      <View style={{ backgroundColor: COLORS.white }}>
+      <ScrollView
+        style={{ flex: 1, backgroundColor: COLORS.white }}
+        contentContainerStyle={{ paddingBottom: 24 }}
+        keyboardShouldPersistTaps="always"
+      >
         {filterMode === 'neighbours' ? (
           fellowTenants.length === 0 ? (
             <View style={{ padding: 16 }}>
@@ -1101,7 +1415,7 @@ export const MessagingAndCommunityView: React.FC<{
         ) : (
           filteredConvs.map((c) => {
             const isRoom = c.conversationType === 'GroupChatroom' || c.conversationType === 3;
-            const cTitle = String(c.participantSummary || c.subject || 'Chat');
+            const cTitle = getConvDisplayTitle(c);
             const cTyping = Object.values(
               typingByConv[String(c.id || '').toLowerCase()] || {}
             ).map((x) => x.name);
@@ -1192,8 +1506,9 @@ export const MessagingAndCommunityView: React.FC<{
             );
           })
         )}
-      </View>
+      </ScrollView>
     </View>
+    </SafeAreaView>
   );
 };
 

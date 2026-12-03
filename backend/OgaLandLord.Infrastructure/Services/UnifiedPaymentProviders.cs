@@ -695,8 +695,8 @@ public sealed class FlutterwavePaymentProvider : IPaymentProvider
         }
 
         string purposeTitle = purpose == PaymentPurpose.LandlordSubscription
-            ? "OgaLandLord Landlord SaaS Subscription"
-            : "OgaLandLord Tenant Pay-As-You-Go AI Credits";
+            ? "Oga-Landlord Landlord SaaS Subscription"
+            : "Oga-Landlord Tenant Pay-As-You-Go AI Credits";
 
         using var reqMsg = new HttpRequestMessage(HttpMethod.Post, CreatePaymentEndpoint);
         reqMsg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secretKey.Trim());
@@ -721,7 +721,7 @@ public sealed class FlutterwavePaymentProvider : IPaymentProvider
             },
             customizations = new
             {
-                title = "OgaLandLord",
+                title = "Oga-Landlord",
                 description = purposeTitle
             }
         }), Encoding.UTF8, "application/json");

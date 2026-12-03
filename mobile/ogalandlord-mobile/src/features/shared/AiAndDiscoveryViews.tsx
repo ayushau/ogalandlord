@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   Image,
   Platform,
   ScrollView,
@@ -34,6 +35,23 @@ import {
   StatusBadge,
 } from '../../design-system/DesignSystem';
 
+interface AiPendingTenantMessage {
+  approvalId: string;
+  organisationId: string;
+  tenantId: string;
+  tenantUserId?: string | null;
+  tenantName: string;
+  tenantEmail: string;
+  tenantPhone?: string | null;
+  propertyName?: string | null;
+  apartment?: string | null;
+  channels: string[];
+  subject: string;
+  body: string;
+  status: string;
+  createdAtUtc?: string;
+}
+
 interface AiTurn {
   id: string;
   question: string;
@@ -41,6 +59,7 @@ interface AiTurn {
   followUpPrompts?: string[];
   recommendedAds?: any[];
   charts?: any[];
+  pendingApprovals?: AiPendingTenantMessage[];
   askedAt: string;
 }
 
@@ -70,10 +89,120 @@ export const LandlordAiWorkspaceView: React.FC<{
   const [latestTurnId, setLatestTurnId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [userTyping, setUserTyping] = useState(false);
+  const [approvalStates, setApprovalStates] = useState<
+    Record<
+      string,
+      {
+        subject: string;
+        body: string;
+        channels: string[];
+        status: string;
+        submitting?: boolean;
+        error?: string | null;
+        results?: { channel: string; delivered: boolean; detail: string }[];
+      }
+    >
+  >({});
   const promptRef = useRef('');
   const askLockRef = useRef(false);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   promptRef.current = prompt;
+
+  const getApprovalState = (draft: AiPendingTenantMessage) =>
+    approvalStates[draft.approvalId] || {
+      subject: draft.subject,
+      body: draft.body,
+      channels: Array.isArray(draft.channels) && draft.channels.length > 0 ? draft.channels : ['Email', 'DirectChat', 'Notification'],
+      status: draft.status || 'PendingApproval',
+      submitting: false,
+      error: null,
+      results: [],
+    };
+
+  const patchApprovalState = (
+    draft: AiPendingTenantMessage,
+    patch: Partial<{
+      subject: string;
+      body: string;
+      channels: string[];
+      status: string;
+      submitting: boolean;
+      error: string | null;
+      results: { channel: string; delivered: boolean; detail: string }[];
+    }>
+  ) => {
+    setApprovalStates((prev) => ({
+      ...prev,
+      [draft.approvalId]: {
+        ...(prev[draft.approvalId] || {
+          subject: draft.subject,
+          body: draft.body,
+          channels: draft.channels || ['Email', 'DirectChat', 'Notification'],
+          status: draft.status || 'PendingApproval',
+        }),
+        ...patch,
+      },
+    }));
+  };
+
+  const approveTenantMessage = async (draft: AiPendingTenantMessage) => {
+    const st = getApprovalState(draft);
+    if (!st.channels.length) {
+      patchApprovalState(draft, { error: 'Select at least one channel.' });
+      return;
+    }
+    if (!st.body.trim()) {
+      patchApprovalState(draft, { error: 'Message body cannot be empty.' });
+      return;
+    }
+    patchApprovalState(draft, { submitting: true, error: null });
+    try {
+      const res = await mobileApiFetch<any>(`/ai/approvals/${draft.approvalId}/approve`, {
+        method: 'POST',
+        body: {
+          subject: st.subject.trim(),
+          body: st.body.trim(),
+          channels: st.channels,
+          organisationId: draft.organisationId,
+          tenantId: draft.tenantId,
+        },
+      });
+      patchApprovalState(draft, {
+        submitting: false,
+        status: res?.status || 'ApprovedAndSent',
+        results: Array.isArray(res?.results) ? res.results : [],
+        error: null,
+      });
+    } catch (err: any) {
+      patchApprovalState(draft, {
+        submitting: false,
+        error: err?.message || 'Failed to send approved message.',
+      });
+    }
+  };
+
+  const rejectTenantMessage = async (draft: AiPendingTenantMessage) => {
+    patchApprovalState(draft, { submitting: true, error: null });
+    try {
+      await mobileApiFetch<any>(`/ai/approvals/${draft.approvalId}/reject`, {
+        method: 'POST',
+        body: {
+          organisationId: draft.organisationId,
+          tenantId: draft.tenantId,
+        },
+      });
+      patchApprovalState(draft, {
+        submitting: false,
+        status: 'Rejected',
+        error: null,
+      });
+    } catch (err: any) {
+      patchApprovalState(draft, {
+        submitting: false,
+        error: err?.message || 'Failed to cancel draft.',
+      });
+    }
+  };
 
   const storageKey = `ogl_ll_ai_threads_v2:${organisationId || 'default'}`;
 
@@ -165,6 +294,7 @@ export const LandlordAiWorkspaceView: React.FC<{
         followUpPrompts: Array.isArray(res?.followUpPrompts) ? res.followUpPrompts : [],
         charts: Array.isArray(res?.charts) ? res.charts : [],
         recommendedAds: Array.isArray(res?.recommendedAds) ? res.recommendedAds : [],
+        pendingApprovals: Array.isArray(res?.pendingApprovals) ? res.pendingApprovals : [],
         askedAt: new Date().toISOString(),
       };
       setLatestTurnId(turnId);
@@ -206,7 +336,48 @@ export const LandlordAiWorkspaceView: React.FC<{
           />
         </View>
         <View style={styles.aiReplyCard}>
-          <Text style={[styles.heading, { fontSize: fs(17) }]}>Conversation Threads</Text>
+          <View style={styles.headerBetween}>
+            <Text style={[styles.heading, { fontSize: fs(17) }]}>Conversation Threads</Text>
+            <TouchableOpacity
+              onPress={() => {
+                Alert.alert(
+                  'Clear AI History',
+                  'Delete all saved Landlord AI conversation threads on this device?',
+                  [
+                    { text: 'Cancel', style: 'cancel' },
+                    {
+                      text: 'Clear All',
+                      style: 'destructive',
+                      onPress: async () => {
+                        const fresh: AiThread = {
+                          id: `ll-th-${Date.now()}`,
+                          title: 'New Conversation',
+                          turns: [],
+                          updatedAt: new Date().toISOString(),
+                        };
+                        await AsyncStorage.removeItem(storageKey).catch(() => {});
+                        await persistThreads([fresh]);
+                        setActiveThreadId(fresh.id);
+                        setThreadModalOpen(false);
+                      },
+                    },
+                  ]
+                );
+              }}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 6,
+                backgroundColor: '#FEF2F2',
+                borderWidth: 1,
+                borderColor: '#FECACA',
+              }}
+            >
+              <Text style={{ fontSize: fs(11.5), fontWeight: '700', color: '#B42318' }}>
+                🗑 Clear History
+              </Text>
+            </TouchableOpacity>
+          </View>
           <Text style={{ fontSize: fs(12), color: COLORS.slate }}>
             Select an existing AI thread or start a new portfolio conversation.
           </Text>
@@ -335,15 +506,35 @@ export const LandlordAiWorkspaceView: React.FC<{
               <StatusBadge label="Portfolio Intelligence" tone="success" icon="cpu" />
               <ReadAloudButton speechText={turn.reply} />
             </View>
-            <MobileMarkdownStream
-              content={turn.reply}
-              animate={false}
-            />
+            {(() => {
+              const rawReply = turn.reply || '';
+              const nextStepsMatch = rawReply.match(
+                /(^|\n)(###\s*(?:Next\s+Steps|Key\s+Takeaways\s*&\s*Next\s+Steps)\b[\s\S]*)$/i
+              );
+              const hasCharts = (turn.charts || []).length > 0;
+              const mainBody =
+                hasCharts && nextStepsMatch
+                  ? rawReply.slice(0, nextStepsMatch.index).trim()
+                  : rawReply;
+              const nextStepsBody =
+                hasCharts && nextStepsMatch ? nextStepsMatch[2].trim() : '';
 
-            {/* Inline Donut / Bar Charts */}
-            {(turn.charts || []).map((ch, i) => (
-              <AiInlineChartCard key={i} chart={ch} />
-            ))}
+              return (
+                <>
+                  <MobileMarkdownStream content={mainBody} animate={false} />
+
+                  {/* Inline Donut / Bar Charts — placed right after Direct Answer & Analysis */}
+                  {(turn.charts || []).map((ch, i) => (
+                    <AiInlineChartCard key={i} chart={ch} />
+                  ))}
+
+                  {/* Next Steps — rendered after Charts and right above tied Follow-Up Questions */}
+                  {nextStepsBody ? (
+                    <MobileMarkdownStream content={nextStepsBody} animate={false} />
+                  ) : null}
+                </>
+              );
+            })()}
 
             {/* Public Market Comparable Links if returned */}
             {(turn.recommendedAds || []).length > 0 ? (
@@ -363,6 +554,194 @@ export const LandlordAiWorkspaceView: React.FC<{
                     </Text>
                   </TouchableOpacity>
                 ))}
+              </View>
+            ) : null}
+
+            {/* Human-in-the-Loop Tenant Outreach Approval Cards */}
+            {(turn.pendingApprovals || []).length > 0 ? (
+              <View style={{ gap: 10, marginTop: 8 }}>
+                {(turn.pendingApprovals || []).map((draft) => {
+                  const st = getApprovalState(draft);
+                  const isPending = st.status === 'PendingApproval';
+                  const isApproved = st.status === 'ApprovedAndSent';
+                  const isRejected = st.status === 'Rejected';
+                  const channelOptions = [
+                    { key: 'Email', label: 'Email' },
+                    { key: 'DirectChat', label: 'Direct Chat' },
+                    { key: 'Notification', label: 'Notification' },
+                  ];
+                  return (
+                    <View
+                      key={draft.approvalId}
+                      style={{
+                        borderRadius: 10,
+                        borderWidth: 1,
+                        borderColor: isApproved ? '#A7DFC0' : isRejected ? '#D8DFDB' : '#F0D38A',
+                        backgroundColor: isApproved ? '#EEF8F2' : isRejected ? '#F6F7F6' : '#FFFDF5',
+                        padding: 12,
+                        gap: 8,
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <Text style={{ fontSize: fs(11.5), fontWeight: '800', color: COLORS.forest, flex: 1 }}>
+                          TENANT OUTREACH APPROVAL REQUIRED
+                        </Text>
+                        <View
+                          style={{
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            borderRadius: 999,
+                            backgroundColor: isApproved ? COLORS.deepGreen : isRejected ? '#65716B' : '#F59E0B',
+                          }}
+                        >
+                          <Text style={{ color: '#FFFFFF', fontSize: fs(10), fontWeight: '800' }}>
+                            {isApproved ? 'Approved & Sent' : isRejected ? 'Cancelled' : 'Awaiting Approval'}
+                          </Text>
+                        </View>
+                      </View>
+
+                      <Text style={{ fontSize: fs(12), color: COLORS.charcoal }}>
+                        To: <Text style={{ fontWeight: '800' }}>{draft.tenantName}</Text>
+                        {draft.tenantEmail ? ` (${draft.tenantEmail})` : ''}
+                        {draft.propertyName
+                          ? ` • ${draft.propertyName}${draft.apartment ? ` — ${draft.apartment}` : ''}`
+                          : ''}
+                      </Text>
+
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                        {channelOptions.map((opt) => {
+                          const active = st.channels.includes(opt.key);
+                          return (
+                            <TouchableOpacity
+                              key={opt.key}
+                              disabled={!isPending || st.submitting}
+                              onPress={() => {
+                                const next = active
+                                  ? st.channels.filter((c) => c !== opt.key)
+                                  : [...st.channels, opt.key];
+                                patchApprovalState(draft, { channels: next, error: null });
+                              }}
+                              style={{
+                                paddingHorizontal: 10,
+                                paddingVertical: 5,
+                                borderRadius: 6,
+                                borderWidth: 1,
+                                borderColor: active ? COLORS.forest : '#CDD6D1',
+                                backgroundColor: active ? COLORS.forest : '#FFFFFF',
+                                opacity: !isPending || st.submitting ? 0.65 : 1,
+                              }}
+                            >
+                              <Text style={{ fontSize: fs(11), fontWeight: '700', color: active ? '#FFFFFF' : COLORS.charcoal }}>
+                                {active ? '✓ ' : '+ '}
+                                {opt.label}
+                              </Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </View>
+
+                      <View style={{ gap: 4 }}>
+                        <Text style={{ fontSize: fs(10.5), fontWeight: '800', color: '#5B6862' }}>SUBJECT</Text>
+                        <TextInput
+                          editable={isPending && !st.submitting}
+                          value={st.subject}
+                          onChangeText={(txt) => patchApprovalState(draft, { subject: txt })}
+                          style={{
+                            borderWidth: 1,
+                            borderColor: '#CDD6D1',
+                            borderRadius: 6,
+                            backgroundColor: isPending ? '#FFFFFF' : '#F3F5F4',
+                            paddingHorizontal: 10,
+                            paddingVertical: 7,
+                            fontSize: fs(12),
+                            color: '#102820',
+                          }}
+                        />
+                      </View>
+
+                      <View style={{ gap: 4 }}>
+                        <Text style={{ fontSize: fs(10.5), fontWeight: '800', color: '#5B6862' }}>MESSAGE BODY</Text>
+                        <TextInput
+                          editable={isPending && !st.submitting}
+                          multiline
+                          numberOfLines={4}
+                          value={st.body}
+                          onChangeText={(txt) => patchApprovalState(draft, { body: txt })}
+                          style={{
+                            borderWidth: 1,
+                            borderColor: '#CDD6D1',
+                            borderRadius: 6,
+                            backgroundColor: isPending ? '#FFFFFF' : '#F3F5F4',
+                            paddingHorizontal: 10,
+                            paddingVertical: 8,
+                            fontSize: fs(12),
+                            color: '#102820',
+                            minHeight: 84,
+                            textAlignVertical: 'top',
+                          }}
+                        />
+                      </View>
+
+                      {st.error ? (
+                        <Text style={{ fontSize: fs(11.5), fontWeight: '700', color: '#B42318' }}>{st.error}</Text>
+                      ) : null}
+
+                      {isPending ? (
+                        <View style={{ flexDirection: 'row', gap: 8, marginTop: 2 }}>
+                          <TouchableOpacity
+                            disabled={st.submitting}
+                            onPress={() => approveTenantMessage(draft)}
+                            style={{
+                              flex: 1,
+                              backgroundColor: COLORS.deepGreen,
+                              paddingVertical: 10,
+                              borderRadius: 7,
+                              alignItems: 'center',
+                              opacity: st.submitting ? 0.6 : 1,
+                            }}
+                          >
+                            <Text style={{ color: '#FFFFFF', fontSize: fs(12), fontWeight: '800' }}>
+                              {st.submitting ? 'Sending...' : 'Approve & Send'}
+                            </Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            disabled={st.submitting}
+                            onPress={() => rejectTenantMessage(draft)}
+                            style={{
+                              paddingHorizontal: 14,
+                              paddingVertical: 10,
+                              borderRadius: 7,
+                              borderWidth: 1,
+                              borderColor: '#CDD6D1',
+                              backgroundColor: '#FFFFFF',
+                              alignItems: 'center',
+                              opacity: st.submitting ? 0.6 : 1,
+                            }}
+                          >
+                            <Text style={{ color: '#4C5A54', fontSize: fs(12), fontWeight: '700' }}>Reject</Text>
+                          </TouchableOpacity>
+                        </View>
+                      ) : null}
+
+                      {isApproved && Array.isArray(st.results) && st.results.length > 0 ? (
+                        <View style={{ gap: 4, paddingTop: 6, borderTopWidth: 1, borderTopColor: '#C9E7D6' }}>
+                          {st.results.map((r, rIdx) => (
+                            <Text
+                              key={`${r.channel}-${rIdx}`}
+                              style={{
+                                fontSize: fs(11.5),
+                                color: r.delivered ? '#075B3D' : '#B45309',
+                                fontWeight: '600',
+                              }}
+                            >
+                              {r.delivered ? '✓' : '⚠'} {r.channel}: {r.detail}
+                            </Text>
+                          ))}
+                        </View>
+                      ) : null}
+                    </View>
+                  );
+                })}
               </View>
             ) : null}
 
@@ -438,11 +817,16 @@ export const LandlordAiWorkspaceView: React.FC<{
           style={[styles.composerInput, { fontSize: fs(13.5) }]}
         />
         <TouchableOpacity
-          onPress={() => askPortfolioAi()}
+          onPress={() => {
+            void askPortfolioAi();
+          }}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          activeOpacity={0.75}
           disabled={loading || !prompt.trim()}
           style={[styles.askBtn, (!prompt.trim() || loading) && { opacity: 0.5 }]}
+          accessibilityLabel="Send message to AI assistant"
         >
-          <Text style={{ color: COLORS.white, fontWeight: '800', fontSize: fs(13.5) }}>Ask</Text>
+          <Text style={{ color: COLORS.white, fontWeight: '800', fontSize: fs(13.5) }}>Send</Text>
         </TouchableOpacity>
       </View>
     </View>
@@ -617,7 +1001,48 @@ export const TenantAiHouseHuntingView: React.FC<{
           />
         </View>
         <View style={styles.aiReplyCard}>
-          <Text style={[styles.heading, { fontSize: fs(17) }]}>Saved Search Threads</Text>
+          <View style={styles.headerBetween}>
+            <Text style={[styles.heading, { fontSize: fs(17) }]}>Saved Search Threads</Text>
+            <TouchableOpacity
+              onPress={() => {
+                Alert.alert(
+                  'Clear AI Search History',
+                  'Delete all saved AI house-hunting threads on this device?',
+                  [
+                    { text: 'Cancel', style: 'cancel' },
+                    {
+                      text: 'Clear All',
+                      style: 'destructive',
+                      onPress: async () => {
+                        const fresh: AiThread = {
+                          id: `hh-th-${Date.now()}`,
+                          title: 'House Search 1',
+                          turns: [],
+                          updatedAt: new Date().toISOString(),
+                        };
+                        await AsyncStorage.removeItem(storageKey).catch(() => {});
+                        await saveThreads([fresh]);
+                        setActiveThreadId(fresh.id);
+                        setThreadModalOpen(false);
+                      },
+                    },
+                  ]
+                );
+              }}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 6,
+                backgroundColor: '#FEF2F2',
+                borderWidth: 1,
+                borderColor: '#FECACA',
+              }}
+            >
+              <Text style={{ fontSize: fs(11.5), fontWeight: '700', color: '#B42318' }}>
+                🗑 Clear History
+              </Text>
+            </TouchableOpacity>
+          </View>
           <View style={{ gap: 8, marginTop: 8 }}>
             {threads.map((th) => (
               <TouchableOpacity
@@ -880,12 +1305,17 @@ export const TenantAiHouseHuntingView: React.FC<{
             style={[styles.composerInput, { fontSize: fs(14) }]}
           />
           <TouchableOpacity
-            onPress={() => runSearch()}
+            onPress={() => {
+              void runSearch();
+            }}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            activeOpacity={0.75}
             disabled={searching || !query.trim()}
             style={[styles.askBtn, (!query.trim() || searching) && { opacity: 0.5 }]}
+            accessibilityLabel="Send house hunting query"
           >
             <Text style={{ color: COLORS.white, fontWeight: '800', fontSize: fs(13.5) }}>
-              Search
+              Send
             </Text>
           </TouchableOpacity>
         </View>

@@ -1069,7 +1069,7 @@ export const App: React.FC = () => {
         {/* Subtle Executive Footer */}
         <footer className="relative z-10 border-t border-white/10 bg-black/15 py-4 px-4 sm:px-6 lg:px-8 text-[11.5px] text-emerald-100/75">
           <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
-            <span>© {new Date().getFullYear()} OgaLandLord® Nigeria · Executive Governance Console</span>
+            <span>© {new Date().getFullYear()} Oga-Landlord® Nigeria · Executive Governance Console</span>
             <span>All privileged sign-ins and configuration updates are recorded in the immutable audit log.</span>
           </div>
         </footer>

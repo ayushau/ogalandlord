@@ -140,7 +140,7 @@ export function renderInlineNativeMarkdown(
  * Cross-platform React Native (iOS / Android / Web) port of Web's `ChatGptMarkdownStream`.
  * Renders headings, bold, italics, inline code, fenced code blocks, bullet lists,
  * numbered lists, callout blocks, tables, clickable links, and word-by-word streaming
- * with the exact same typography and brand colors as the OgaLandLord web portals.
+ * with the exact same typography and brand colors as the Oga-Landlord web portals.
  */
 export const MobileMarkdownStream: React.FC<MobileMarkdownStreamProps> = ({
   content,

@@ -88,16 +88,27 @@ export default function App() {
     setActiveOrgId(firstOrgId);
   };
 
-  const handleLogout = async () => {
-    try {
-      await mobileApiFetch('/auth/logout', { method: 'POST' }).catch(() => {});
-    } finally {
-      await clearStoredSession();
-      setToken(null);
-      setUser(null);
-      setActiveOrgId(null);
-      setGuestScreen('landing');
-    }
+  const handleLogout = () => {
+    // Immediately redirect to the home/landing screen (0ms wait), and revoke/clear session in background
+    const tokenSnap = token;
+    setToken(null);
+    setUser(null);
+    setActiveOrgId(null);
+    setGuestScreen('landing');
+
+    (async () => {
+      try {
+        if (tokenSnap) {
+          await mobileApiFetch('/auth/logout', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${tokenSnap}` },
+            timeoutMs: 6000,
+          }).catch(() => {});
+        }
+      } finally {
+        await clearStoredSession().catch(() => {});
+      }
+    })();
   };
 
   const lockedPortal = user ? resolveLockedPortalForUser(user) : null;

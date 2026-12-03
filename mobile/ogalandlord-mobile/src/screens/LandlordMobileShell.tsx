@@ -4,6 +4,7 @@ import {
   RefreshControl,
   SafeAreaView,
   ScrollView,
+  StatusBar,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -51,6 +52,7 @@ import { LandlordAiWorkspaceView } from '../features/shared/AiAndDiscoveryViews'
 import {
   LandlordReceivablesMobileView,
   MobileLandlordReceivablesData,
+  PaidPaymentsHistoryMobileView,
 } from '../features/shared/BillsAndReceivablesViews';
 
 type LandlordMainTab = 'home' | 'properties' | 'tenants' | 'payments';
@@ -58,6 +60,7 @@ type LandlordMoreScreen =
   | null
   | 'analytics'
   | 'receivables'
+  | 'payments_received'
   | 'ai'
   | 'messages'
   | 'maintenance'
@@ -248,16 +251,20 @@ export const LandlordMobileShell: React.FC<{
     setNotifModalOpen(false);
   };
 
+  const [directChatRequest, setDirectChatRequest] = useState<{
+    tenancyId: string;
+    title?: string;
+    stamp: number;
+  } | null>(null);
+
   const handleOpenDirectChatForTenancy = async (tenancyId: string) => {
-    try {
-      const conv = await mobileApiFetch<any>('/landlord/message-tenant', {
-        method: 'POST',
-        organisationId: activeOrgId,
-        body: { tenancyId },
-      });
-      setTargetConvId(conv?.id || null);
-      setMoreScreen('messages');
-    } catch {}
+    const matched = tenancies.find((t) => t.id === tenancyId);
+    const title = matched
+      ? `${matched.tenantName || 'Tenant'}${matched.propertyName ? ` (${matched.propertyName})` : ''}`
+      : 'Tenant Chat';
+    setTargetConvId(null);
+    setDirectChatRequest({ tenancyId, title, stamp: Date.now() });
+    setMoreScreen('messages');
   };
 
   const handleVoiceUtterance = (utterance: string) => {
@@ -315,6 +322,27 @@ export const LandlordMobileShell: React.FC<{
   const containerCenterStyle = contentMaxWidth
     ? ({ width: '100%', maxWidth: contentMaxWidth, alignSelf: 'center' } as const)
     : undefined;
+
+  if (moreScreen === 'messages' && !notifModalOpen && !voiceModalOpen && !moreDrawerOpen) {
+    return (
+      <MessagingAndCommunityView
+        role="landlord"
+        currentUserId={user.id}
+        currentUserName={`${user.firstName} ${user.lastName}`}
+        organisationId={activeOrgId}
+        properties={properties}
+        initialConversationId={targetConvId}
+        directChatRequest={directChatRequest}
+        onUnreadCleared={refreshNotificationsOnly}
+        onCloseToDashboard={() => {
+          setTargetConvId(null);
+          setDirectChatRequest(null);
+          setMoreScreen(null);
+          setMainTab('home');
+        }}
+      />
+    );
+  }
 
   return (
     <SafeAreaView style={styles.safeRoot}>
@@ -381,6 +409,7 @@ export const LandlordMobileShell: React.FC<{
         ref={scrollRef}
         style={{ flex: 1 }}
         contentContainerStyle={{ paddingBottom: 28 }}
+        keyboardShouldPersistTaps="always"
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -467,6 +496,7 @@ export const LandlordMobileShell: React.FC<{
               {[
                 ['bar-chart-2', 'Portfolio Analytics', 'Charts & KPIs by period — bills, repairs, rent & occupancy', () => setMoreScreen('analytics')],
                 ['credit-card', 'Upcoming Receivables', 'Per-tenant service bills, overdue & receipt confirmation', () => setMoreScreen('receivables')],
+                ['check-circle', 'Payments Received', 'View all confirmed tenant payments & filter by date range', () => setMoreScreen('payments_received')],
                 ['cpu', 'Landlord AI Assistant', 'Portfolio insights, charts & peer benchmarks', () => setMoreScreen('ai')],
                 ['message-square', 'Messages & Community Rooms', 'Direct tenant chat & estate rooms', () => setMoreScreen('messages')],
                 ['tool', 'Maintenance Triage', 'Assign contractors & resolve repair tickets', () => setMoreScreen('maintenance')],
@@ -539,6 +569,11 @@ export const LandlordMobileShell: React.FC<{
                 organisationId={activeOrgId}
                 onOpenChatWithTenant={handleOpenDirectChatForTenancy}
               />
+            ) : moreScreen === 'payments_received' ? (
+              <PaidPaymentsHistoryMobileView
+                mode="landlord"
+                organisationId={activeOrgId}
+              />
             ) : moreScreen === 'ai' ? (
               <LandlordAiWorkspaceView
                 organisationId={activeOrgId}
@@ -552,7 +587,14 @@ export const LandlordMobileShell: React.FC<{
                 organisationId={activeOrgId}
                 properties={properties}
                 initialConversationId={targetConvId}
+                directChatRequest={directChatRequest}
                 onUnreadCleared={refreshNotificationsOnly}
+                onCloseToDashboard={() => {
+                  setTargetConvId(null);
+                  setDirectChatRequest(null);
+                  setMoreScreen(null);
+                  setMainTab('home');
+                }}
               />
             ) : moreScreen === 'maintenance' ? (
               <LandlordMaintenanceView
@@ -936,7 +978,7 @@ const styles = StyleSheet.create({
   topHeader: {
     backgroundColor: COLORS.forest,
     paddingHorizontal: 12,
-    paddingTop: Platform.OS === 'android' ? 12 : 9,
+    paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 34) + 10 : 9,
     paddingBottom: 10,
     borderBottomWidth: 1,
     borderBottomColor: '#0B2921',

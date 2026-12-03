@@ -86,7 +86,7 @@ export interface WarningConfirmDialogProps extends Omit<WarningConfirmOptions, '
 }
 
 /**
- * Branded OgaLandLord warning & delete confirmation modal replacing native browser `window.confirm` / `alert`.
+ * Branded Oga-Landlord warning & delete confirmation modal replacing native browser `window.confirm` / `alert`.
  */
 export const WarningConfirmDialog: React.FC<WarningConfirmDialogProps> = ({
   open,
@@ -412,7 +412,7 @@ export const StyledPromptDialog: React.FC<{
                     ? 'Action Confirmation'
                     : tone === 'warning'
                       ? 'Review Required'
-                      : 'OgaLandLord Action')}
+                      : 'Oga-Landlord Action')}
               </span>
               <h3 className="text-base font-extrabold text-[#17211D] leading-snug">
                 {options.title}

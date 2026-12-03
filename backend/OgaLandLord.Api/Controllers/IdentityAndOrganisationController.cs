@@ -266,7 +266,7 @@ public class IdentityAndOrganisationController : ControllerBase
 
         var (sent, _) = await _email.SendTemplatedEmailAsync(
             email,
-            "Your OgaLandLord® Registration Verification Code",
+            "Your Oga-Landlord® Registration Verification Code",
             "otp-verification.html",
             new Dictionary<string, string>
             {
@@ -459,19 +459,19 @@ public class IdentityAndOrganisationController : ControllerBase
             SystemRole.FinanceOfficer or
             SystemRole.MaintenanceOfficer or
             SystemRole.PropertyAgent => (
-                "Welcome to OgaLandLord® — Your Landlord & Property Management Suite is Ready",
+                "Welcome to Oga-Landlord® — Your Landlord & Property Management Suite is Ready",
                 "registration-welcome-landlord.html",
                 "/landlord",
                 "Landlord & Property Manager"),
 
             SystemRole.Tenant => (
-                "Welcome to OgaLandLord® — Your Free Tenant Portal is Ready",
+                "Welcome to Oga-Landlord® — Your Free Tenant Portal is Ready",
                 "registration-welcome-tenant.html",
                 "/tenant",
                 "Existing Tenant"),
 
             _ => (
-                "Welcome to OgaLandLord® — Your Tenant Portal & AI House Hunting Are Ready",
+                "Welcome to Oga-Landlord® — Your Tenant Portal & AI House Hunting Are Ready",
                 "registration-welcome-prospective-tenant.html",
                 "/tenant",
                 "Tenant")
@@ -512,7 +512,7 @@ public class IdentityAndOrganisationController : ControllerBase
 
             await _email.SendTemplatedEmailAsync(
                 user.Email,
-                "Your OgaLandLord® Security Verification Code",
+                "Your Oga-Landlord® Security Verification Code",
                 "otp-verification.html",
                 new Dictionary<string, string>
                 {
@@ -548,7 +548,7 @@ public class IdentityAndOrganisationController : ControllerBase
             if (!activeRecentCooldown)
             {
                 var profile = await _db.UserProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == user.Id, ct);
-                string resetCode = GenerateStrongResetCode();
+                string resetCode = GenerateSixDigitOtp();
                 user.PasswordResetToken = _tokens.ComputeSha256(resetCode);
                 user.PasswordResetExpiresAtUtc = DateTime.UtcNow.AddMinutes(30);
                 user.PasswordResetFailedAttempts = 0;
@@ -558,7 +558,7 @@ public class IdentityAndOrganisationController : ControllerBase
                 string webBase = ResolveWebBaseUrl();
                 await _email.SendTemplatedEmailAsync(
                     user.Email,
-                    "Reset Your OgaLandLord® Password",
+                    "Reset Your Oga-Landlord® Password",
                     "forgot-password.html",
                     new Dictionary<string, string>
                     {
@@ -634,7 +634,7 @@ public class IdentityAndOrganisationController : ControllerBase
         string webBase = ResolveWebBaseUrl();
         await _email.SendTemplatedEmailAsync(
             user.Email,
-            "OgaLandLord® Security Confirmation — Password Changed",
+            "Oga-Landlord® Security Confirmation — Password Changed",
             "password-changed.html",
             new Dictionary<string, string>
             {
@@ -675,7 +675,7 @@ public class IdentityAndOrganisationController : ControllerBase
         string webBase = ResolveWebBaseUrl();
         await _email.SendTemplatedEmailAsync(
             user.Email,
-            "OgaLandLord® Security Confirmation — Password Changed",
+            "Oga-Landlord® Security Confirmation — Password Changed",
             "password-changed.html",
             new Dictionary<string, string>
             {
@@ -747,15 +747,17 @@ public class IdentityAndOrganisationController : ControllerBase
             bool usesDefaultSeededPassword = (isNonAdminDemo || isDemoPhone) &&
                                              _hasher.VerifyPassword("password", user.PasswordHash);
 
-            if (isNonAdminDemo || isDemoPhone || (isProdHost && usesDefaultSeededPassword))
+            // Only block accounts still using the weak default seeded password ("password").
+            // Never expose internal demo/bootstrap/environment details to public users.
+            if (usesDefaultSeededPassword)
             {
-                _audit.LogSecurityEvent("DemoLoginBlockedInLive", "Warning", $"Blocked demo/default-credential login attempt for {user.Email} in Live/Production mode.", user.Id);
+                _audit.LogSecurityEvent("DemoLoginBlockedInLive", "Warning", $"Blocked default-credential login attempt for {user.Email} in Live/Production mode.", user.Id);
                 await _db.SaveChangesAsync(ct);
                 return StatusCode(403, new ApiEnvelope<AuthTokensDto>(
                     false,
                     null,
-                    "Demo accounts and default bootstrap passwords are disabled in Live/Production mode. Please sign in with a verified production account or reset the bootstrap password.",
-                    "DEMO_DISABLED_IN_LIVE",
+                    "Please reset your password before signing in, or check your login credentials.",
+                    "PASSWORD_RESET_REQUIRED",
                     _currentUser.CorrelationId));
             }
         }
@@ -1310,7 +1312,7 @@ public class IdentityAndOrganisationController : ControllerBase
         string webBase = ResolveWebBaseUrl();
         await _email.SendTemplatedEmailAsync(
             inv.Email,
-            $"You're Invited to Join {org.Name} on OgaLandLord®",
+            $"You're Invited to Join {org.Name} on Oga-Landlord®",
             "staff-invitation.html",
             new Dictionary<string, string>
             {
@@ -1490,7 +1492,7 @@ public class IdentityAndOrganisationController : ControllerBase
             user.Id,
             user.Email,
             user.PhoneNumber,
-            profile?.FirstName ?? "OgaLandLord",
+            profile?.FirstName ?? "Oga-Landlord",
             profile?.LastName ?? "User",
             user.EmailVerified,
             user.PhoneVerified,

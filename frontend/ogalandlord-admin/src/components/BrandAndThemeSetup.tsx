@@ -16,7 +16,7 @@ const THEME_PRESETS: Array<{
 }> = [
   {
     id: 'default',
-    label: 'OgaLandLord Executive Forest (Default)',
+    label: 'Oga-Landlord Executive Forest (Default)',
     note: 'Current production design theme',
     patch: { ...DEFAULT_BRAND_THEME },
   },
@@ -142,7 +142,7 @@ export const BrandAndThemeSetup: React.FC<{
       });
       setForm({ ...DEFAULT_BRAND_THEME, ...def });
       applyBrand(def);
-      onBanner('Restored default OgaLandLord Executive Forest design theme & uniform logo.');
+      onBanner('Restored default Oga-Landlord Executive Forest design theme & uniform logo.');
     } catch (e: any) {
       setError(e?.message || 'Unable to reset brand theme.');
     } finally {
@@ -200,7 +200,7 @@ export const BrandAndThemeSetup: React.FC<{
           </h2>
           <p className="text-xs text-white/85">
             Changes saved here apply uniformly across the Web Portal, Admin Console, and Android/iOS Mobile App.
-            The current OgaLandLord Executive Forest design theme is stored as the default.
+            The current Oga-Landlord Executive Forest design theme is stored as the default.
           </p>
         </div>
 
@@ -280,7 +280,7 @@ export const BrandAndThemeSetup: React.FC<{
                     : 'bg-white text-[#17211D] border-[#DCE5E0]'
                 }`}
               >
-                Uniform OgaLandLord Web Logo (Default)
+                Uniform Oga-Landlord Web Logo (Default)
               </button>
               <button
                 type="button"

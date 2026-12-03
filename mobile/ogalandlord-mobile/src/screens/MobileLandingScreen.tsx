@@ -38,7 +38,7 @@ const MOBILE_FAQS = [
   },
   {
     q: 'Are rent or service bills collected inside the app?',
-    a: 'No. Rent, caution deposits, and recurring utility/service bills are settled directly between tenant and landlord off-platform. OgaLandLord records receipts, confirmations, and analytics.',
+    a: 'No. Rent, caution deposits, and recurring utility/service bills are settled directly between tenant and landlord off-platform. Oga-Landlord records receipts, confirmations, and analytics.',
   },
   {
     q: 'What can landlords track in Portfolio Analytics?',
@@ -382,7 +382,7 @@ export const MobileLandingScreen: React.FC<{
           {/* Clean Footer CTA */}
           <View style={styles.footerBar}>
             <Text style={{ fontSize: fs(11.5), color: COLORS.slate, textAlign: 'center' }}>
-              © {new Date().getFullYear()} OgaLandLord · Built for Nigerian Property Owners &amp; Residents
+              © {new Date().getFullYear()} Oga-Landlord · Built for Nigerian Property Owners &amp; Residents
             </Text>
           </View>
         </View>

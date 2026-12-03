@@ -14,7 +14,7 @@ export async function registerForPushNotificationsAsync(): Promise<string | null
 
     if (Platform.OS === 'android') {
       await Notifications.setNotificationChannelAsync('default', {
-        name: 'OgaLandLord alerts',
+        name: 'Oga-Landlord alerts',
         importance: Notifications.AndroidImportance.HIGH,
         lightColor: '#16845B',
       });

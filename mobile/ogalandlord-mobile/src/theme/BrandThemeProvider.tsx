@@ -25,11 +25,11 @@ export interface MobileBrandTheme {
 }
 
 export const DEFAULT_MOBILE_BRAND_THEME: MobileBrandTheme = {
-  brandName: 'OgaLandLord',
+  brandName: 'Oga-Landlord',
   tagline: 'Property & Rental Intelligence',
   logoMode: 'default-web-logo',
   customLogoUrl: null,
-  themeName: 'OgaLandLord Executive Forest (Default)',
+  themeName: 'Oga-Landlord Executive Forest (Default)',
   primaryColor: '#123D32',
   secondaryColor: '#16845B',
   deepAccentColor: '#075B3D',

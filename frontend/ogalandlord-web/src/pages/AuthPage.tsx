@@ -138,7 +138,7 @@ export const LoginPage: React.FC = () => {
 
   const headingTitle =
     mode === 'login'
-      ? 'Sign in to OgaLandLord'
+      ? 'Sign in to Oga-Landlord'
       : mode === 'forgot'
       ? 'Recover Your Account Password'
       : mode === 'reset'
@@ -343,7 +343,7 @@ export const LoginPage: React.FC = () => {
         )}
 
         <div className="text-center text-xs text-[#65716B] pt-2">
-          New to OgaLandLord?{' '}
+          New to Oga-Landlord?{' '}
           <Link to="/register" className="font-bold text-[#16845B] hover:underline">
             Create an account
           </Link>{' '}
@@ -500,7 +500,7 @@ export const RegisterPage: React.FC = () => {
         <div>
           <h2 className="text-xl font-extrabold text-[#17211D]">
             {step === 'details'
-              ? 'Create Your OgaLandLord Account'
+              ? 'Create Your Oga-Landlord Account'
               : step === 'otp'
               ? 'Enter Your Verification Code'
               : 'Create Your Password'}
@@ -782,7 +782,7 @@ export const AcceptInvitationPage: React.FC = () => {
     <PublicAuthLayout
       badgeLabel="Consent-First Tenancy Onboarding"
       heading="Accept Your Landlord Tenancy Invitation"
-      subheading="Activate your always-free OgaLandLord Tenant Portal to review your tenancy agreement, track maintenance repairs, and communicate with your landlord."
+      subheading="Activate your always-free Oga-Landlord Tenant Portal to review your tenancy agreement, track maintenance repairs, and communicate with your landlord."
     >
       <div className="space-y-4">
         <BrandLogo size="md" />
@@ -791,7 +791,7 @@ export const AcceptInvitationPage: React.FC = () => {
         </h2>
         <p className="text-xs text-[#65716B] leading-relaxed">
           Enter the Tenancy Invitation Code (<code className="font-mono">OGL-INV-...</code>) sent
-          to your email when your landlord created your tenancy. OgaLandLord does not collect rent
+          to your email when your landlord created your tenancy. Oga-Landlord does not collect rent
           or service charges — your Tenant Portal is completely free.
         </p>
 

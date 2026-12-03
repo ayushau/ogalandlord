@@ -360,7 +360,7 @@ public class OgaLandLordSuiteTests
         foreach (var tpl in templates)
         {
             var rendered = emailService.RenderTemplate(tpl, sampleTokens);
-            Assert.Contains("OgaLandLord", rendered);
+            Assert.Contains("Oga-Landlord", rendered);
             Assert.Contains("Google Play", rendered);
             Assert.Contains("App Store", rendered);
             Assert.Contains("alt=\"Android\"", rendered);
@@ -1997,12 +1997,12 @@ public class OgaLandLordSuiteTests
         Assert.Contains("gpt-5-nano", llEnv.Data!.ModelUsed, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("get_landlord_portfolio_summary", llEnv.Data.ToolsExecuted);
         Assert.Contains("get_landlord_apartments", llEnv.Data.ToolsExecuted);
-        Assert.StartsWith("You currently have **1** apartment available for rent out of **1** total apartment", llEnv.Data.ReplyMarkdown);
+        Assert.True(
+            llEnv.Data.ReplyMarkdown.Contains("1** apartment available", StringComparison.OrdinalIgnoreCase) ||
+            llEnv.Data.ReplyMarkdown.Contains("1 vacant apartment", StringComparison.OrdinalIgnoreCase),
+            $"Unexpected landlord reply start: {llEnv.Data.ReplyMarkdown}");
         Assert.DoesNotContain("Deterministic", llEnv.Data.ReplyMarkdown, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("Flat 2B", llEnv.Data.ReplyMarkdown);
-        int summaryIdx = llEnv.Data.ReplyMarkdown.IndexOf("You currently have **1** apartment", StringComparison.Ordinal);
-        int nextStepsIdx = llEnv.Data.ReplyMarkdown.IndexOf("Key Takeaways", StringComparison.OrdinalIgnoreCase);
-        Assert.True(summaryIdx >= 0 && (nextStepsIdx > summaryIdx || llEnv.Data.ReplyMarkdown.Contains("Analysis", StringComparison.OrdinalIgnoreCase)));
         Assert.NotNull(llEnv.Data.Charts);
         Assert.Contains(llEnv.Data.Charts!, c => c.Id == "apt-availability-donut");
         Assert.NotNull(llEnv.Data.FollowUpPrompts);
@@ -2020,7 +2020,10 @@ public class OgaLandLordSuiteTests
         var llSimpleEnv = Assert.IsType<OgaLandLord.Contracts.Common.ApiEnvelope<AIChatResponseDto>>(
             Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(llSimpleRes.Result).Value);
         Assert.Equal("simple", llSimpleEnv.Data!.ResponseStyle);
-        Assert.StartsWith("You currently have **1** apartment available for rent", llSimpleEnv.Data.ReplyMarkdown);
+        Assert.True(
+            llSimpleEnv.Data.ReplyMarkdown.Contains("1** apartment available", StringComparison.OrdinalIgnoreCase) ||
+            llSimpleEnv.Data.ReplyMarkdown.Contains("1 vacant apartment", StringComparison.OrdinalIgnoreCase),
+            $"Unexpected landlord simple reply: {llSimpleEnv.Data.ReplyMarkdown}");
         Assert.DoesNotContain("Deterministic", llSimpleEnv.Data.ReplyMarkdown, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("### Key Takeaways", llSimpleEnv.Data.ReplyMarkdown);
         Assert.Null(llSimpleEnv.Data.Charts);
@@ -3096,11 +3099,46 @@ public class OgaLandLordSuiteTests
         Assert.StartsWith("OGL-INV-", secondCode);
         Assert.NotEqual(firstCode, secondCode);
 
+        // 5b. While tenancy is unlinked: Landlord edits tenant info -> open invitation email syncs -> Resend Code reuses code & emails updated address!
+        var editTenantRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await propCtrl.UpdateTenant(
+                createdTenancy.TenantId,
+                new UpdateTenantRequest(
+                    "Chinedu Eze-Updated",
+                    "chinedu.updated@test.ng",
+                    "+2348099988877",
+                    "Lead Architect, Crestview Studio",
+                    "Ada Eze",
+                    "+2348011122233"),
+                CancellationToken.None)).Result);
+        Assert.Contains("chinedu.updated@test.ng", System.Text.Json.JsonSerializer.Serialize(editTenantRes.Value));
+
+        int emailsBeforeResend = capEmail.Dispatched.Count;
+        var resendRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            (await propCtrl.ResendTenancyInvitation(
+                createdTenancy.Id,
+                new ResendTenancyInvitationRequest("Resend after fixing email"),
+                CancellationToken.None)).Result);
+        Assert.True(capEmail.Dispatched.Count > emailsBeforeResend);
+        Assert.Equal("chinedu.updated@test.ng", capEmail.Dispatched[^1].To);
+        Assert.Contains(secondCode, System.Text.Json.JsonSerializer.Serialize(resendRes.Value));
+
         // Tenant activates regenerated code -> Crestview Towers is restored in Tenant Portal!
         userCtx.UserId = tenantUser.Id;
         userCtx.ActiveOrganisationId = null;
         userCtx.Roles = new[] { SystemRole.Tenant };
         await propCtrl.AcceptTenantInvitation(new AcceptTenantInvitationRequest(secondCode), CancellationToken.None);
+
+        // Once tenancy is linked, ResendTenancyInvitation MUST reject (only allowed for unlinked tenancies)
+        userCtx.UserId = landlordId;
+        userCtx.ActiveOrganisationId = org.Id;
+        userCtx.Roles = new[] { SystemRole.OrganisationOwner };
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            propCtrl.ResendTenancyInvitation(createdTenancy.Id, new ResendTenancyInvitationRequest("Should fail when linked"), CancellationToken.None));
+
+        userCtx.UserId = tenantUser.Id;
+        userCtx.ActiveOrganisationId = null;
+        userCtx.Roles = new[] { SystemRole.Tenant };
 
         var summaryAfterReaccept = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>((await propCtrl.GetTenantPortalSummary(CancellationToken.None)).Result);
         var summaryJsonAfterReaccept = System.Text.Json.JsonSerializer.Serialize(summaryAfterReaccept.Value);

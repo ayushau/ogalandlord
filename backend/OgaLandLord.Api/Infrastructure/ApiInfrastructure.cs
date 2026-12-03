@@ -552,83 +552,107 @@ public class SignalRRealtimeMessenger : IRealtimeMessenger
         _scopeFactory = scopeFactory;
     }
 
-    public async Task BroadcastConversationMessageAsync(Guid conversationId, object messagePayload, CancellationToken ct = default)
+    public Task BroadcastConversationMessageAsync(Guid conversationId, object messagePayload, CancellationToken ct = default)
     {
-        var targetGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        // Fire-and-forget on a background task with a short timeout so HTTP chat endpoints return immediately
+        _ = Task.Run(async () =>
         {
-            $"conv:{conversationId}"
-        };
-
-        try
-        {
-            using var scope = _scopeFactory.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<IAppDbContext>();
-            var memberIds = await db.ConversationMembers.AsNoTracking()
-                .Where(m => m.ConversationId == conversationId && !m.IsBlocked)
-                .Select(m => m.UserId)
-                .ToListAsync(ct);
-
-            foreach (var uid in memberIds)
+            try
             {
-                targetGroups.Add($"user:{uid}");
-            }
-        }
-        catch
-        {
-            // Fallback to conversation group if scope lookup fails
-        }
+                using var bgCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                var targetGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    $"conv:{conversationId}"
+                };
 
-        var clients = _hub.Clients.Groups(targetGroups.ToList());
-        await Task.WhenAll(
-            clients.SendAsync("ReceiveConversationMessage", messagePayload, ct),
-            clients.SendAsync("ReceiveMessage", messagePayload, ct));
+                try
+                {
+                    using var scope = _scopeFactory.CreateScope();
+                    var db = scope.ServiceProvider.GetRequiredService<IAppDbContext>();
+                    var memberIds = await db.ConversationMembers.AsNoTracking()
+                        .Where(m => m.ConversationId == conversationId && !m.IsBlocked)
+                        .Select(m => m.UserId)
+                        .ToListAsync(bgCts.Token);
+
+                    foreach (var uid in memberIds)
+                    {
+                        targetGroups.Add($"user:{uid}");
+                    }
+                }
+                catch { }
+
+                var clients = _hub.Clients.Groups(targetGroups.ToList());
+                await Task.WhenAll(
+                    clients.SendAsync("ReceiveConversationMessage", messagePayload, bgCts.Token),
+                    clients.SendAsync("ReceiveMessage", messagePayload, bgCts.Token));
+            }
+            catch { }
+        });
+        return Task.CompletedTask;
     }
 
-    public async Task BroadcastTypingStatusAsync(
+    public Task BroadcastTypingStatusAsync(
         Guid conversationId,
         Guid senderUserId,
         string senderName,
         bool isTyping,
         CancellationToken ct = default)
     {
-        var targetGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        _ = Task.Run(async () =>
         {
-            $"conv:{conversationId}"
-        };
-
-        try
-        {
-            using var scope = _scopeFactory.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<IAppDbContext>();
-            var memberIds = await db.ConversationMembers.AsNoTracking()
-                .Where(m => m.ConversationId == conversationId && !m.IsBlocked && m.UserId != senderUserId)
-                .Select(m => m.UserId)
-                .ToListAsync(ct);
-
-            foreach (var uid in memberIds)
+            try
             {
-                targetGroups.Add($"user:{uid}");
+                using var bgCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                var targetGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    $"conv:{conversationId}"
+                };
+
+                try
+                {
+                    using var scope = _scopeFactory.CreateScope();
+                    var db = scope.ServiceProvider.GetRequiredService<IAppDbContext>();
+                    var memberIds = await db.ConversationMembers.AsNoTracking()
+                        .Where(m => m.ConversationId == conversationId && !m.IsBlocked && m.UserId != senderUserId)
+                        .Select(m => m.UserId)
+                        .ToListAsync(bgCts.Token);
+
+                    foreach (var uid in memberIds)
+                    {
+                        targetGroups.Add($"user:{uid}");
+                    }
+                }
+                catch { }
+
+                var payload = new
+                {
+                    ConversationId = conversationId,
+                    SenderUserId = senderUserId,
+                    SenderName = senderName,
+                    IsTyping = isTyping,
+                    TimestampUtc = DateTime.UtcNow
+                };
+
+                await _hub.Clients.Groups(targetGroups.ToList()).SendAsync("UserTyping", payload, bgCts.Token);
             }
-        }
-        catch
-        {
-            // Fallback to conversation group
-        }
-
-        var payload = new
-        {
-            ConversationId = conversationId,
-            SenderUserId = senderUserId,
-            SenderName = senderName,
-            IsTyping = isTyping,
-            TimestampUtc = DateTime.UtcNow
-        };
-
-        await _hub.Clients.Groups(targetGroups.ToList()).SendAsync("UserTyping", payload, ct);
+            catch { }
+        });
+        return Task.CompletedTask;
     }
 
-    public Task SendUserNotificationAsync(Guid userId, object notificationPayload, CancellationToken ct = default) =>
-        _hub.Clients.Group($"user:{userId}").SendAsync("ReceiveNotification", notificationPayload, ct);
+    public Task SendUserNotificationAsync(Guid userId, object notificationPayload, CancellationToken ct = default)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var bgCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await _hub.Clients.Group($"user:{userId}").SendAsync("ReceiveNotification", notificationPayload, bgCts.Token);
+            }
+            catch { }
+        });
+        return Task.CompletedTask;
+    }
 }
 
 public class CorrelationAndExceptionMiddleware

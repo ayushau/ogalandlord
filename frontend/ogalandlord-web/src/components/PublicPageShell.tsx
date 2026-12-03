@@ -134,7 +134,7 @@ export const PublicFooter: React.FC<{ hideAppBadges?: boolean }> = ({ hideAppBad
         </div>
       </div>
       <div className="pt-6 border-t border-white/10 flex flex-wrap justify-between gap-4 text-xs text-emerald-200/70">
-        <span>© {new Date().getFullYear()} OgaLandLord® Nigeria. All rights reserved.</span>
+        <span>© {new Date().getFullYear()} Oga-Landlord® Nigeria. All rights reserved.</span>
         <span>Trusted Property &amp; Rental Intelligence Across All 36 States &amp; FCT.</span>
       </div>
     </div>

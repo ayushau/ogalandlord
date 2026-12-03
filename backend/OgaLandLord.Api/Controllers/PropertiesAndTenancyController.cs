@@ -1867,6 +1867,11 @@ public class PropertiesAndTenancyController : ControllerBase
                 RawStatus = tnc.Status
             }).ToListAsync(ct);
 
+        var allInvitations = await _db.TenantInvitations.AsNoTracking()
+            .Where(i => i.OrganisationId == orgId)
+            .OrderByDescending(i => i.CreatedAtUtc)
+            .ToListAsync(ct);
+
         // Every tenant exposed in the directory is tied to a tenancy
         var enrichedTenants = tenants
             .Select(t =>
@@ -1883,6 +1888,16 @@ public class PropertiesAndTenancyController : ControllerBase
                                  primary.RawStatus != TenancyStatus.Terminated &&
                                  primary.EndDateUtc >= now;
 
+                var latestInv = primary is null
+                    ? null
+                    : allInvitations.FirstOrDefault(i => i.DraftTenancyId == primary.Id);
+                bool invActivated = latestInv is { IsUsed: true, IsDeactivated: false } ||
+                                    (latestInv is null && t.PortalConsentAccepted);
+                bool invDeactivated = latestInv is { IsDeactivated: true };
+                string? openCode = latestInv is { IsUsed: false, IsDeactivated: false }
+                    ? latestInv.InvitationCodePreview
+                    : null;
+
                 return new
                 {
                     t.Id,
@@ -1890,7 +1905,10 @@ public class PropertiesAndTenancyController : ControllerBase
                     t.FullName,
                     t.Email,
                     t.PhoneNumber,
-                    t.PortalConsentAccepted,
+                    t.EmployerOrOccupation,
+                    t.EmergencyContactName,
+                    t.EmergencyContactPhone,
+                    PortalConsentAccepted = invActivated,
                     TenancyCount = myTenancies.Count,
                     CurrentTenancy = primary is null ? null : new
                     {
@@ -1902,6 +1920,9 @@ public class PropertiesAndTenancyController : ControllerBase
                         primary.RentAmount,
                         primary.RentFrequency,
                         IsOngoing = isOngoing,
+                        PortalConsentAccepted = invActivated,
+                        InvitationDeactivated = invDeactivated,
+                        InvitationCode = openCode,
                         DisplayStatus = isOngoing ? "Ongoing" : (primary.RawStatus == TenancyStatus.Terminated ? "Ended" : "Expired")
                     }
                 };
@@ -1909,11 +1930,28 @@ public class PropertiesAndTenancyController : ControllerBase
             .Where(x => x.TenancyCount > 0)
             .ToList();
 
-        var invitations = await _db.TenantInvitations.AsNoTracking()
-            .Where(i => i.OrganisationId == orgId && !i.IsUsed && !i.IsDeactivated)
-            .ToListAsync(ct);
+        var invitations = allInvitations
+            .Where(i => !i.IsUsed && !i.IsDeactivated)
+            .ToList();
 
         return Ok(new ApiEnvelope<object>(true, new { Tenants = enrichedTenants, PendingInvitations = invitations }));
+    }
+
+    [HttpPut("tenants/{id:guid}")]
+    public async Task<ActionResult<ApiEnvelope<object>>> UpdateTenant(
+        Guid id,
+        [FromBody] UpdateTenantRequest req,
+        CancellationToken ct)
+    {
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, null, ct);
+        var updated = await _tenancyService.UpdateTenantAsync(
+            access.OrganisationId,
+            id,
+            _currentUser.UserId!.Value,
+            req,
+            ct);
+
+        return Ok(new ApiEnvelope<object>(true, updated, $"Tenant information updated for {updated.FullName}."));
     }
 
     [HttpGet("tenancies")]
@@ -1942,6 +1980,9 @@ public class PropertiesAndTenancyController : ControllerBase
                 TenantName = ten.FullName,
                 TenantEmail = ten.Email,
                 TenantPhone = ten.PhoneNumber,
+                TenantEmployerOrOccupation = ten.EmployerOrOccupation,
+                TenantEmergencyContactName = ten.EmergencyContactName,
+                TenantEmergencyContactPhone = ten.EmergencyContactPhone,
                 ten.PortalConsentAccepted,
                 t.StartDateUtc,
                 t.EndDateUtc,
@@ -2035,6 +2076,9 @@ public class PropertiesAndTenancyController : ControllerBase
                 t.TenantName,
                 t.TenantEmail,
                 t.TenantPhone,
+                t.TenantEmployerOrOccupation,
+                t.TenantEmergencyContactName,
+                t.TenantEmergencyContactPhone,
                 PortalConsentAccepted = invActivated,
                 InvitationDeactivated = invDeactivated,
                 InvitationCode = openCode,
@@ -2798,6 +2842,24 @@ public class PropertiesAndTenancyController : ControllerBase
             $"Previous invitation code deactivated and new code ({result.InvitationCode}) generated and emailed to {result.TenantEmail}."));
     }
 
+    [HttpPost("tenancies/{id:guid}/invitation/resend")]
+    public async Task<ActionResult<ApiEnvelope<object>>> ResendTenancyInvitation(
+        Guid id,
+        [FromBody] ResendTenancyInvitationRequest? req,
+        CancellationToken ct)
+    {
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.PortfolioManagers, null, null, ct);
+        var result = await _tenancyService.ResendTenancyInvitationAsync(
+            access.OrganisationId,
+            id,
+            _currentUser.UserId!.Value,
+            req?.Reason,
+            ct);
+
+        return Ok(new ApiEnvelope<object>(true, result,
+            $"Invitation code ({result.InvitationCode}) resent to {result.TenantEmail}."));
+    }
+
     [HttpPost("tenancies/{id:guid}/renew")]
     public async Task<ActionResult<ApiEnvelope<object>>> RenewTenancy(Guid id, [FromBody] RenewTenancyRequest req, CancellationToken ct)
     {
@@ -3495,7 +3557,7 @@ public class PropertiesAndTenancyController : ControllerBase
 <body><div class='card'><h2 style='color:#123D32;margin-top:0;'>{System.Net.WebUtility.HtmlEncode(agr.Title)}</h2>
 <p><strong>Uploaded Agreement File:</strong> {System.Net.WebUtility.HtmlEncode(sf.OriginalFileName)} ({sf.ContentType}, {sf.SizeBytes:N0} bytes)</p>
 <p><strong>Version:</strong> v{agr.CurrentVersion} · <strong>Effective:</strong> {agr.EffectiveFromUtc:dd MMM yyyy} – {agr.ExpiresAtUtc:dd MMM yyyy}</p>
-<p style='font-size:13px;color:#65716B;'>Sign in to your OgaLandLord Tenant Portal to review and confirm this agreement.</p></div></body></html>";
+<p style='font-size:13px;color:#65716B;'>Sign in to your Oga-Landlord Tenant Portal to review and confirm this agreement.</p></div></body></html>";
                 return Content(fallbackHtml, "text/html; charset=utf-8");
             }
         }

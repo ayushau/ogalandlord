@@ -56,6 +56,7 @@ public class TenancyBillsAndReceivablesController : ControllerBase
     private readonly INotificationService _notifications;
     private readonly IRealtimeMessenger _realtime;
     private readonly IAuditService _audit;
+    private readonly IServiceScopeFactory? _scopeFactory;
 
     public TenancyBillsAndReceivablesController(
         IAppDbContext db,
@@ -63,7 +64,8 @@ public class TenancyBillsAndReceivablesController : ControllerBase
         IFileStorageService storage,
         INotificationService notifications,
         IRealtimeMessenger realtime,
-        IAuditService audit)
+        IAuditService audit,
+        IServiceScopeFactory? scopeFactory = null)
     {
         _db = db;
         _currentUser = currentUser;
@@ -71,6 +73,7 @@ public class TenancyBillsAndReceivablesController : ControllerBase
         _notifications = notifications;
         _realtime = realtime;
         _audit = audit;
+        _scopeFactory = scopeFactory;
     }
 
     /// <summary>
@@ -886,30 +889,6 @@ public class TenancyBillsAndReceivablesController : ControllerBase
             }
         }
 
-        await _db.SaveChangesAsync(ct);
-
-        // Notify each affected tenant via In-App & Email
-        foreach (var byTenant in bills.GroupBy(b => b.TenantId))
-        {
-            var tenant = await _db.Tenants.AsNoTracking().FirstOrDefaultAsync(t => t.Id == byTenant.Key, ct);
-            if (tenant?.UserId is Guid tenantUid && tenant.PortalConsentAccepted)
-            {
-                string titles = string.Join(", ", byTenant.Select(x => x.Title));
-                decimal sum = byTenant.Sum(x => x.Amount);
-                await _notifications.NotifyUserAsync(
-                    tenantUid,
-                    orgId,
-                    eventType: "ServiceChargeRentBillConfirmed",
-                    title: "Bill Payment Confirmed as Paid",
-                    fullBody: $"Your landlord confirmed payment for {titles} (₦{sum:N0}). Thank you!",
-                    safePushPreviewText: "Your apartment bill payment has been confirmed.",
-                    actionRoute: "/tenant?tab=upcoming-bills",
-                    deduplicationKey: $"bill-conf:{Guid.NewGuid():N}",
-                    ct: ct,
-                    sendEmail: true);
-            }
-        }
-
         _audit.EnqueueAudit(
             "TenancyBill.ConfirmedPaid",
             "TenancyBill",
@@ -917,9 +896,91 @@ public class TenancyBillsAndReceivablesController : ControllerBase
             orgId,
             uid,
             new { Detail = $"Confirmed {bills.Count} receivable bill(s) as Paid (₦{bills.Sum(x => x.Amount):N0})" });
+
         await _db.SaveChangesAsync(ct);
 
-        return Ok(new ApiEnvelope<object>(true, new { ConfirmedCount = bills.Count }, $"Marked {bills.Count} bill(s) as Paid."));
+        // Pre-resolve tenant recipients (fast DB read) before returning HTTP 200 immediately
+        var tenantIds = bills.Select(b => b.TenantId).Distinct().ToList();
+        var tenantLookup = await _db.Tenants.AsNoTracking()
+            .Where(t => tenantIds.Contains(t.Id))
+            .Select(t => new { t.Id, t.UserId, t.PortalConsentAccepted })
+            .ToDictionaryAsync(t => t.Id, ct);
+
+        var notifyWork = bills
+            .GroupBy(b => b.TenantId)
+            .Select(g =>
+            {
+                tenantLookup.TryGetValue(g.Key, out var t);
+                return new
+                {
+                    TenantUserId = (t is not null && t.PortalConsentAccepted && t.UserId.HasValue) ? t.UserId : null,
+                    Titles = string.Join(", ", g.Select(x => x.Title)),
+                    Sum = g.Sum(x => x.Amount),
+                    Count = g.Count()
+                };
+            })
+            .Where(x => x.TenantUserId.HasValue)
+            .ToList();
+
+        // Dispatch In-App, Real-time SignalR, Expo/FCM Push Notification & Email in background so UI never freezes
+        if (notifyWork.Count > 0)
+        {
+            if (_scopeFactory is not null)
+            {
+                var scopeFactory = _scopeFactory;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using var scope = scopeFactory.CreateScope();
+                        var bgNotif = scope.ServiceProvider.GetRequiredService<INotificationService>();
+                        foreach (var item in notifyWork)
+                        {
+                            try
+                            {
+                                await bgNotif.NotifyUserAsync(
+                                    item.TenantUserId!.Value,
+                                    orgId,
+                                    eventType: "ServiceChargeRentBillConfirmed",
+                                    title: "Bill Payment Approved",
+                                    fullBody: $"Your landlord approved payment for {item.Titles} (₦{item.Sum:N0}). Your bill has been moved to Paid Payments.",
+                                    safePushPreviewText: "Your apartment bill payment was approved and moved to Paid Payments.",
+                                    actionRoute: "/tenant?tab=paid-payments",
+                                    deduplicationKey: $"bill-conf:{Guid.NewGuid():N}",
+                                    ct: CancellationToken.None,
+                                    sendEmail: true);
+                            }
+                            catch { /* non-fatal background dispatch */ }
+                        }
+                    }
+                    catch { /* non-fatal background scope */ }
+                });
+            }
+            else
+            {
+                foreach (var item in notifyWork)
+                {
+                    await _notifications.NotifyUserAsync(
+                        item.TenantUserId!.Value,
+                        orgId,
+                        eventType: "ServiceChargeRentBillConfirmed",
+                        title: "Bill Payment Approved",
+                        fullBody: $"Your landlord approved payment for {item.Titles} (₦{item.Sum:N0}). Your bill has been moved to Paid Payments.",
+                        safePushPreviewText: "Your apartment bill payment was approved and moved to Paid Payments.",
+                        actionRoute: "/tenant?tab=paid-payments",
+                        deduplicationKey: $"bill-conf:{Guid.NewGuid():N}",
+                        ct: ct,
+                        sendEmail: true);
+                }
+            }
+        }
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            ConfirmedCount = bills.Count,
+            ConfirmedBillIds = bills.Select(b => b.Id).ToList(),
+            TotalAmount = bills.Sum(x => x.Amount)
+        }, $"Approved {bills.Count} bill(s) as Paid. Tenant push & email notification queued in background."));
     }
 
     [HttpPost("landlord/receivables/dispute")]
@@ -1091,6 +1152,334 @@ public class TenancyBillsAndReceivablesController : ControllerBase
 
         string url = await _storage.SignObjectReadUrlAsync(bill.ReceiptObjectKey, 120, ct);
         return Ok(new ApiEnvelope<object>(true, new { Url = url, bill.ReceiptFileName, bill.ReceiptContentType }));
+    }
+
+    // =========================================================================
+    // 2B. TENANT PAID PAYMENTS & LANDLORD PAYMENTS RECEIVED (DATE RANGE FILTER)
+    // =========================================================================
+
+    private static (DateTime? FromUtc, DateTime? ToUtc) ParseDateRange(string? fromDate, string? toDate)
+    {
+        DateTime? fromUtc = null;
+        DateTime? toUtc = null;
+        if (!string.IsNullOrWhiteSpace(fromDate) && DateTime.TryParse(fromDate, out var f))
+            fromUtc = DateTime.SpecifyKind(f.Date, DateTimeKind.Utc);
+        if (!string.IsNullOrWhiteSpace(toDate) && DateTime.TryParse(toDate, out var t))
+            toUtc = DateTime.SpecifyKind(t.Date.AddDays(1).AddTicks(-1), DateTimeKind.Utc);
+        return (fromUtc, toUtc);
+    }
+
+    [HttpGet("tenant-portal/paid-payments")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetTenantPaidPayments(
+        [FromQuery] string? fromDate = null,
+        [FromQuery] string? toDate = null,
+        [FromQuery] Guid? tenancyId = null,
+        CancellationToken ct = default)
+    {
+        var uid = _currentUser.UserId!.Value;
+        var (fromUtc, toUtc) = ParseDateRange(fromDate, toDate);
+
+        var myTenants = await _db.Tenants.AsNoTracking()
+            .Where(t => t.UserId == uid && t.PortalConsentAccepted)
+            .Select(t => new { t.Id, t.FullName, t.OrganisationId })
+            .ToListAsync(ct);
+
+        if (myTenants.Count == 0)
+        {
+            return Ok(new ApiEnvelope<object>(true, new
+            {
+                FromDate = fromDate,
+                ToDate = toDate,
+                Count = 0,
+                TotalAmount = 0m,
+                Items = Array.Empty<object>()
+            }));
+        }
+
+        var myTenantIds = myTenants.Select(t => t.Id).ToList();
+        var myOrgIds = myTenants.Select(t => t.OrganisationId).Distinct().ToList();
+
+        var orgNames = await _db.Organisations.AsNoTracking()
+            .Where(o => myOrgIds.Contains(o.Id))
+            .ToDictionaryAsync(o => o.Id, o => o.Name, ct);
+
+        var billsQuery = _db.TenancyBills.AsNoTracking()
+            .Where(b => myTenantIds.Contains(b.TenantId) && b.Status == "Paid");
+        if (tenancyId.HasValue)
+            billsQuery = billsQuery.Where(b => b.TenancyId == tenancyId.Value);
+
+        var paidBills = await (
+            from b in billsQuery
+            join p in _db.Properties.AsNoTracking() on b.PropertyId equals p.Id
+            join u in _db.Units.AsNoTracking() on b.UnitId equals u.Id
+            select new
+            {
+                b.Id,
+                b.OrganisationId,
+                b.TenancyId,
+                PropertyName = p.Name,
+                u.UnitNumber,
+                b.Title,
+                b.Category,
+                b.PeriodLabel,
+                b.Amount,
+                b.Currency,
+                PaidAtUtc = b.ConfirmedAtUtc ?? b.MarkedPaidByTenantAtUtc ?? b.UpdatedAtUtc,
+                b.DueDateUtc,
+                b.ConfirmationNote,
+                b.TenantPaymentNote,
+                b.ReceiptObjectKey,
+                b.ReceiptFileName
+            }).ToListAsync(ct);
+
+        var receiptsQuery = _db.Receipts.AsNoTracking()
+            .Where(r => myTenantIds.Contains(r.TenantId));
+
+        var paidReceipts = await (
+            from r in receiptsQuery
+            join p in _db.Properties.AsNoTracking() on r.PropertyId equals p.Id
+            join u in _db.Units.AsNoTracking() on r.UnitId equals u.Id
+            select new
+            {
+                r.Id,
+                r.OrganisationId,
+                r.PropertyId,
+                r.UnitId,
+                PropertyName = p.Name,
+                u.UnitNumber,
+                r.ReceiptNumber,
+                r.Amount,
+                r.Currency,
+                r.PaymentMethod,
+                r.PaymentReference,
+                r.PaymentDateUtc
+            }).ToListAsync(ct);
+
+        var items = new List<object>();
+        decimal total = 0m;
+
+        foreach (var b in paidBills)
+        {
+            if (fromUtc.HasValue && b.PaidAtUtc < fromUtc.Value) continue;
+            if (toUtc.HasValue && b.PaidAtUtc > toUtc.Value) continue;
+            string? receiptUrl = !string.IsNullOrWhiteSpace(b.ReceiptObjectKey)
+                ? await _storage.SignObjectReadUrlAsync(b.ReceiptObjectKey, 120, ct)
+                : null;
+            total += b.Amount;
+            items.Add(new
+            {
+                Id = b.Id,
+                Source = "BillPayment",
+                BillId = (Guid?)b.Id,
+                ReceiptId = (Guid?)null,
+                TenancyId = (Guid?)b.TenancyId,
+                Title = b.Title,
+                Category = b.Category,
+                PeriodLabel = b.PeriodLabel,
+                PropertyName = b.PropertyName,
+                UnitNumber = b.UnitNumber,
+                LandlordName = orgNames.GetValueOrDefault(b.OrganisationId, "Landlord"),
+                Amount = b.Amount,
+                Currency = b.Currency,
+                PaidAtUtc = b.PaidAtUtc,
+                PaymentMethod = "Verified Transfer / Receipt",
+                Reference = b.ConfirmationNote ?? b.TenantPaymentNote,
+                ReceiptFileName = b.ReceiptFileName,
+                ReceiptUrl = receiptUrl
+            });
+        }
+
+        foreach (var r in paidReceipts)
+        {
+            if (fromUtc.HasValue && r.PaymentDateUtc < fromUtc.Value) continue;
+            if (toUtc.HasValue && r.PaymentDateUtc > toUtc.Value) continue;
+            total += r.Amount;
+            items.Add(new
+            {
+                Id = r.Id,
+                Source = "OfficialReceipt",
+                BillId = (Guid?)null,
+                ReceiptId = (Guid?)r.Id,
+                TenancyId = (Guid?)null,
+                Title = $"Rent Payment — {r.ReceiptNumber}",
+                Category = "Rent",
+                PeriodLabel = r.ReceiptNumber,
+                PropertyName = r.PropertyName,
+                UnitNumber = r.UnitNumber,
+                LandlordName = orgNames.GetValueOrDefault(r.OrganisationId, "Landlord"),
+                Amount = r.Amount,
+                Currency = r.Currency,
+                PaidAtUtc = r.PaymentDateUtc,
+                PaymentMethod = r.PaymentMethod,
+                Reference = r.PaymentReference,
+                ReceiptFileName = $"{r.ReceiptNumber}.pdf",
+                ReceiptUrl = (string?)null
+            });
+        }
+
+        var ordered = items
+            .OrderByDescending(x => (DateTime)x.GetType().GetProperty("PaidAtUtc")!.GetValue(x)!)
+            .ToList();
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            FromDate = fromDate,
+            ToDate = toDate,
+            Count = ordered.Count,
+            TotalAmount = total,
+            Items = ordered
+        }));
+    }
+
+    [HttpGet("landlord/payments-received")]
+    public async Task<ActionResult<ApiEnvelope<object>>> GetLandlordPaymentsReceived(
+        [FromQuery] string? fromDate = null,
+        [FromQuery] string? toDate = null,
+        [FromQuery] Guid? propertyId = null,
+        [FromQuery] Guid? tenancyId = null,
+        CancellationToken ct = default)
+    {
+        var access = await OrgAccessGuard.RequireOrgRolesAsync(_db, _currentUser, OrgRoleSets.FinanceManagers, null, propertyId, ct);
+        var orgId = access.OrganisationId;
+        var (fromUtc, toUtc) = ParseDateRange(fromDate, toDate);
+
+        var billsQuery = _db.TenancyBills.AsNoTracking()
+            .Where(b => b.OrganisationId == orgId && b.Status == "Paid");
+        if (propertyId.HasValue)
+            billsQuery = billsQuery.Where(b => b.PropertyId == propertyId.Value);
+        if (tenancyId.HasValue)
+            billsQuery = billsQuery.Where(b => b.TenancyId == tenancyId.Value);
+
+        var paidBills = await (
+            from b in billsQuery
+            join p in _db.Properties.AsNoTracking() on b.PropertyId equals p.Id
+            join u in _db.Units.AsNoTracking() on b.UnitId equals u.Id
+            join tn in _db.Tenants.AsNoTracking() on b.TenantId equals tn.Id
+            select new
+            {
+                b.Id,
+                b.TenancyId,
+                b.PropertyId,
+                PropertyName = p.Name,
+                u.UnitNumber,
+                TenantName = tn.FullName,
+                TenantEmail = tn.Email,
+                b.Title,
+                b.Category,
+                b.PeriodLabel,
+                b.Amount,
+                b.Currency,
+                PaidAtUtc = b.ConfirmedAtUtc ?? b.MarkedPaidByTenantAtUtc ?? b.UpdatedAtUtc,
+                b.ConfirmationNote,
+                b.TenantPaymentNote,
+                b.ReceiptObjectKey,
+                b.ReceiptFileName
+            }).ToListAsync(ct);
+
+        var receiptsQuery = _db.Receipts.AsNoTracking()
+            .Where(r => r.OrganisationId == orgId);
+        if (propertyId.HasValue)
+            receiptsQuery = receiptsQuery.Where(r => r.PropertyId == propertyId.Value);
+
+        var paidReceipts = await (
+            from r in receiptsQuery
+            join p in _db.Properties.AsNoTracking() on r.PropertyId equals p.Id
+            join u in _db.Units.AsNoTracking() on r.UnitId equals u.Id
+            join tn in _db.Tenants.AsNoTracking() on r.TenantId equals tn.Id
+            select new
+            {
+                r.Id,
+                r.PropertyId,
+                PropertyName = p.Name,
+                u.UnitNumber,
+                TenantName = tn.FullName,
+                TenantEmail = tn.Email,
+                r.ReceiptNumber,
+                r.Amount,
+                r.Currency,
+                r.PaymentMethod,
+                r.PaymentReference,
+                r.PaymentDateUtc
+            }).ToListAsync(ct);
+
+        var items = new List<object>();
+        decimal total = 0m;
+
+        foreach (var b in paidBills)
+        {
+            if (fromUtc.HasValue && b.PaidAtUtc < fromUtc.Value) continue;
+            if (toUtc.HasValue && b.PaidAtUtc > toUtc.Value) continue;
+            string? receiptUrl = !string.IsNullOrWhiteSpace(b.ReceiptObjectKey)
+                ? await _storage.SignObjectReadUrlAsync(b.ReceiptObjectKey, 120, ct)
+                : null;
+            total += b.Amount;
+            items.Add(new
+            {
+                Id = b.Id,
+                Source = "BillPayment",
+                BillId = (Guid?)b.Id,
+                ReceiptId = (Guid?)null,
+                TenancyId = (Guid?)b.TenancyId,
+                PropertyId = b.PropertyId,
+                PropertyName = b.PropertyName,
+                UnitNumber = b.UnitNumber,
+                TenantName = b.TenantName,
+                TenantEmail = b.TenantEmail,
+                Title = b.Title,
+                Category = b.Category,
+                PeriodLabel = b.PeriodLabel,
+                Amount = b.Amount,
+                Currency = b.Currency,
+                PaidAtUtc = b.PaidAtUtc,
+                PaymentMethod = "Approved Bill Receipt",
+                Reference = b.ConfirmationNote ?? b.TenantPaymentNote,
+                ReceiptFileName = b.ReceiptFileName,
+                ReceiptUrl = receiptUrl
+            });
+        }
+
+        foreach (var r in paidReceipts)
+        {
+            if (fromUtc.HasValue && r.PaymentDateUtc < fromUtc.Value) continue;
+            if (toUtc.HasValue && r.PaymentDateUtc > toUtc.Value) continue;
+            total += r.Amount;
+            items.Add(new
+            {
+                Id = r.Id,
+                Source = "OfficialReceipt",
+                BillId = (Guid?)null,
+                ReceiptId = (Guid?)r.Id,
+                TenancyId = (Guid?)null,
+                PropertyId = r.PropertyId,
+                PropertyName = r.PropertyName,
+                UnitNumber = r.UnitNumber,
+                TenantName = r.TenantName,
+                TenantEmail = r.TenantEmail,
+                Title = $"Rent Payment — {r.ReceiptNumber}",
+                Category = "Rent",
+                PeriodLabel = r.ReceiptNumber,
+                Amount = r.Amount,
+                Currency = r.Currency,
+                PaidAtUtc = r.PaymentDateUtc,
+                PaymentMethod = r.PaymentMethod,
+                Reference = r.PaymentReference,
+                ReceiptFileName = $"{r.ReceiptNumber}.pdf",
+                ReceiptUrl = (string?)null
+            });
+        }
+
+        var ordered = items
+            .OrderByDescending(x => (DateTime)x.GetType().GetProperty("PaidAtUtc")!.GetValue(x)!)
+            .ToList();
+
+        return Ok(new ApiEnvelope<object>(true, new
+        {
+            FromDate = fromDate,
+            ToDate = toDate,
+            Count = ordered.Count,
+            TotalAmount = total,
+            Items = ordered
+        }));
     }
 
     // =========================================================================

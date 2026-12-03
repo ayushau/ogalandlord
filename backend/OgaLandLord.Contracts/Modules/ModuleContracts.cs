@@ -320,6 +320,17 @@ public record DeactivateTenancyInvitationRequest(
 public record RegenerateTenancyInvitationRequest(
     string? Reason = null);
 
+public record ResendTenancyInvitationRequest(
+    string? Reason = null);
+
+public record UpdateTenantRequest(
+    string FullName,
+    string Email,
+    string PhoneNumber,
+    string? EmployerOrOccupation = null,
+    string? EmergencyContactName = null,
+    string? EmergencyContactPhone = null);
+
 public record SwitchEnvironmentModeRequest(
     string EnvironmentMode); // Development | Live
 

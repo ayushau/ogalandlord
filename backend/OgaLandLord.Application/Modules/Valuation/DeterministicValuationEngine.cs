@@ -149,7 +149,7 @@ public class DeterministicValuationEngine
                 l.RentFrequency == RentFrequency.Quarterly ? l.AskingRent * 4m :
                 l.RentFrequency == RentFrequency.Biannual ? l.AskingRent * 2m : l.AskingRent,
                 l.Latitude, l.Longitude, l.LastVerifiedFreshAtUtc,
-                "OgaLandLord Marketplace", DataPriceBasis.AdvertisedAskingRent))
+                "Oga-Landlord Marketplace", DataPriceBasis.AdvertisedAskingRent))
             .ToListAsync(ct);
 
         List<CandidateComparableRecord> externalCandidates;
@@ -202,7 +202,7 @@ public class DeterministicValuationEngine
                 t.RentFrequency == RentFrequency.Quarterly ? t.RentAmount * 4m :
                 t.RentFrequency == RentFrequency.Biannual ? t.RentAmount * 2m : t.RentAmount,
                 p.Latitude, p.Longitude, t.StartDateUtc,
-                "OgaLandLord Verified Tenancy Record", DataPriceBasis.VerifiedTransactionRent)
+                "Oga-Landlord Verified Tenancy Record", DataPriceBasis.VerifiedTransactionRent)
         ).ToListAsync(ct);
 
         var allCandidates = internalCandidates
@@ -528,8 +528,8 @@ public class DeterministicValuationEngine
             basis == DataPriceBasis.AdvertisedAskingRent
                 ? "Evidence derived from authorised advertised asking rents (not confirmed closed transactions)"
                 : basis == DataPriceBasis.VerifiedTransactionRent
-                    ? "Evidence derived from verified OgaLandLord tenancy records"
-                    : "Evidence combines advertised asking rents and verified OgaLandLord tenancies"
+                    ? "Evidence derived from verified Oga-Landlord tenancy records"
+                    : "Evidence combines advertised asking rents and verified Oga-Landlord tenancies"
         };
         if (s.Has24HrSecurity || s.HasStandbyGenerator)
             list.Add("Estate security / backup power profile contributes to upper-quartile positioning");

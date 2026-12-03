@@ -40,6 +40,7 @@ import {
   FolderOpen,
   PanelLeft,
   Wallet,
+  Pencil,
 } from 'lucide-react';
 import { BrandLogo } from '@shared-ui/BrandLogo';
 import { ActionButton } from '@shared-ui/ActionButton';
@@ -80,6 +81,7 @@ import {
 } from '../components/LandlordReceivablesModule';
 import { LandlordMaintenanceModule } from '../components/LandlordMaintenanceModule';
 import { LandlordAnalyticsModule } from '../components/LandlordAnalyticsModule';
+import { PaidPaymentsHistoryModule } from '../components/PaidPaymentsHistoryModule';
 import { getAccessToken } from '../lib/tokenStore';
 
 type LandlordTab =
@@ -88,6 +90,7 @@ type LandlordTab =
   | 'properties'
   | 'tenancies'
   | 'receivables'
+  | 'payments-received'
   | 'maintenance'
   | 'messages'
   | 'announcements'
@@ -101,6 +104,7 @@ const VALID_LANDLORD_TABS: LandlordTab[] = [
   'properties',
   'tenancies',
   'receivables',
+  'payments-received',
   'maintenance',
   'messages',
   'announcements',
@@ -228,12 +232,46 @@ export const LandlordPortalPage: React.FC = () => {
   const [uploadDocFile, setUploadDocFile] = useState<File | null>(null);
   const [uploadingDoc, setUploadingDoc] = useState(false);
 
+  // Edit Tenant Information Modal & Resend Invitation Code State
+  const [editTenantTarget, setEditTenantTarget] = useState<{
+    tenantId: string;
+    tenancyId?: string | null;
+    portalConsentAccepted?: boolean;
+    propertyUnitLabel?: string;
+  } | null>(null);
+  const [etFullName, setEtFullName] = useState('');
+  const [etEmail, setEtEmail] = useState('');
+  const [etPhone, setEtPhone] = useState('');
+  const [etOccupation, setEtOccupation] = useState('');
+  const [etEmergencyName, setEtEmergencyName] = useState('');
+  const [etEmergencyPhone, setEtEmergencyPhone] = useState('');
+  const [etResendAfterSave, setEtResendAfterSave] = useState(false);
+  const [savingEditTenant, setSavingEditTenant] = useState(false);
+  const [resendingInviteTenancyId, setResendingInviteTenancyId] = useState<string | null>(null);
+
   useEffect(() => {
     setModalError(null);
-  }, [rentOutOpen, uploadAgrModalOpen, uploadDocModalOpen, renewTenancyTarget]);
+  }, [rentOutOpen, uploadAgrModalOpen, uploadDocModalOpen, renewTenancyTarget, editTenantTarget]);
 
   const [annTitle, setAnnTitle] = useState('');
   const [annBody, setAnnBody] = useState('');
+
+  type AiPendingTenantMessage = {
+    approvalId: string;
+    organisationId: string;
+    tenantId: string;
+    tenantUserId?: string | null;
+    tenantName: string;
+    tenantEmail: string;
+    tenantPhone?: string | null;
+    propertyName?: string | null;
+    apartment?: string | null;
+    channels: string[];
+    subject: string;
+    body: string;
+    status: string; // 'PendingApproval' | 'ApprovedAndSent' | 'Rejected'
+    createdAtUtc?: string;
+  };
 
   // ChatGPT-Style Multi-Thread AI Assistant State (Persistent Context Memory + Typing Output + Peer Benchmarks)
   type LandlordAiTurn = {
@@ -246,6 +284,7 @@ export const LandlordPortalPage: React.FC = () => {
     responseStyle?: 'simple' | 'analysis';
     followUpPrompts?: string[];
     webSearchEnabled?: boolean;
+    pendingApprovals?: AiPendingTenantMessage[];
     charts?: {
       id: string;
       title: string;
@@ -255,6 +294,118 @@ export const LandlordPortalPage: React.FC = () => {
       data: { label: string; value: number; formattedValue: string; color?: string }[];
     }[];
     askedAt?: string;
+  };
+
+  const [approvalDraftState, setApprovalDraftState] = useState<
+    Record<
+      string,
+      {
+        subject: string;
+        body: string;
+        channels: string[];
+        status: string;
+        submitting?: boolean;
+        error?: string | null;
+        results?: { channel: string; delivered: boolean; detail: string }[];
+      }
+    >
+  >({});
+
+  const getApprovalState = (draft: AiPendingTenantMessage) =>
+    approvalDraftState[draft.approvalId] || {
+      subject: draft.subject,
+      body: draft.body,
+      channels: Array.isArray(draft.channels) && draft.channels.length > 0 ? draft.channels : ['Email', 'DirectChat', 'Notification'],
+      status: draft.status || 'PendingApproval',
+      submitting: false,
+      error: null,
+      results: [],
+    };
+
+  const updateApprovalDraft = (
+    draft: AiPendingTenantMessage,
+    patch: Partial<{
+      subject: string;
+      body: string;
+      channels: string[];
+      status: string;
+      submitting: boolean;
+      error: string | null;
+      results: { channel: string; delivered: boolean; detail: string }[];
+    }>
+  ) => {
+    setApprovalDraftState((prev) => ({
+      ...prev,
+      [draft.approvalId]: {
+        ...(prev[draft.approvalId] || {
+          subject: draft.subject,
+          body: draft.body,
+          channels: draft.channels || ['Email', 'DirectChat', 'Notification'],
+          status: draft.status || 'PendingApproval',
+        }),
+        ...patch,
+      },
+    }));
+  };
+
+  const handleApproveTenantMessage = async (draft: AiPendingTenantMessage) => {
+    const cur = getApprovalState(draft);
+    if (!cur.channels.length) {
+      updateApprovalDraft(draft, { error: 'Select at least one channel (Email, DirectChat, or Notification).' });
+      return;
+    }
+    if (!cur.body.trim()) {
+      updateApprovalDraft(draft, { error: 'Message body cannot be empty.' });
+      return;
+    }
+    updateApprovalDraft(draft, { submitting: true, error: null });
+    try {
+      const res = await apiFetch<any>(`/ai/approvals/${draft.approvalId}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({
+          subject: cur.subject.trim(),
+          body: cur.body.trim(),
+          channels: cur.channels,
+          organisationId: draft.organisationId,
+          tenantId: draft.tenantId,
+        }),
+      });
+      updateApprovalDraft(draft, {
+        submitting: false,
+        status: res?.status || 'ApprovedAndSent',
+        results: Array.isArray(res?.results) ? res.results : [],
+        error: null,
+      });
+      setBanner(`Approved and dispatched message to ${draft.tenantName}.`);
+    } catch (err: any) {
+      updateApprovalDraft(draft, {
+        submitting: false,
+        error: err?.message || 'Failed to send approved message.',
+      });
+    }
+  };
+
+  const handleRejectTenantMessage = async (draft: AiPendingTenantMessage) => {
+    updateApprovalDraft(draft, { submitting: true, error: null });
+    try {
+      await apiFetch<any>(`/ai/approvals/${draft.approvalId}/reject`, {
+        method: 'POST',
+        body: JSON.stringify({
+          organisationId: draft.organisationId,
+          tenantId: draft.tenantId,
+        }),
+      });
+      updateApprovalDraft(draft, {
+        submitting: false,
+        status: 'Rejected',
+        error: null,
+      });
+    } catch (err: any) {
+      updateApprovalDraft(draft, {
+        submitting: false,
+        error: err?.message || 'Failed to cancel draft message.',
+      });
+    }
   };
 
   type LandlordAiThread = {
@@ -294,7 +445,7 @@ export const LandlordPortalPage: React.FC = () => {
 
   const [aiQuestion, setAiQuestion] = useState('');
   const [pendingAiQuestion, setPendingAiQuestion] = useState<string | null>(null);
-  const [aiResponseStyle, setAiResponseStyle] = useState<'simple' | 'analysis'>('analysis');
+  const [aiResponseStyle, setAiResponseStyle] = useState<'simple' | 'analysis'>('simple');
   const [aiIncludeCharts, setAiIncludeCharts] = useState<boolean>(true);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiStatusMessage, setAiStatusMessage] = useState<string>(
@@ -994,6 +1145,108 @@ export const LandlordPortalPage: React.FC = () => {
     loadTenancyOverview(tenancyId);
   };
 
+  const openEditTenantModal = (input: {
+    tenantId: string;
+    tenancyId?: string | null;
+    fullName?: string;
+    email?: string;
+    phoneNumber?: string;
+    employerOrOccupation?: string | null;
+    emergencyContactName?: string | null;
+    emergencyContactPhone?: string | null;
+    portalConsentAccepted?: boolean;
+    propertyUnitLabel?: string;
+  }) => {
+    setModalError(null);
+    setEditTenantTarget({
+      tenantId: input.tenantId,
+      tenancyId: input.tenancyId ?? null,
+      portalConsentAccepted: Boolean(input.portalConsentAccepted),
+      propertyUnitLabel: input.propertyUnitLabel,
+    });
+    setEtFullName(input.fullName || '');
+    setEtEmail(input.email || '');
+    setEtPhone(input.phoneNumber || '');
+    setEtOccupation(input.employerOrOccupation || '');
+    setEtEmergencyName(input.emergencyContactName || '');
+    setEtEmergencyPhone(input.emergencyContactPhone || '');
+    setEtResendAfterSave(false);
+  };
+
+  const handleResendTenancyInvite = async (
+    tenancyId: string,
+    propertyLabel?: string,
+    fallbackEmail?: string
+  ) => {
+    setResendingInviteTenancyId(tenancyId);
+    try {
+      const res = await apiFetch<any>(`/tenancies/${tenancyId}/invitation/resend`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Resent by landlord' }),
+      });
+      setBanner(
+        `Invitation code (${res?.invitationCode || 'sent'}) resent to ${res?.tenantEmail || fallbackEmail || 'tenant'}${propertyLabel ? ` for ${propertyLabel}` : ''}.`
+      );
+      await loadAll();
+      if (selectedTenancyOverviewId === tenancyId) {
+        await loadTenancyOverview(tenancyId);
+      }
+    } catch (err: any) {
+      setBanner(formatErrorMessage(err, 'Unable to resend invitation code.'));
+    } finally {
+      setResendingInviteTenancyId(null);
+    }
+  };
+
+  const handleSaveEditTenant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editTenantTarget) return;
+    setSavingEditTenant(true);
+    setModalError(null);
+    try {
+      const updated = await apiFetch<any>(`/tenants/${editTenantTarget.tenantId}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          fullName: etFullName.trim(),
+          email: etEmail.trim().toLowerCase(),
+          phoneNumber: etPhone.trim(),
+          employerOrOccupation: etOccupation.trim() || null,
+          emergencyContactName: etEmergencyName.trim() || null,
+          emergencyContactPhone: etEmergencyPhone.trim() || null,
+        }),
+      });
+
+      let msg = `Tenant information updated for ${updated?.fullName || etFullName.trim()}.`;
+
+      if (
+        etResendAfterSave &&
+        !editTenantTarget.portalConsentAccepted &&
+        editTenantTarget.tenancyId
+      ) {
+        const resendRes = await apiFetch<any>(
+          `/tenancies/${editTenantTarget.tenancyId}/invitation/resend`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ reason: 'Resent after updating tenant information' }),
+          }
+        );
+        msg = `Tenant information updated and invitation code (${resendRes?.invitationCode || 'sent'}) resent to ${resendRes?.tenantEmail || etEmail.trim()}.`;
+      }
+
+      const refreshTenancyId = selectedTenancyOverviewId || editTenantTarget.tenancyId;
+      setEditTenantTarget(null);
+      setBanner(msg);
+      await loadAll();
+      if (selectedTenancyOverviewId && refreshTenancyId === selectedTenancyOverviewId) {
+        await loadTenancyOverview(selectedTenancyOverviewId);
+      }
+    } catch (err: any) {
+      setModalError(formatErrorMessage(err, 'Unable to update tenant information.'));
+    } finally {
+      setSavingEditTenant(false);
+    }
+  };
+
   const formatDocCategoryLabel = (cat: string) => {
     const map: Record<string, string> = {
       MoveInInspection: 'Move-In Inspection Report',
@@ -1309,6 +1562,7 @@ export const LandlordPortalPage: React.FC = () => {
                 responseStyle: aiResponseStyle,
                 followUpPrompts: existing?.followUpPrompts || [],
                 webSearchEnabled: existing?.webSearchEnabled,
+                pendingApprovals: existing?.pendingApprovals || [],
                 charts: existing?.charts || [],
                 askedAt: nowTime,
               }));
@@ -1326,6 +1580,7 @@ export const LandlordPortalPage: React.FC = () => {
                 responseStyle: aiResponseStyle,
                 followUpPrompts: Array.isArray(res.followUpPrompts) ? res.followUpPrompts : [],
                 webSearchEnabled: Boolean(res.webSearchEnabled),
+                pendingApprovals: Array.isArray(res.pendingApprovals) ? res.pendingApprovals : [],
                 charts: Array.isArray(res.charts) ? res.charts : [],
                 askedAt: nowTime,
               }));
@@ -1350,6 +1605,7 @@ export const LandlordPortalPage: React.FC = () => {
           responseStyle: aiResponseStyle,
           followUpPrompts: Array.isArray(res.followUpPrompts) ? res.followUpPrompts : [],
           webSearchEnabled: Boolean(res.webSearchEnabled),
+          pendingApprovals: Array.isArray(res.pendingApprovals) ? res.pendingApprovals : [],
           charts: Array.isArray(res.charts) ? res.charts : [],
           askedAt: nowTime,
         }));
@@ -1378,6 +1634,7 @@ export const LandlordPortalPage: React.FC = () => {
     properties: 'Properties & Apartments',
     tenancies: selectedTenancyOverviewId ? 'Tenancy Overview & Documents' : 'Tenancies & Tenants',
     receivables: 'Upcoming Receivables',
+    'payments-received': 'Payments Received',
     maintenance: 'Apartment Maintenance Requests',
     messages: 'Tenant Messages',
     announcements: 'Notices & Announcements',
@@ -1397,6 +1654,7 @@ export const LandlordPortalPage: React.FC = () => {
     ['properties', Building2, 'Properties & Apartments', 'property_management'],
     ['tenancies', KeyRound, 'Tenancies & Tenants', 'rent_out_tenancy'],
     ['receivables', Wallet, 'Upcoming Receivables', 'rent_out_tenancy'],
+    ['payments-received', CheckCircle2, 'Payments Received', 'rent_out_tenancy'],
     ['maintenance', Wrench, 'Maintenance', 'maintenance_management'],
     ['messages', MessageSquare, 'Messages', 'tenant_messaging'],
     ['announcements', Megaphone, 'Announcements', 'estate_announcements'],
@@ -1710,10 +1968,10 @@ export const LandlordPortalPage: React.FC = () => {
                   <div className="pt-1 mt-1 border-t border-[#F0F3F1] px-2">
                     <button
                       type="button"
-                      onClick={async () => {
+                      onClick={() => {
                         setLlProfileOpen(false);
-                        await logout();
-                        navigate('/');
+                        void logout();
+                        navigate('/login', { replace: true });
                       }}
                       className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl font-bold text-[#C94B4B] hover:bg-red-50 cursor-pointer text-left"
                     >
@@ -1735,6 +1993,7 @@ export const LandlordPortalPage: React.FC = () => {
             properties: 'property_management',
             tenancies: 'rent_out_tenancy',
             receivables: 'rent_out_tenancy',
+            'payments-received': 'rent_out_tenancy',
             maintenance: 'maintenance_management',
             messages: 'tenant_messaging',
             announcements: 'estate_announcements',
@@ -1879,7 +2138,7 @@ export const LandlordPortalPage: React.FC = () => {
                   </h3>
                 </div>
                 <p className="text-xs text-[#4A5550] leading-relaxed">
-                  OgaLandLord is strictly for property management, AI market intelligence, and{' '}
+                  Oga-Landlord is strictly for property management, AI market intelligence, and{' '}
                   <strong>platform subscription billing</strong>. Rent, service charges, caution
                   deposits, and utility bills are settled directly between you and your tenant
                   before creating a tenancy.
@@ -2311,26 +2570,48 @@ export const LandlordPortalPage: React.FC = () => {
 
                           {/* Full Tenant Information Card */}
                           <div className="lg:col-span-5 bg-white rounded-2xl border border-[#E2E7E4] p-6 space-y-4">
-                            <div className="flex items-center justify-between">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
                               <h3 className="font-bold text-base text-[#17211D] flex items-center gap-2">
                                 <UserCircle2 className="w-4 h-4 text-[#16845B]" /> Tenant
                                 Information
                               </h3>
-                              <span
-                                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
-                                  tn.portalConsentAccepted
-                                    ? 'bg-[#E9F6EE] text-[#16845B]'
+                              <div className="flex items-center gap-2">
+                                <ActionButton
+                                  variant="outline"
+                                  size="xs"
+                                  onClick={() =>
+                                    openEditTenantModal({
+                                      tenantId: tn.id,
+                                      tenancyId: tnc.id,
+                                      fullName: tn.fullName,
+                                      email: tn.email,
+                                      phoneNumber: tn.phoneNumber,
+                                      employerOrOccupation: tn.employerOrOccupation,
+                                      emergencyContactName: tn.emergencyContactName,
+                                      emergencyContactPhone: tn.emergencyContactPhone,
+                                      portalConsentAccepted: tn.portalConsentAccepted,
+                                      propertyUnitLabel: `${apt.propertyName} (${apt.unitNumber})`,
+                                    })
+                                  }
+                                >
+                                  <Pencil className="w-3 h-3 mr-1 inline" /> Edit
+                                </ActionButton>
+                                <span
+                                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                                    tn.portalConsentAccepted
+                                      ? 'bg-[#E9F6EE] text-[#16845B]'
+                                      : tn.invitationDeactivated
+                                      ? 'bg-red-50 text-[#C94B4B] border border-red-200'
+                                      : 'bg-amber-50 text-amber-900 border border-amber-200'
+                                  }`}
+                                >
+                                  {tn.portalConsentAccepted
+                                    ? '✓ Invitation Activated'
                                     : tn.invitationDeactivated
-                                    ? 'bg-red-50 text-[#C94B4B] border border-red-200'
-                                    : 'bg-amber-50 text-amber-900 border border-amber-200'
-                                }`}
-                              >
-                                {tn.portalConsentAccepted
-                                  ? '✓ Invitation Activated'
-                                  : tn.invitationDeactivated
-                                  ? 'Invitation Deactivated'
-                                  : 'Awaiting Invitation Link'}
-                              </span>
+                                    ? 'Invitation Deactivated'
+                                    : 'Awaiting Invitation Link'}
+                                </span>
+                              </div>
                             </div>
 
                             <div className="space-y-2.5">
@@ -2415,6 +2696,25 @@ export const LandlordPortalPage: React.FC = () => {
                               )}
 
                               <div className="flex flex-wrap gap-2 pt-1">
+                                {!tn.portalConsentAccepted && (
+                                  <ActionButton
+                                    variant="primary"
+                                    size="xs"
+                                    loading={resendingInviteTenancyId === tnc.id}
+                                    loadingText="Resending…"
+                                    onClick={() =>
+                                      handleResendTenancyInvite(
+                                        tnc.id,
+                                        `${apt.propertyName} (${apt.unitNumber})`,
+                                        tn.email
+                                      )
+                                    }
+                                  >
+                                    <Send className="w-3 h-3 mr-1 inline" />
+                                    Resend Code
+                                  </ActionButton>
+                                )}
+
                                 {(tn.portalConsentAccepted || tn.invitationCode) && (
                                   <ActionButton
                                     variant="danger"
@@ -2984,6 +3284,43 @@ export const LandlordPortalPage: React.FC = () => {
                                     >
                                       <Eye className="w-3.5 h-3.5 mr-1 inline" /> Overview
                                     </ActionButton>
+                                    <ActionButton
+                                      variant="outline"
+                                      size="xs"
+                                      onClick={() =>
+                                        openEditTenantModal({
+                                          tenantId: t.tenantId,
+                                          tenancyId: t.id,
+                                          fullName: t.tenantName,
+                                          email: t.tenantEmail,
+                                          phoneNumber: t.tenantPhone,
+                                          employerOrOccupation: t.tenantEmployerOrOccupation,
+                                          emergencyContactName: t.tenantEmergencyContactName,
+                                          emergencyContactPhone: t.tenantEmergencyContactPhone,
+                                          portalConsentAccepted: t.portalConsentAccepted,
+                                          propertyUnitLabel: `${t.propertyName} (${t.unitNumber})`,
+                                        })
+                                      }
+                                    >
+                                      <Pencil className="w-3 h-3 mr-1 inline" /> Edit Tenant
+                                    </ActionButton>
+                                    {!t.portalConsentAccepted && (
+                                      <ActionButton
+                                        variant="primary"
+                                        size="xs"
+                                        loading={resendingInviteTenancyId === t.id}
+                                        loadingText="Resending…"
+                                        onClick={() =>
+                                          handleResendTenancyInvite(
+                                            t.id,
+                                            `${t.propertyName} (${t.unitNumber})`,
+                                            t.tenantEmail
+                                          )
+                                        }
+                                      >
+                                        <Send className="w-3 h-3 mr-1 inline" /> Resend Code
+                                      </ActionButton>
+                                    )}
                                     {t.isOngoing && t.portalConsentAccepted && (
                                       <ActionButton
                                         variant="outline"
@@ -3116,17 +3453,60 @@ export const LandlordPortalPage: React.FC = () => {
                                 </span>
                               </td>
                               <td className="p-4 text-right">
-                                {tn.currentTenancy?.tenancyId && (
+                                <div className="inline-flex flex-wrap justify-end gap-1.5">
                                   <ActionButton
-                                    variant="mint"
+                                    variant="outline"
                                     size="xs"
                                     onClick={() =>
-                                      openTenancyOverview(tn.currentTenancy.tenancyId)
+                                      openEditTenantModal({
+                                        tenantId: tn.id,
+                                        tenancyId: tn.currentTenancy?.tenancyId ?? null,
+                                        fullName: tn.fullName,
+                                        email: tn.email,
+                                        phoneNumber: tn.phoneNumber,
+                                        employerOrOccupation: tn.employerOrOccupation,
+                                        emergencyContactName: tn.emergencyContactName,
+                                        emergencyContactPhone: tn.emergencyContactPhone,
+                                        portalConsentAccepted: tn.portalConsentAccepted,
+                                        propertyUnitLabel: tn.currentTenancy
+                                          ? `${tn.currentTenancy.propertyName} (${tn.currentTenancy.unitNumber})`
+                                          : undefined,
+                                      })
                                     }
                                   >
-                                    <Eye className="w-3.5 h-3.5 mr-1 inline" /> Overview
+                                    <Pencil className="w-3 h-3 mr-1 inline" /> Edit
                                   </ActionButton>
-                                )}
+                                  {!tn.portalConsentAccepted && tn.currentTenancy?.tenancyId && (
+                                    <ActionButton
+                                      variant="primary"
+                                      size="xs"
+                                      loading={
+                                        resendingInviteTenancyId === tn.currentTenancy.tenancyId
+                                      }
+                                      loadingText="Resending…"
+                                      onClick={() =>
+                                        handleResendTenancyInvite(
+                                          tn.currentTenancy.tenancyId,
+                                          `${tn.currentTenancy.propertyName} (${tn.currentTenancy.unitNumber})`,
+                                          tn.email
+                                        )
+                                      }
+                                    >
+                                      <Send className="w-3 h-3 mr-1 inline" /> Resend Code
+                                    </ActionButton>
+                                  )}
+                                  {tn.currentTenancy?.tenancyId && (
+                                    <ActionButton
+                                      variant="mint"
+                                      size="xs"
+                                      onClick={() =>
+                                        openTenancyOverview(tn.currentTenancy.tenancyId)
+                                      }
+                                    >
+                                      <Eye className="w-3.5 h-3.5 mr-1 inline" /> Overview
+                                    </ActionButton>
+                                  )}
+                                </div>
                               </td>
                             </tr>
                           ))}
@@ -3168,6 +3548,16 @@ export const LandlordPortalPage: React.FC = () => {
               onOpenChatWithTenant={handleStartChatWithTenant}
             />
           </div>
+        )}
+
+        {/* ================================================================= */}
+        {/* TAB 5B: PAYMENTS RECEIVED (DATE RANGE FILTER)                     */}
+        {/* ================================================================= */}
+        {tab === 'payments-received' && hasLandlordFeature('rent_out_tenancy') && (
+          <PaidPaymentsHistoryModule
+            mode="landlord"
+            onBanner={(msg) => setBanner(msg)}
+          />
         )}
 
         {/* ================================================================= */}
@@ -3427,7 +3817,7 @@ export const LandlordPortalPage: React.FC = () => {
                         <MessageSquare className="w-8 h-8" />
                       </div>
                       <h3 className="text-lg font-bold text-[#111B21]">
-                        OgaLandLord Direct &amp; Community Messenger
+                        Oga-Landlord Direct &amp; Community Messenger
                       </h3>
                       <p className="text-xs text-[#667781] max-w-sm mt-1.5 leading-relaxed">
                         Select a tenant conversation or property chatroom on the left, or click{' '}
@@ -3916,14 +4306,29 @@ export const LandlordPortalPage: React.FC = () => {
                             <Bot className="w-4 h-4" />
                           </div>
                           <div className="flex-1 min-w-0 space-y-3">
-                            <ChatGptMarkdownStream
-                              content={(entry.reply || '').replace(
+                            {(() => {
+                              const cleaned = (entry.reply || '').replace(
                                 /\*\*Deterministic(?:\s+Direct)?\s+Answer:\*\*\s*/gi,
                                 ''
-                              )}
-                              animate={false}
-                              forceCursor={false}
-                            />
+                              );
+                              const hasCharts =
+                                Array.isArray(entry.charts) && entry.charts.length > 0;
+                              const nextMatch = hasCharts
+                                ? cleaned.match(
+                                    /(^|\n)(###\s*(?:Next\s+Steps|Key\s+Takeaways\s*&\s*Next\s+Steps)\b[\s\S]*)$/i
+                                  )
+                                : null;
+                              const beforeCharts = nextMatch
+                                ? cleaned.slice(0, nextMatch.index).trim()
+                                : cleaned;
+                              return (
+                                <ChatGptMarkdownStream
+                                  content={beforeCharts}
+                                  animate={false}
+                                  forceCursor={false}
+                                />
+                              );
+                            })()}
 
                             {Array.isArray(entry.charts) &&
                               entry.charts.length > 0 && (
@@ -4042,6 +4447,192 @@ export const LandlordPortalPage: React.FC = () => {
                                                 </div>
                                               );
                                             })}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+
+                            {(() => {
+                              const hasCharts =
+                                Array.isArray(entry.charts) && entry.charts.length > 0;
+                              if (!hasCharts) return null;
+                              const cleaned = (entry.reply || '').replace(
+                                /\*\*Deterministic(?:\s+Direct)?\s+Answer:\*\*\s*/gi,
+                                ''
+                              );
+                              const nextMatch = cleaned.match(
+                                /(^|\n)(###\s*(?:Next\s+Steps|Key\s+Takeaways\s*&\s*Next\s+Steps)\b[\s\S]*)$/i
+                              );
+                              if (!nextMatch) return null;
+                              return (
+                                <div className="pt-1">
+                                  <ChatGptMarkdownStream
+                                    content={nextMatch[2].trim()}
+                                    animate={false}
+                                    forceCursor={false}
+                                  />
+                                </div>
+                              );
+                            })()}
+
+                            {Array.isArray(entry.pendingApprovals) &&
+                              entry.pendingApprovals.length > 0 && (
+                                <div className="pt-2 space-y-3 min-w-0 max-w-full">
+                                  {entry.pendingApprovals.map((draft) => {
+                                    const st = getApprovalState(draft);
+                                    const isPending = st.status === 'PendingApproval';
+                                    const isApproved = st.status === 'ApprovedAndSent';
+                                    const isRejected = st.status === 'Rejected';
+                                    const channelOptions = [
+                                      { key: 'Email', label: 'Email' },
+                                      { key: 'DirectChat', label: 'Direct Chat' },
+                                      { key: 'Notification', label: 'Notification' },
+                                    ];
+                                    return (
+                                      <div
+                                        key={draft.approvalId}
+                                        className={`rounded-[8px] border p-4 space-y-3 ${
+                                          isApproved
+                                            ? 'bg-[#EEF8F2] border-[#A7DFC0]'
+                                            : isRejected
+                                            ? 'bg-[#F6F7F6] border-[#D8DFDB]'
+                                            : 'bg-[#FFFDF5] border-[#F0D38A]'
+                                        }`}
+                                      >
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div className="min-w-0">
+                                            <div className="text-xs font-extrabold uppercase tracking-wider text-[#123D32]">
+                                              Tenant Outreach Approval Required
+                                            </div>
+                                            <div className="text-xs text-[#4C5A54] mt-0.5">
+                                              To: <strong>{draft.tenantName}</strong>
+                                              {draft.tenantEmail ? ` (${draft.tenantEmail})` : ''}
+                                              {draft.propertyName
+                                                ? ` • ${draft.propertyName}${draft.apartment ? ` — ${draft.apartment}` : ''}`
+                                                : ''}
+                                            </div>
+                                          </div>
+                                          <span
+                                            className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                                              isApproved
+                                                ? 'bg-[#16845B] text-white'
+                                                : isRejected
+                                                ? 'bg-[#65716B] text-white'
+                                                : 'bg-[#F59E0B] text-white'
+                                            }`}
+                                          >
+                                            {isApproved
+                                              ? 'Approved & Sent'
+                                              : isRejected
+                                              ? 'Cancelled'
+                                              : 'Awaiting Approval'}
+                                          </span>
+                                        </div>
+
+                                        <div className="space-y-1.5">
+                                          <div className="text-[11px] font-bold uppercase tracking-wider text-[#5B6862]">
+                                            Delivery Channels
+                                          </div>
+                                          <div className="flex flex-wrap gap-2">
+                                            {channelOptions.map((opt) => {
+                                              const active = st.channels.includes(opt.key);
+                                              return (
+                                                <button
+                                                  key={opt.key}
+                                                  type="button"
+                                                  disabled={!isPending || st.submitting}
+                                                  onClick={() => {
+                                                    const next = active
+                                                      ? st.channels.filter((c) => c !== opt.key)
+                                                      : [...st.channels, opt.key];
+                                                    updateApprovalDraft(draft, { channels: next, error: null });
+                                                  }}
+                                                  className={`px-2.5 py-1 rounded-[6px] text-xs font-semibold border transition-colors ${
+                                                    active
+                                                      ? 'bg-[#123D32] text-white border-[#123D32]'
+                                                      : 'bg-white text-[#4C5A54] border-[#CDD6D1]'
+                                                  } disabled:opacity-60`}
+                                                >
+                                                  {active ? '✓ ' : '+ '}
+                                                  {opt.label}
+                                                </button>
+                                              );
+                                            })}
+                                          </div>
+                                        </div>
+
+                                        <div className="space-y-1">
+                                          <label className="text-[11px] font-bold uppercase tracking-wider text-[#5B6862]">
+                                            Subject
+                                          </label>
+                                          <input
+                                            type="text"
+                                            disabled={!isPending || st.submitting}
+                                            value={st.subject}
+                                            onChange={(e) =>
+                                              updateApprovalDraft(draft, { subject: e.target.value })
+                                            }
+                                            className="w-full rounded-[6px] border border-[#CDD6D1] bg-white px-3 py-1.5 text-xs text-[#102820] disabled:bg-[#F3F5F4]"
+                                          />
+                                        </div>
+
+                                        <div className="space-y-1">
+                                          <label className="text-[11px] font-bold uppercase tracking-wider text-[#5B6862]">
+                                            Message Body
+                                          </label>
+                                          <textarea
+                                            rows={4}
+                                            disabled={!isPending || st.submitting}
+                                            value={st.body}
+                                            onChange={(e) =>
+                                              updateApprovalDraft(draft, { body: e.target.value })
+                                            }
+                                            className="w-full rounded-[6px] border border-[#CDD6D1] bg-white px-3 py-2 text-xs text-[#102820] leading-relaxed disabled:bg-[#F3F5F4]"
+                                          />
+                                        </div>
+
+                                        {st.error && (
+                                          <div className="text-xs font-semibold text-[#B42318]">
+                                            {st.error}
+                                          </div>
+                                        )}
+
+                                        {isPending && (
+                                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                                            <button
+                                              type="button"
+                                              disabled={st.submitting}
+                                              onClick={() => handleApproveTenantMessage(draft)}
+                                              className="px-3.5 py-2 rounded-[6px] bg-[#16845B] hover:bg-[#116A49] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                                            >
+                                              {st.submitting ? 'Sending...' : 'Approve & Send'}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              disabled={st.submitting}
+                                              onClick={() => handleRejectTenantMessage(draft)}
+                                              className="px-3.5 py-2 rounded-[6px] bg-white hover:bg-[#F3F5F4] text-[#4C5A54] border border-[#CDD6D1] text-xs font-bold cursor-pointer disabled:opacity-50"
+                                            >
+                                              Reject / Cancel
+                                            </button>
+                                          </div>
+                                        )}
+
+                                        {isApproved && Array.isArray(st.results) && st.results.length > 0 && (
+                                          <div className="space-y-1 pt-1 border-t border-[#C9E7D6]">
+                                            {st.results.map((r, rIdx) => (
+                                              <div
+                                                key={`${r.channel}-${rIdx}`}
+                                                className={`text-xs font-medium ${
+                                                  r.delivered ? 'text-[#075B3D]' : 'text-[#B45309]'
+                                                }`}
+                                              >
+                                                {r.delivered ? '✓' : '⚠'} <strong>{r.channel}:</strong> {r.detail}
+                                              </div>
+                                            ))}
                                           </div>
                                         )}
                                       </div>
@@ -4635,7 +5226,7 @@ export const LandlordPortalPage: React.FC = () => {
                   Important: Ensure Rent &amp; Other Charges Have Been Paid First
                 </div>
                 <p>
-                  OgaLandLord is <strong>not</strong> used to collect rent, service charge, caution
+                  Oga-Landlord is <strong>not</strong> used to collect rent, service charge, caution
                   deposit, or other tenancy payments (only platform subscriptions are paid on the
                   portal). Please ensure all agreed rent and applicable charges have been paid in
                   full before creating this tenancy.
@@ -5132,6 +5723,157 @@ export const LandlordPortalPage: React.FC = () => {
                 </ActionButton>
                 <ActionButton type="submit" variant="primary" loadingText="Renewing…">
                   Confirm Renewal
+                </ActionButton>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* MODAL: EDIT TENANT INFORMATION (+ OPTIONAL RESEND INVITATION CODE)  */}
+      {/* =================================================================== */}
+      {editTenantTarget && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs z-50 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl my-auto">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-extrabold text-lg text-[#17211D] flex items-center gap-2">
+                  <Pencil className="w-4 h-4 text-[#16845B]" /> Edit Tenant Information
+                </h3>
+                {editTenantTarget.propertyUnitLabel && (
+                  <p className="text-xs text-[#65716B] mt-0.5">
+                    {editTenantTarget.propertyUnitLabel}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditTenantTarget(null)}
+                className="p-1.5 rounded-lg text-[#65716B] hover:bg-[#F6F7F3] cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <ModalErrorAlert error={modalError} onDismiss={() => setModalError(null)} />
+
+            <form onSubmit={handleSaveEditTenant} className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold text-[#17211D] mb-1">Full Name *</label>
+                <input
+                  required
+                  type="text"
+                  value={etFullName}
+                  onChange={(e) => setEtFullName(e.target.value)}
+                  placeholder="e.g. Chinedu Okafor"
+                  className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-[#17211D] mb-1">
+                    Email Address *
+                  </label>
+                  <input
+                    required
+                    type="email"
+                    value={etEmail}
+                    onChange={(e) => setEtEmail(e.target.value)}
+                    placeholder="tenant@example.com"
+                    className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#17211D] mb-1">
+                    Phone Number *
+                  </label>
+                  <input
+                    required
+                    type="tel"
+                    value={etPhone}
+                    onChange={(e) => setEtPhone(e.target.value)}
+                    placeholder="+2348012345678"
+                    className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-[#17211D] mb-1">
+                  Occupation / Employer (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={etOccupation}
+                  onChange={(e) => setEtOccupation(e.target.value)}
+                  placeholder="e.g. Software Engineer, Acme Nigeria Ltd"
+                  className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-[#17211D] mb-1">
+                    Emergency Contact Name
+                  </label>
+                  <input
+                    type="text"
+                    value={etEmergencyName}
+                    onChange={(e) => setEtEmergencyName(e.target.value)}
+                    placeholder="e.g. Ada Okafor"
+                    className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#17211D] mb-1">
+                    Emergency Contact Phone
+                  </label>
+                  <input
+                    type="tel"
+                    value={etEmergencyPhone}
+                    onChange={(e) => setEtEmergencyPhone(e.target.value)}
+                    placeholder="+2348098765432"
+                    className="w-full rounded-xl border border-[#D8DFDC] px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+
+              {!editTenantTarget.portalConsentAccepted && editTenantTarget.tenancyId && (
+                <label className="flex items-start gap-2.5 rounded-xl bg-amber-50 border border-amber-200 p-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={etResendAfterSave}
+                    onChange={(e) => setEtResendAfterSave(e.target.checked)}
+                    className="mt-0.5 accent-[#16845B]"
+                  />
+                  <span className="text-[11.5px] text-amber-950 leading-relaxed">
+                    <strong>Also resend invitation code after saving</strong> — this tenancy has
+                    not been linked yet, so the invitation email will be sent to{' '}
+                    <strong>{etEmail.trim() || 'the updated email'}</strong>.
+                  </span>
+                </label>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <ActionButton
+                  variant="outline"
+                  onClick={() => setEditTenantTarget(null)}
+                  disabled={savingEditTenant}
+                >
+                  Cancel
+                </ActionButton>
+                <ActionButton
+                  type="submit"
+                  variant="primary"
+                  loading={savingEditTenant}
+                  loadingText={etResendAfterSave ? 'Saving & Resending…' : 'Saving…'}
+                >
+                  {etResendAfterSave && !editTenantTarget.portalConsentAccepted
+                    ? 'Save & Resend Code'
+                    : 'Save Changes'}
                 </ActionButton>
               </div>
             </form>

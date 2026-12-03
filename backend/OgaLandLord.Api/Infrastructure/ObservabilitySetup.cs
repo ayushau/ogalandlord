@@ -177,7 +177,7 @@ public static class ObservabilitySetup
 
             var data = new
             {
-                product = "OgaLandLord API",
+                product = "Oga-Landlord API",
                 version = "2.0.0",
                 environment = env.EnvironmentName,
                 instanceName = Environment.MachineName,
@@ -246,7 +246,7 @@ public static class ObservabilitySetup
         ctx.Response.ContentType = "application/json";
         var payload = new
         {
-            Product = "OgaLandLord API",
+            Product = "Oga-Landlord API",
             Version = "2.0.0",
             Status = report.Status.ToString(),
             DatabaseConnected = report.Entries.TryGetValue("postgres", out var pg) && pg.Status == HealthStatus.Healthy,

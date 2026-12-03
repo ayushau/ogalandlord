@@ -212,7 +212,7 @@ export const LookupAndLocationsSetup: React.FC<LookupAndLocationsSetupProps> = (
       categories.find((c) => c.category === selectedCategory) || {
         category: selectedCategory,
         title: selectedCategory,
-        description: 'Configurable dropdown options across OgaLandLord',
+        description: 'Configurable dropdown options across Oga-Landlord',
       }
     );
   }, [categories, selectedCategory]);

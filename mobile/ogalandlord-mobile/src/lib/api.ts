@@ -99,6 +99,16 @@ let inMemoryActiveOrgId: string | null = null;
 let activeRefreshPromise: Promise<string | null> | null = null;
 let sessionExpiredHandler: (() => void) | null = null;
 
+// 3G Network Optimization: coalesce identical in-flight GETs + 15s hot memory cache
+const inFlightGetRequests = new Map<string, Promise<any>>();
+const hotGetCache = new Map<string, { savedAt: number; data: any }>();
+const HOT_GET_TTL_MS = 15000;
+
+export function clearHotApiCache() {
+  hotGetCache.clear();
+  inFlightGetRequests.clear();
+}
+
 export function setOnSessionExpired(handler: (() => void) | null) {
   sessionExpiredHandler = handler;
 }
@@ -151,7 +161,7 @@ async function fetchWithTimeout(
       );
     }
     throw new Error(
-      'Unable to reach OgaLandLord right now. Please check your internet connection and retry.'
+      'Unable to reach Oga-Landlord right now. Please check your internet connection and retry.'
     );
   } finally {
     clearTimeout(timer);
@@ -203,6 +213,7 @@ async function tryRefreshMobileToken(): Promise<string | null> {
 export async function clearStoredSession(): Promise<void> {
   inMemoryAccessToken = null;
   inMemoryActiveOrgId = null;
+  clearHotApiCache();
   await Promise.all([
     removeSecureItem(ACCESS_TOKEN_KEY),
     removeSecureItem(REFRESH_TOKEN_KEY),
@@ -269,6 +280,7 @@ export async function mobileApiFetch<T = any>(
 
   const buildHeaders = (bearer: string | null): Record<string, string> => ({
     Accept: 'application/json',
+    'Accept-Encoding': 'gzip, deflate',
     'Content-Type': 'application/json',
     ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
     ...(orgId ? { 'X-Organisation-Id': orgId } : {}),
@@ -276,6 +288,23 @@ export async function mobileApiFetch<T = any>(
   });
 
   const url = `${getApiBase()}${path}`;
+  const isGet = method.toUpperCase() === 'GET';
+  const reqDedupKey = `${orgId || ''}:${url}`;
+
+  if (!isGet) {
+    // Any mutation invalidates hot GET cache so subsequent reads are fresh
+    hotGetCache.clear();
+  } else {
+    const hot = hotGetCache.get(reqDedupKey);
+    if (hot && Date.now() - hot.savedAt < HOT_GET_TTL_MS) {
+      return hot.data as T;
+    }
+    const existingFlight = inFlightGetRequests.get(reqDedupKey);
+    if (existingFlight) {
+      return existingFlight as Promise<T>;
+    }
+  }
+
   const serializedBody =
     options.body !== undefined
       ? typeof options.body === 'string'
@@ -283,67 +312,89 @@ export async function mobileApiFetch<T = any>(
         : JSON.stringify(options.body)
       : undefined;
 
-  const timeoutMs = options.timeoutMs ?? (path.includes('/ai/') ? 50000 : 22000);
+  const timeoutMs = options.timeoutMs ?? (path.includes('/ai/') ? 50000 : 16000);
 
-  let res = await fetchWithTimeout(
-    url,
-    {
-      method,
-      headers: buildHeaders(token),
-      body: serializedBody,
-    },
-    timeoutMs
-  );
-
-  if (res.status === 401 && !options.skipAuth && !path.startsWith('/auth/')) {
-    const refreshed = await tryRefreshMobileToken();
-    if (refreshed) {
+  const executeFetch = async (): Promise<T> => {
+    let res: Response;
+    try {
       res = await fetchWithTimeout(
         url,
         {
           method,
-          headers: buildHeaders(refreshed),
+          headers: buildHeaders(token),
           body: serializedBody,
         },
         timeoutMs
       );
+    } catch (netErr) {
+      if (isGet && options.cacheKey) {
+        const cached = await loadCachedRead<T>(options.cacheKey);
+        if (cached !== null) return cached;
+      }
+      throw netErr;
     }
+
+    if (res.status === 401 && !options.skipAuth && !path.startsWith('/auth/')) {
+      const refreshed = await tryRefreshMobileToken();
+      if (refreshed) {
+        res = await fetchWithTimeout(
+          url,
+          {
+            method,
+            headers: buildHeaders(refreshed),
+            body: serializedBody,
+          },
+          timeoutMs
+        );
+      }
+    }
+
+    for (let attempt = 0; res.status === 429 && isGet && attempt < 2; attempt++) {
+      const header = Number(res.headers.get('Retry-After'));
+      const baseSeconds = Number.isFinite(header) && header > 0 ? header : 1 + attempt;
+      await new Promise<void>((resolve) =>
+        setTimeout(resolve, Math.min(baseSeconds, 8) * 1000 + Math.floor(Math.random() * 400))
+      );
+      const latestToken = options.skipAuth ? null : inMemoryAccessToken || token;
+      res = await fetchWithTimeout(
+        url,
+        { method, headers: buildHeaders(latestToken), body: serializedBody },
+        timeoutMs
+      );
+    }
+
+    const json = await res.json().catch(() => null);
+    if (!res.ok || json?.success === false) {
+      const err = new Error(
+        json?.message ||
+          json?.detail ||
+          json?.title ||
+          `Request failed (${res.status}). Please check your connection and try again.`
+      ) as Error & { code?: string; status?: number };
+      err.code = json?.errorCode || json?.code;
+      err.status = res.status;
+      throw err;
+    }
+
+    const data = (json && 'data' in json ? json.data : json) as T;
+    if (isGet) {
+      hotGetCache.set(reqDedupKey, { savedAt: Date.now(), data });
+      if (options.cacheKey) {
+        saveCachedRead(options.cacheKey, data).catch(() => {});
+      }
+    }
+    return data;
+  };
+
+  if (isGet) {
+    const p = executeFetch().finally(() => {
+      inFlightGetRequests.delete(reqDedupKey);
+    });
+    inFlightGetRequests.set(reqDedupKey, p);
+    return p;
   }
 
-  // Throttled (429): back off for the server-advised Retry-After (max 8 s, jittered) and
-  // retry idempotent reads up to twice. Writes surface the server's friendly message instead.
-  for (let attempt = 0; res.status === 429 && method === 'GET' && attempt < 2; attempt++) {
-    const header = Number(res.headers.get('Retry-After'));
-    const baseSeconds = Number.isFinite(header) && header > 0 ? header : 1 + attempt;
-    await new Promise<void>((resolve) =>
-      setTimeout(resolve, Math.min(baseSeconds, 8) * 1000 + Math.floor(Math.random() * 400))
-    );
-    const latestToken = options.skipAuth ? null : inMemoryAccessToken || token;
-    res = await fetchWithTimeout(
-      url,
-      { method, headers: buildHeaders(latestToken), body: serializedBody },
-      timeoutMs
-    );
-  }
-
-  const json = await res.json().catch(() => null);
-  if (!res.ok || json?.success === false) {
-    const err = new Error(
-      json?.message ||
-        json?.detail ||
-        json?.title ||
-        `Request failed (${res.status}). Please check your connection and try again.`
-    ) as Error & { code?: string; status?: number };
-    err.code = json?.errorCode || json?.code;
-    err.status = res.status;
-    throw err;
-  }
-
-  const data = (json && 'data' in json ? json.data : json) as T;
-  if (method === 'GET' && options.cacheKey) {
-    saveCachedRead(options.cacheKey, data).catch(() => {});
-  }
-  return data;
+  return executeFetch();
 }
 
 export async function appendMobileFileToFormData(
@@ -496,6 +547,6 @@ export async function uploadMobileChatAttachments(
  */
 export async function performMobilePlatformCheckout(): Promise<never> {
   throw new Error(
-    'Direct silent checkout is disabled. Use MobilePaymentCheckoutScreen for hosted Paystack / Flutterwave checkout.'
+    'Direct silent checkout is disabled. Use MobilePaymentCheckoutScreen for Paystack checkout.'
   );
 }

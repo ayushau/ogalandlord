@@ -166,8 +166,8 @@ public class LookupsAndLocationsController : ControllerBase
         string? TextSecondaryColor);
 
     private static PlatformBrandThemeDto DefaultBrandTheme(DateTime? updatedAtUtc = null) => new(
-        ThemeName: "OgaLandLord Executive Forest (Default)",
-        BrandName: "OgaLandLord",
+        ThemeName: "Oga-Landlord Executive Forest (Default)",
+        BrandName: "Oga-Landlord",
         Tagline: "Smarter Property Decisions. Better Rental Experiences.",
         LogoMode: "default-web-logo",
         CustomLogoUrl: null,
@@ -201,9 +201,12 @@ public class LookupsAndLocationsController : ControllerBase
                 settings.BrandSettingsJson,
                 new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
             if (stored is null) return def;
+            var rawBrandName = string.IsNullOrWhiteSpace(stored.BrandName) ? def.BrandName : stored.BrandName.Trim();
+            if (string.Equals(rawBrandName, "OgaLandLord", StringComparison.OrdinalIgnoreCase))
+                rawBrandName = "Oga-Landlord";
             return new PlatformBrandThemeDto(
-                ThemeName: string.IsNullOrWhiteSpace(stored.ThemeName) ? def.ThemeName : stored.ThemeName.Trim(),
-                BrandName: string.IsNullOrWhiteSpace(stored.BrandName) ? def.BrandName : stored.BrandName.Trim(),
+                ThemeName: string.IsNullOrWhiteSpace(stored.ThemeName) ? def.ThemeName : stored.ThemeName.Trim().Replace("OgaLandLord", "Oga-Landlord", StringComparison.OrdinalIgnoreCase),
+                BrandName: rawBrandName,
                 Tagline: string.IsNullOrWhiteSpace(stored.Tagline) ? def.Tagline : stored.Tagline.Trim(),
                 LogoMode: string.Equals(stored.LogoMode, "custom", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(stored.CustomLogoUrl)
                     ? "custom"
@@ -361,7 +364,7 @@ public class LookupsAndLocationsController : ControllerBase
             new { ResetToDefault = true });
         await _db.SaveChangesAsync(ct);
 
-        return Ok(new ApiEnvelope<PlatformBrandThemeDto>(true, DefaultBrandTheme(settings.UpdatedAtUtc), "Brand & theme restored to OgaLandLord Executive Forest default."));
+        return Ok(new ApiEnvelope<PlatformBrandThemeDto>(true, DefaultBrandTheme(settings.UpdatedAtUtc), "Brand & theme restored to Oga-Landlord Executive Forest default."));
     }
 
     [AllowAnonymous]

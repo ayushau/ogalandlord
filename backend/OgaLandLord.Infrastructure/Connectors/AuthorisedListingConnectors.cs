@@ -34,7 +34,7 @@ public class InternalMarketplaceConnector : IPropertyListingConnector
         return list.Select(l => new NormalisedConnectorListing(
             ExternalRecordId: l.Id.ToString(),
             SourceCode: "OGL-INTERNAL",
-            AttributionText: $"OgaLandLord Marketplace ({l.AttributionName})",
+            AttributionText: $"Oga-Landlord Marketplace ({l.AttributionName})",
             SourceUrl: $"/marketplace/{l.Slug}",
             Title: l.Title,
             RawDescription: l.Description,
@@ -61,7 +61,7 @@ public class InternalMarketplaceConnector : IPropertyListingConnector
         var l = await _db.PropertyListings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, ct);
         if (l is null) return null;
         return new NormalisedConnectorListing(
-            l.Id.ToString(), "OGL-INTERNAL", $"OgaLandLord Marketplace ({l.AttributionName})",
+            l.Id.ToString(), "OGL-INTERNAL", $"Oga-Landlord Marketplace ({l.AttributionName})",
             $"/marketplace/{l.Slug}", l.Title, l.Description, l.PropertyType, l.Condition, l.Furnishing,
             l.EstateName, l.Neighbourhood, l.CityOrLga, l.State, l.Latitude, l.Longitude,
             l.Bedrooms, l.Bathrooms, l.FloorAreaSqm, l.AskingRent, l.RentFrequency, l.Id);

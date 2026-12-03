@@ -107,6 +107,22 @@ public record AiAssistantChartDto(
     string ValueUnit, // "count" | "naira" | "percent"
     IReadOnlyList<AiChartPointDto> Data);
 
+public record AiPendingTenantMessageDto(
+    Guid ApprovalId,
+    Guid OrganisationId,
+    Guid TenantId,
+    Guid? TenantUserId,
+    string TenantName,
+    string TenantEmail,
+    string? TenantPhone,
+    string? PropertyName,
+    string? Apartment,
+    IReadOnlyList<string> Channels, // "Email" | "DirectChat" | "Notification"
+    string Subject,
+    string Body,
+    string Status, // "PendingApproval" | "ApprovedAndSent" | "Rejected"
+    DateTime CreatedAtUtc);
+
 public record AIChatResponseDto(
     string AssistantDomain,
     string ReplyMarkdown,
@@ -123,7 +139,8 @@ public record AIChatResponseDto(
     string? ResponseStyle = null,
     IReadOnlyList<AiAssistantChartDto>? Charts = null,
     IReadOnlyList<string>? FollowUpPrompts = null,
-    bool WebSearchEnabled = false);
+    bool WebSearchEnabled = false,
+    IReadOnlyList<AiPendingTenantMessageDto>? PendingApprovals = null);
 
 public record ResolvedPlatformAiSettings(
     string ActiveAiProvider,
@@ -236,6 +253,49 @@ public class GroundedAIOrchestrator
         }
         string cleaned = PromptInjectionRegex.Replace(rawInput, "[REDACTED-UNTRUSTED-DIRECTIVE]");
         return (cleaned.Length > 3000 ? cleaned[..3000] : cleaned, flagged);
+    }
+
+    private static readonly Regex PureGreetingRegex = new(
+        @"^(?:hi+|hello+|hey+|heya|howdy|greetings|yo|good\s+(?:morning|afternoon|evening|day)|morning|afternoon|evening|hi\s+there|hello\s+there|hey\s+there|how\s+are\s+you(?:\s+doing)?|what'?s\s+up)(?:[\s,!?.]+(?:there|assistant|ogalandlord|oga\s*landlord|ai|bot|friend|sir|ma|boss))?[\s!?.]*$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static bool IsPureGreeting(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+            return false;
+        string trimmed = message.Trim();
+        return trimmed.Length <= 50 && PureGreetingRegex.IsMatch(trimmed);
+    }
+
+    private static List<AiTestChatTurnDto> TrimHistoryAfterLastGreeting(IReadOnlyList<AiTestChatTurnDto>? history)
+    {
+        if (history is null || history.Count == 0)
+            return new List<AiTestChatTurnDto>();
+
+        int lastGreetingIdx = -1;
+        for (int i = 0; i < history.Count; i++)
+        {
+            if (string.Equals(history[i].Role, "user", StringComparison.OrdinalIgnoreCase) &&
+                IsPureGreeting(history[i].Content))
+            {
+                lastGreetingIdx = i;
+            }
+        }
+
+        if (lastGreetingIdx < 0)
+            return history.ToList();
+
+        // Start context fresh after the greeting (and its immediate assistant greeting reply, if present)
+        int startIdx = lastGreetingIdx + 1;
+        if (startIdx < history.Count &&
+            string.Equals(history[startIdx].Role, "assistant", StringComparison.OrdinalIgnoreCase))
+        {
+            startIdx++;
+        }
+
+        return startIdx < history.Count
+            ? history.Skip(startIdx).ToList()
+            : new List<AiTestChatTurnDto>();
     }
 
     /// <summary>
@@ -577,6 +637,66 @@ public class GroundedAIOrchestrator
             if (!isMember)
                 throw new UnauthorizedAccessException("Access to another landlord's portfolio is not permitted.");
 
+            // Greeting Context Reset:
+            // If the landlord sends a pure greeting (e.g. "hi", "hello", "good morning"), end the prior
+            // conversation context immediately and respond with a warm greeting + helpful landlord actions.
+            if (IsPureGreeting(cleanMsg))
+            {
+                var greetingOrg = await _db.Organisations.AsNoTracking()
+                    .FirstOrDefaultAsync(o => o.Id == orgId.Value, ct);
+                var greetingProfile = await _db.UserProfiles.AsNoTracking()
+                    .FirstOrDefaultAsync(p => p.UserId == userId, ct);
+                string firstName = !string.IsNullOrWhiteSpace(greetingProfile?.FirstName)
+                    ? greetingProfile.FirstName.Trim()
+                    : (greetingOrg?.Name ?? "there");
+                string orgLabel = !string.IsNullOrWhiteSpace(greetingOrg?.Name)
+                    ? $" for **{greetingOrg.Name}**"
+                    : string.Empty;
+
+                string greetingReply =
+                    $"Hello **{firstName}**! Welcome back to your Oga-Landlord Assistant{orgLabel}. I've started a fresh conversation context for you.\n\n" +
+                    "Here are some things I can help you with right now:\n" +
+                    "- **Maintenance & Repairs:** Check repair spend by month or period, open tickets, and technician assignments.\n" +
+                    "- **Tenants & Agreements:** View tenant profiles, rent status, lease expiry dates, and agreement/document links.\n" +
+                    "- **Properties & Occupancy:** See vacant vs. occupied apartments and compare your rents with similar landlords.\n" +
+                    "- **Tenant Outreach:** Draft and send an **Email**, **Direct Chat**, or **Notification** to a tenant or all tenants (with your approval before sending).\n\n" +
+                    "### Next Steps\n" +
+                    "- How much have I spent on maintenance this month?\n" +
+                    "- Which of my apartments are occupied and when do their leases end?\n" +
+                    "- Show my tenants, rent status, and active tenancy agreements\n" +
+                    "- Send a notification or email to all tenants";
+
+                var greetingFollowUps = new List<string>
+                {
+                    "How much have I spent on maintenance this month?",
+                    "Which of my apartments are occupied and when do their leases end?",
+                    "Show my tenants, rent status, and active tenancy agreements",
+                    "Send a notification or email to all tenants"
+                };
+
+                sw.Stop();
+                await LogAiInteractionAsync(
+                    userId, orgId.Value, domain, "greeting_context_reset",
+                    cleanMsg, greetingReply, flagged, (int)sw.ElapsedMilliseconds,
+                    "ogl-greeting-context-reset", null, null, ct);
+
+                return new AIChatResponseDto(
+                    domain,
+                    greetingReply,
+                    "ogl-greeting-context-reset",
+                    true,
+                    new List<string> { "greeting_context_reset" },
+                    "Started a fresh conversation context. Ask anything about your properties, tenants, rents, or maintenance.",
+                    DeterministicDirectAnswer: greetingReply,
+                    ResponseStyle: "simple",
+                    Charts: null,
+                    FollowUpPrompts: greetingFollowUps,
+                    WebSearchEnabled: false);
+            }
+
+            // Enforce greeting context boundary on subsequent turns: drop any history prior to the last greeting
+            var effectiveHistory = TrimHistoryAfterLastGreeting(req.History);
+
             string responseStyle = string.Equals(req.ResponseStyle?.Trim(), "simple", StringComparison.OrdinalIgnoreCase)
                 ? "simple"
                 : "analysis";
@@ -598,52 +718,37 @@ public class GroundedAIOrchestrator
             }
 
             // 1A. Compute deterministic direct answer & optional charts:
-            // - When Landlord model supports web: includes both OgaLandLord DB + external portal/web market comparables.
-            // - When Landlord model does NOT support web: uses OgaLandLord database ONLY.
+            // - When Landlord model supports web: includes both Oga-Landlord DB + external portal/web market comparables.
+            // - When Landlord model does NOT support web: uses Oga-Landlord database ONLY.
             var detOutcome = await BuildLandlordDeterministicOutcomeAsync(
                 orgId.Value,
                 cleanMsg,
-                req.History,
+                effectiveHistory,
                 req.IncludeCharts,
                 landlordSupportsWeb,
                 landlordSupportsWeb ? liveScrapedAds : null,
                 executedTools,
                 ct);
 
-            // 1B. Execute LLM synthesis:
-            // - Simple non-benchmark questions already have the exact grounded answer in detOutcome (no wasted LLM round-trip).
-            // - Portfolio questions without external market/web comparison use a fast single-shot synthesis over the
-            //   already-queried grounded records (1-3s instead of a 3-5 step tool loop).
-            // - Market/peer/web comparison questions run the bounded tool/web-search loop with low reasoning effort.
-            bool needsExternalMarketOrTools =
-                cleanMsg.Contains("competitive", StringComparison.OrdinalIgnoreCase) ||
-                cleanMsg.Contains("benchmark", StringComparison.OrdinalIgnoreCase) ||
-                cleanMsg.Contains("other landlord", StringComparison.OrdinalIgnoreCase) ||
-                cleanMsg.Contains("peer", StringComparison.OrdinalIgnoreCase) ||
-                cleanMsg.Contains("market", StringComparison.OrdinalIgnoreCase) ||
-                cleanMsg.Contains("compare", StringComparison.OrdinalIgnoreCase) ||
-                cleanMsg.Contains("outside", StringComparison.OrdinalIgnoreCase) ||
-                cleanMsg.Contains("fair rent", StringComparison.OrdinalIgnoreCase) ||
-                cleanMsg.Contains("pricing", StringComparison.OrdinalIgnoreCase) ||
-                (liveScrapedAds is { Count: > 0 });
-
-            (string? Content, string? Model, int? PromptTokens, int? CompletionTokens) toolAgentReply = (null, null, null, null);
-            if (!(responseStyle == "simple" && !needsExternalMarketOrTools))
-            {
-                toolAgentReply = await TryRunLandlordToolCallingAgentAsync(
-                    landlordAiSettings,
-                    orgId.Value,
-                    cleanMsg,
-                    responseStyle,
-                    detOutcome.DirectAnswerMarkdown,
-                    detOutcome.AnalysisMarkdown,
-                    req.History,
-                    landlordSupportsWeb && needsExternalMarketOrTools,
-                    needsExternalMarketOrTools,
-                    landlordSupportsWeb ? liveScrapedAds : null,
-                    executedTools,
-                    ct);
-            }
+            // 1B. Execute LLM multi-step tool-calling agent directly:
+            // Let the LLM itself inspect the prompt & conversation context and choose ALL relevant
+            // domain tools (maintenance, pending bills, rent/arrears, tenants, tenancies, properties,
+            // market benchmarks, and draft_tenant_message_for_approval) without hardcoded keyword gating.
+            var pendingApprovals = new List<AiPendingTenantMessageDto>();
+            var toolAgentReply = await TryRunLandlordToolCallingAgentAsync(
+                landlordAiSettings,
+                orgId.Value,
+                cleanMsg,
+                responseStyle,
+                detOutcome.DirectAnswerMarkdown,
+                detOutcome.AnalysisMarkdown,
+                effectiveHistory,
+                landlordSupportsWeb,
+                needsExternalMarketOrTools: true,
+                landlordSupportsWeb ? liveScrapedAds : null,
+                executedTools,
+                pendingApprovals,
+                ct);
 
             string composedReply;
             string resolvedMdl;
@@ -660,31 +765,13 @@ public class GroundedAIOrchestrator
                 var (cleanedLlmBody, llmFollowUps) = ExtractAndStripFollowUpPrompts(toolAgentReply.Content);
                 mergedFollowUps.AddRange(llmFollowUps);
 
-                if (responseStyle == "simple")
-                {
-                    bool isBenchmarkOnly = cleanMsg.Contains("competitive", StringComparison.OrdinalIgnoreCase) ||
-                                           cleanMsg.Contains("benchmark", StringComparison.OrdinalIgnoreCase) ||
-                                           cleanMsg.Contains("other landlord", StringComparison.OrdinalIgnoreCase) ||
-                                           cleanMsg.Contains("peer", StringComparison.OrdinalIgnoreCase) ||
-                                           cleanMsg.Contains("market", StringComparison.OrdinalIgnoreCase) ||
-                                           cleanMsg.Contains("compare", StringComparison.OrdinalIgnoreCase) ||
-                                           executedTools.Contains("evaluate_unit_market_rent") ||
-                                           executedTools.Contains("compare_with_anonymized_peer_landlords") ||
-                                           executedTools.Contains("compare_external_web_market_rentals") ||
-                                           executedTools.Contains("web_search");
-                    composedReply = isBenchmarkOnly && !string.IsNullOrWhiteSpace(cleanedLlmBody)
-                        ? $"{detOutcome.DirectAnswerMarkdown}\n\n{cleanedLlmBody}"
-                        : detOutcome.DirectAnswerMarkdown;
-                }
-                else
-                {
-                    string analysisHeader = cleanedLlmBody.StartsWith("#", StringComparison.Ordinal)
-                        ? string.Empty
-                        : "### Key Takeaways & Next Steps\n";
-                    composedReply = string.IsNullOrWhiteSpace(cleanedLlmBody)
-                        ? $"{detOutcome.DirectAnswerMarkdown}\n\n{detOutcome.AnalysisMarkdown}"
-                        : $"{detOutcome.DirectAnswerMarkdown}\n\n{analysisHeader}{cleanedLlmBody}";
-                }
+                // The LLM already produced the grounded Direct Answer to the user's exact prompt
+                // from the tool outputs (plus Analysis & Next Steps in analysis mode).
+                composedReply = !string.IsNullOrWhiteSpace(cleanedLlmBody)
+                    ? cleanedLlmBody
+                    : (responseStyle == "simple"
+                        ? detOutcome.DirectAnswerMarkdown
+                        : $"{detOutcome.DirectAnswerMarkdown}\n\n{detOutcome.AnalysisMarkdown}");
             }
             else
             {
@@ -698,13 +785,28 @@ public class GroundedAIOrchestrator
 
             composedReply = CleanUserFacingAiText(composedReply);
 
+            // Guardrail: never allow the assistant to claim a message was already sent if an approval card is pending
+            if (pendingApprovals.Count > 0 &&
+                (Regex.IsMatch(composedReply, @"\b(?:Current status:\s*Sent|I have sent|has been sent|will send the queued)\b", RegexOptions.IgnoreCase) ||
+                 LooksLikeAssistantMetaReply(composedReply)))
+            {
+                string recipientsList = string.Join(", ", pendingApprovals.Select(p => p.TenantName).Distinct());
+                string channelsList = string.Join(", ", pendingApprovals[0].Channels);
+                composedReply =
+                    $"I've prepared a draft message for **{recipientsList}** via **{channelsList}** using your portfolio records.\n\n" +
+                    $"Nothing has been sent yet — review or edit the subject, message, and delivery channels on the approval card below, then click **Approve & Send** to dispatch it.";
+            }
+
             var safeLlmFollowUps = FilterLandlordFollowUps(mergedFollowUps, allowExternalMarketComparison: landlordSupportsWeb);
-            safeLlmFollowUps.AddRange(detOutcome.FollowUpPrompts);
+            if (safeLlmFollowUps.Count == 0)
+            {
+                safeLlmFollowUps.AddRange(detOutcome.FollowUpPrompts);
+            }
             var finalLandlordFollowUps = FinaliseFollowUpPrompts(safeLlmFollowUps, cleanMsg);
 
             string landlordDisclaimer = landlordSupportsWeb
-                ? "Based on your property records, similar rentals on OgaLandLord, and public rental listings (other landlords' identities are always kept private)."
-                : "Based on your property records and similar rentals on OgaLandLord (other landlords' identities are always kept private).";
+                ? "Based on your property records, similar rentals on Oga-Landlord, and public rental listings (other landlords' identities are always kept private)."
+                : "Based on your property records and similar rentals on Oga-Landlord (other landlords' identities are always kept private).";
 
             sw.Stop();
             await LogAiInteractionAsync(
@@ -723,7 +825,8 @@ public class GroundedAIOrchestrator
                 ResponseStyle: responseStyle,
                 Charts: req.IncludeCharts ? detOutcome.Charts : null,
                 FollowUpPrompts: finalLandlordFollowUps,
-                WebSearchEnabled: landlordSupportsWeb);
+                WebSearchEnabled: landlordSupportsWeb,
+                PendingApprovals: pendingApprovals.Count > 0 ? pendingApprovals : null);
         }
 
         // =====================================================================
@@ -784,7 +887,7 @@ public class GroundedAIOrchestrator
 
             string leaseDisclaimer = string.Equals(domain, "Agreement", StringComparison.OrdinalIgnoreCase)
                 ? "This summary explains your tenancy agreement in plain English and is not a substitute for independent legal advice."
-                : "Based on verified OgaLandLord tenancy records.";
+                : "Based on verified Oga-Landlord tenancy records.";
 
             var leaseFollowUps = FinaliseFollowUpPrompts(
                 new[]
@@ -865,7 +968,7 @@ public class GroundedAIOrchestrator
                 resolvedHhMdl,
                 true,
                 executedTools.Distinct().ToList(),
-                "Based on verified OgaLandLord listings and local rental prices. Always inspect a property in person before paying.",
+                "Based on verified Oga-Landlord listings and local rental prices. Always inspect a property in person before paying.",
                 dedupedAds,
                 hhTel.CreditsUsed,
                 hhTel.CreditsBalanceAfter,
@@ -896,7 +999,7 @@ public class GroundedAIOrchestrator
             "ogl-deterministic-grounded-v2",
             true,
             executedTools.Distinct().ToList(),
-            "Based on verified OgaLandLord listings and local rental prices. Always inspect a property in person before paying.",
+            "Based on verified Oga-Landlord listings and local rental prices. Always inspect a property in person before paying.",
             finalFallbackAds,
             fbTel.CreditsUsed,
             fbTel.CreditsBalanceAfter,
@@ -963,13 +1066,16 @@ public class GroundedAIOrchestrator
                 function = new
                 {
                     name = "get_landlord_tenancies",
-                    description = "Get tenancies (ongoing and expired) across the landlord's portfolio, including tenant name, contact details, property & apartment, start and end dates, days remaining, rent amount, outstanding balance, and tenancy agreement upload/confirmation status.",
+                    description = "Get complete tenancy records (ongoing and expired) across the landlord's portfolio, including tenant profile, property & full address, apartment, tenancy start/end dates, days remaining, rent amount, rent period/cycle, rent status (Paid/Partially Paid/Overdue/Unpaid), outstanding balance, links to tenancy agreements, and links to other tenancy documents.",
                     parameters = new
                     {
                         type = "object",
                         properties = new
                         {
-                            statusFilter = new { type = "string", @enum = new[] { "all", "ongoing", "expired" }, description = "Filter tenancies by ongoing or expired status." }
+                            statusFilter = new { type = "string", @enum = new[] { "all", "ongoing", "expired" }, description = "Filter tenancies by ongoing or expired status." },
+                            tenantName = new { type = "string", description = "Optional tenant name, email, or phone filter." },
+                            startDate = new { type = "string", description = "Optional start date filter (yyyy-MM-dd)." },
+                            endDate = new { type = "string", description = "Optional end date filter (yyyy-MM-dd)." }
                         }
                     }
                 }
@@ -980,8 +1086,15 @@ public class GroundedAIOrchestrator
                 function = new
                 {
                     name = "get_landlord_tenants_directory",
-                    description = "Get all registered tenants and pending tenancy invitations across the landlord's portfolio, including phone, email, portal consent status, and invitation expiry.",
-                    parameters = new { type = "object", properties = new { } }
+                    description = "Get complete details of every tenant across the landlord's portfolio: personal & contact info, emergency contact, occupation, portal status, all tenancies (property address, apartment, start/end dates, rent amount, rent period, rent status, balance), links to all tenancy agreements, links to all other tenant/tenancy documents, and pending invitations.",
+                    parameters = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            search = new { type = "string", description = "Optional filter by tenant name, email, phone, or property name." }
+                        }
+                    }
                 }
             },
             new
@@ -990,8 +1103,19 @@ public class GroundedAIOrchestrator
                 function = new
                 {
                     name = "get_landlord_rent_and_arrears",
-                    description = "Get contracted annual rent roll, recorded off-platform payments, expenses, security deposits held, and unpaid rent obligations per tenant/apartment.",
-                    parameters = new { type = "object", properties = new { } }
+                    description = "Get rent collections, itemized off-platform payments, expenses, security deposits held, and unpaid/overdue rent obligations per tenant and apartment, filterable by date period, property, or tenant.",
+                    parameters = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            startDate = new { type = "string", description = "Optional period start date (yyyy-MM-dd)." },
+                            endDate = new { type = "string", description = "Optional period end date (yyyy-MM-dd)." },
+                            periodMonths = new { type = "integer", description = "Optional past months window (0 for all time)." },
+                            propertyName = new { type = "string", description = "Optional property name filter." },
+                            tenantName = new { type = "string", description = "Optional tenant name filter." }
+                        }
+                    }
                 }
             },
             new
@@ -1000,8 +1124,21 @@ public class GroundedAIOrchestrator
                 function = new
                 {
                     name = "get_landlord_maintenance_requests",
-                    description = "Get maintenance and repair requests submitted by tenants across the landlord's apartments, including ticket number, category, priority, safety-critical status, assigned technician, and repair cost.",
-                    parameters = new { type = "object", properties = new { } }
+                    description = "Get complete details of every maintenance/repair record across the landlord's portfolio: ticket number, title, full repair description, category, priority, status, safety-critical flag, tenant details, property name & full address, apartment, whether initiated by Tenant or Landlord, date logged, date closed/fixed, resolution notes, current technician, full list of technician assignments with dates, total amount spent, itemized cost breakdown, and photo/video attachment links. Supports querying by date period (startDate/endDate or periodMonths), property, category, status, or tenant.",
+                    parameters = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            startDate = new { type = "string", description = "Optional start date (yyyy-MM-dd) to filter repairs logged or closed from this date." },
+                            endDate = new { type = "string", description = "Optional end date (yyyy-MM-dd) to filter repairs logged or closed up to this date." },
+                            periodMonths = new { type = "integer", description = "Optional number of past months (e.g. 1, 3, 6, 12), or 0 for all time." },
+                            propertyName = new { type = "string", description = "Optional property name filter." },
+                            category = new { type = "string", description = "Optional repair category filter (e.g. Plumbing, Electrical)." },
+                            status = new { type = "string", description = "Optional status filter (e.g. Open, Completed, Submitted, InProgress, Resolved)." },
+                            tenantName = new { type = "string", description = "Optional tenant name filter." }
+                        }
+                    }
                 }
             },
             new
@@ -1010,13 +1147,15 @@ public class GroundedAIOrchestrator
                 function = new
                 {
                     name = "analyse_repairs_and_costs",
-                    description = "Analyse repair requests, work orders, turnaround times, and total repair & property maintenance expenditure over a chosen period (e.g. last 1, 3, 6, or 12 months), broken down by repair category, property/apartment, status, and initiator (Landlord vs Tenant).",
+                    description = "Analyse repair requests, work orders, turnaround times, total repair & property maintenance expenditure, and full individual repair records (including tenant, property address, apartment, initiator, technician assignment history with dates, date logged, date closed, and itemized spend) over a chosen date period (startDate/endDate or periodMonths).",
                     parameters = new
                     {
                         type = "object",
                         properties = new
                         {
                             periodMonths = new { type = "integer", description = "Number of past months to analyse (e.g. 1, 3, 6, 12), or 0 for all time." },
+                            startDate = new { type = "string", description = "Optional explicit start date (yyyy-MM-dd)." },
+                            endDate = new { type = "string", description = "Optional explicit end date (yyyy-MM-dd)." },
                             propertyName = new { type = "string", description = "Optional property name filter." },
                             category = new { type = "string", description = "Optional repair category filter (e.g. Plumbing, Electrical)." }
                         }
@@ -1029,15 +1168,18 @@ public class GroundedAIOrchestrator
                 function = new
                 {
                     name = "analyse_tenant_bills_payments",
-                    description = "Analyse recurring/periodic service charge and utility bills payments by tenants (security, power/diesel, water, waste, service charges), strictly separate from contracted rent and one-off initial lease payments. Returns confirmed paid bills, pending receipts, unpaid/overdue bills, disputed bills, category breakdown, and per-tenant scorecard.",
+                    description = "Get and analyse ALL recurring/periodic tenant utility and service bills — including PENDING, UNPAID, OVERDUE, and PAID bills (security, power/diesel, water, waste disposal, service charges) per tenant, apartment, and property. ALWAYS call this tool whenever the landlord asks about pending bills, unpaid bills, utility bills, service charges, or wants to remind a tenant about bills. Strictly separate from contracted rent (`get_landlord_rent_and_arrears`).",
                     parameters = new
                     {
                         type = "object",
                         properties = new
                         {
                             periodMonths = new { type = "integer", description = "Number of past months to analyse (e.g. 1, 3, 6, 12), or 0 for all time." },
+                            startDate = new { type = "string", description = "Optional explicit start date (yyyy-MM-dd)." },
+                            endDate = new { type = "string", description = "Optional explicit end date (yyyy-MM-dd)." },
                             propertyName = new { type = "string", description = "Optional property name filter." },
-                            category = new { type = "string", description = "Optional bill category filter (e.g. Security, PowerDiesel, Water, WasteDisposal, ServiceCharge)." }
+                            category = new { type = "string", description = "Optional bill category filter (e.g. Security, PowerDiesel, Water, WasteDisposal, ServiceCharge)." },
+                            tenantName = new { type = "string", description = "Optional tenant name filter." }
                         }
                     }
                 }
@@ -1049,8 +1191,8 @@ public class GroundedAIOrchestrator
                 {
                     name = "evaluate_unit_market_rent",
                     description = includeExternalWebTools
-                        ? "Benchmark an apartment's asking rent against both OgaLandLord internal records and external Nigerian rental market comparables in the same state and neighbourhood."
-                        : "Benchmark an apartment's asking rent strictly against verified OgaLandLord internal database rentals in the same Nigerian state and neighbourhood.",
+                        ? "Benchmark an apartment's asking rent against both Oga-Landlord internal records and external Nigerian rental market comparables in the same state and neighbourhood."
+                        : "Benchmark an apartment's asking rent strictly against verified Oga-Landlord internal database rentals in the same Nigerian state and neighbourhood.",
                     parameters = new
                     {
                         type = "object",
@@ -1070,8 +1212,34 @@ public class GroundedAIOrchestrator
                 type = "function",
                 function = new
                 {
+                    name = "draft_tenant_message_for_approval",
+                    description = "Queue an interactive Human-in-the-Loop Approval Card for sending an Email, Direct Chat message, and/or Notification to a specific tenant OR to ALL tenants ('all tenants'). PREREQUISITE: Before calling this tool, FIRST call EVERY relevant read tool needed to gather all real facts mentioned in the landlord's request (e.g. `get_landlord_maintenance_requests` for repairs/maintenance, `analyse_tenant_bills_payments` for pending/unpaid utility or service bills, `get_landlord_rent_and_arrears` for rent/arrears, `get_landlord_tenants_directory` for tenant/occupant details). Then synthesize ALL gathered records PLUS any requested advice, tips, or reminders into a single complete, polite, tenant-ready `messageBody` and call this tool immediately. NEVER pass placeholders like `[List of...]` or assistant meta-commentary; NEVER send without calling this tool.",
+                    parameters = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            tenantNameOrEmail = new { type = "string", description = "Target tenant's full or partial name, email, phone number, OR 'all tenants' (or a property name) to create approval cards for all matching tenants in this landlord's portfolio." },
+                            channels = new
+                            {
+                                type = "array",
+                                items = new { type = "string", @enum = new[] { "Email", "DirectChat", "Notification" } },
+                                description = "Delivery channels requested: Email, DirectChat, and/or Notification."
+                            },
+                            subject = new { type = "string", description = "Clear, polite subject/title for the message." },
+                            messageBody = new { type = "string", description = "Polite, professional message body addressed to the tenant. Do NOT include placeholder brackets like [Your Name] or [Your Company/Contact]." }
+                        },
+                        required = new[] { "tenantNameOrEmail", "channels", "subject", "messageBody" }
+                    }
+                }
+            },
+            new
+            {
+                type = "function",
+                function = new
+                {
                     name = "compare_with_anonymized_peer_landlords",
-                    description = "Compare this landlord's occupancy rate, annual rent, service charges, and caution deposits against strictly anonymized aggregate metrics from other landlords on OgaLandLord (peer landlord names, organisations, and property addresses are never disclosed).",
+                    description = "Compare this landlord's occupancy rate, annual rent, service charges, and caution deposits against strictly anonymized aggregate metrics from other landlords on Oga-Landlord (peer landlord names, organisations, and property addresses are never disclosed).",
                     parameters = new
                     {
                         type = "object",
@@ -1094,7 +1262,7 @@ public class GroundedAIOrchestrator
                 function = new
                 {
                     name = "compare_external_web_market_rentals",
-                    description = "Compare this landlord's rents and unit specs against external Nigerian property portals and live web rental listings outside the OgaLandLord database (e.g. PrivateProperty.ng, Nigeria Property Centre, PropertyPro.ng, Jiji) for a target state, neighbourhood, and bedroom tier.",
+                    description = "Compare this landlord's rents and unit specs against external Nigerian property portals and live web rental listings outside the Oga-Landlord database (e.g. PrivateProperty.ng, Nigeria Property Centre, PropertyPro.ng, Jiji) for a target state, neighbourhood, and bedroom tier.",
                     parameters = new
                     {
                         type = "object",
@@ -1123,7 +1291,7 @@ public class GroundedAIOrchestrator
             function = new
             {
                 name = "search_verified_and_external_rentals",
-                description = "Search verified OgaLandLord marketplace rentals and live scraped portal listings matching the tenant's natural-language query, state, area, bedrooms, property type, and budget.",
+                description = "Search verified Oga-Landlord marketplace rentals and live scraped portal listings matching the tenant's natural-language query, state, area, bedrooms, property type, and budget.",
                 parameters = new
                 {
                     type = "object",
@@ -1182,10 +1350,14 @@ public class GroundedAIOrchestrator
         bool needsExternalMarketOrTools,
         IReadOnlyList<AssistantRecommendedAdDto>? liveScrapedAds,
         List<string> executedTools,
+        List<AiPendingTenantMessageDto> pendingApprovals,
         CancellationToken ct)
     {
-        // Fast single-shot path for ordinary portfolio questions (the exact grounded portfolio numbers
-        // were already queried in BuildLandlordDeterministicOutcomeAsync — no need for 3-5 tool round-trips).
+        // Fast grounded tool-data -> LLM synthesis path for portfolio/domain questions:
+        // Runs the relevant enriched domain tools directly (repairs with technician assignments & dates,
+        // tenants with tenancy/rent status & agreement/document links, properties, apartments, finance, bills)
+        // and passes the full JSON tool outputs to the LLM so it produces an exact grounded Direct Answer first,
+        // followed by Analysis & Next Steps (in analysis mode), in a single fast LLM turn.
         if (!needsExternalMarketOrTools &&
             !string.Equals(aiSettings.ActiveAiProvider, "Ollama", StringComparison.OrdinalIgnoreCase))
         {
@@ -1194,14 +1366,17 @@ public class GroundedAIOrchestrator
                 : Environment.GetEnvironmentVariable("OPENAI_API_KEY");
             if (!string.IsNullOrWhiteSpace(fastOpenAiKey) && !fastOpenAiKey.StartsWith("YOUR_", StringComparison.OrdinalIgnoreCase))
             {
+                string richToolPayload = await CollectDomainToolPayloadsForLlmAsync(orgId, userQuestion, executedTools, ct);
                 using var fastCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                fastCts.CancelAfter(TimeSpan.FromSeconds(12));
+                fastCts.CancelAfter(TimeSpan.FromSeconds(15));
                 var fastRes = await RunFastLandlordGroundedSynthesisAsync(
                     fastOpenAiKey,
                     aiSettings.ActiveAiModel,
                     userQuestion,
+                    responseStyle,
                     deterministicHeadline,
                     deterministicAnalysis,
+                    richToolPayload,
                     history,
                     fastCts.Token);
                 if (!string.IsNullOrWhiteSpace(fastRes.Content))
@@ -1212,28 +1387,37 @@ public class GroundedAIOrchestrator
             }
         }
 
+        string currentMonthLabel = DateTime.UtcNow.ToString("MMMM yyyy");
         string styleInstruction = responseStyle == "simple"
-            ? "RESPONSE MODE: SIMPLE. After checking the relevant portfolio and market tools, answer the landlord's question in 1–3 clear, friendly, everyday sentences without extra headings."
-            : "RESPONSE MODE: DETAILED. A summary is already shown right above your section: [" +
-              deterministicHeadline.Replace("\n", " ") +
-              "]. After checking the relevant tools, DO NOT repeat that summary verbatim at the top — instead, write a clear '### Key Takeaways & Next Steps' section explaining what the numbers mean for their rental income, how their pricing compares locally, any upcoming lease renewals, and 2–3 practical next steps in plain, everyday English.";
+            ? $"RESPONSE MODE: DIRECT ANSWER & SHORT SUMMARY (Today is {currentMonthLabel}). " +
+              "1) Open your VERY FIRST sentence by directly answering the landlord's exact question with the period/entity named (e.g., 'For this month (December 2026), you have spent a total of ₦420,000 across 3 repairs.'). " +
+              "2) Add a concise short summary (at most 2–4 brief bullets with only the key facts/links requested — do NOT overwhelm with raw dumps unless explicitly asked for every detail). " +
+              "3) Add a short '### Next Steps' section with 2–3 actionable next steps. " +
+              "4) Append '---FOLLOW_UPS---' followed by 3 short clickable follow-up questions where EACH follow-up directly corresponds 1-to-1 to one of the Next Steps above for consistency."
+            : $"RESPONSE MODE: DIRECT ANSWER + ANALYSIS (Today is {currentMonthLabel}). " +
+              "ALWAYS structure your response in this exact order using these exact headings:\n" +
+              "1) Start immediately (no preamble) by directly answering the landlord's exact question in 1–2 crisp sentences naming the exact period/entity (e.g., 'For this month (December 2026), you have spent a total of ₦420,000 across 3 repairs.'), followed by a short 2–3 bullet summary of the key facts/links.\n" +
+              "2) '### Analysis' — Concise, grounded insights, breakdowns, and patterns derived from the raw tool records (include specific dates, technician assignments, rent status, or agreement/document links where relevant to the prompt).\n" +
+              "3) '### Next Steps' — 2–3 concrete, practical next steps in plain everyday English.\n" +
+              "4) Append '---FOLLOW_UPS---' followed by 3 short clickable follow-up questions where EACH follow-up is strictly tied 1-to-1 to one of the Next Steps above.";
 
         string webScopeInstruction = modelSupportsWeb
             ? "EXTERNAL MARKET COMPARISON ENABLED: You have access to live web search (`web_search_preview`) and `compare_external_web_market_rentals`. " +
               "Whenever the landlord asks to compare rents, service charges, caution deposits, occupancy, or local pricing, compare against both: " +
-              "(1) `compare_with_anonymized_peer_landlords` for other landlords on OgaLandLord, AND " +
-              "(2) `compare_external_web_market_rentals` and live web search (`web_search_preview`) for public Nigerian property listings outside OgaLandLord (e.g. PrivateProperty.ng, Nigeria Property Centre, PropertyPro.ng, Jiji) in the same area and bedroom size. " +
-              "Clearly separate 'Other Landlords on OgaLandLord' from 'Wider Market Listings', and include simple links `[Source](https://...)` when citing public listings. " +
+              "(1) `compare_with_anonymized_peer_landlords` for other landlords on Oga-Landlord, AND " +
+              "(2) `compare_external_web_market_rentals` and live web search (`web_search_preview`) for public Nigerian property listings outside Oga-Landlord (e.g. PrivateProperty.ng, Nigeria Property Centre, PropertyPro.ng, Jiji) in the same area and bedroom size. " +
+              "Clearly separate 'Other Landlords on Oga-Landlord' from 'Wider Market Listings', and include simple links `[Source](https://...)` when citing public listings. " +
               "FOLLOW-UP SCOPE: Append '---FOLLOW_UPS---' followed by 3 short clickable follow-up questions written in natural plain English from the landlord's perspective."
-            : "LOCAL RECORDS MODE: Rely strictly on OgaLandLord tools (`get_landlord_*`, `compare_with_anonymized_peer_landlords`, `evaluate_unit_market_rent`) — never claim to browse external websites. " +
+            : "LOCAL RECORDS MODE: Rely strictly on Oga-Landlord tools (`get_landlord_*`, `compare_with_anonymized_peer_landlords`, `evaluate_unit_market_rent`) — never claim to browse external websites. " +
               "FOLLOW-UP SCOPE: Append '---FOLLOW_UPS---' followed by 3 short clickable follow-up questions written in natural plain English from the landlord's perspective about their properties, tenants, rents, or other landlords on OgaLandLord.";
 
         string systemPrompt =
-            "You are the OgaLandLord AI Assistant for Nigerian landlords and property managers. " +
+            "You are the Oga-Landlord AI Assistant for Nigerian landlords and property managers. " +
             "Keep conversation context across messages when the landlord asks follow-ups. " +
             "Always call the provided tools first so every figure comes from real records. " +
             "DOMAIN DISTINCTION RULE: Recurring tenant service/utility bills (`analyse_tenant_bills_payments`: security, generator/diesel, water, waste, service charge bills) are tracked STRICTLY SEPARATELY from contracted rent, caution deposits, and one-off initial lease fees (`get_landlord_rent_and_arrears`). For repair spend and maintenance turnaround questions, always call `analyse_repairs_and_costs`. " +
-            "PRIVACY RULE: When comparing with other landlords on OgaLandLord, share only combined averages, typical rents, and occupancy rates — NEVER mention any other landlord's name, company, email, phone, or street address. " +
+            "HUMAN-IN-THE-LOOP TENANT MESSAGING RULE: Whenever the landlord asks to send an email, direct chat message, announcement, or notification/reminder to a specific tenant OR to all tenants, FIRST call EVERY relevant read tool in parallel to gather all real facts requested (e.g. `get_landlord_maintenance_requests` for repairs/maintenance, `analyse_tenant_bills_payments` for pending/unpaid utility or service bills, `get_landlord_rent_and_arrears` for rent/arrears, `get_landlord_tenants_directory` for tenant/occupant details), and THEN IMMEDIATELY call `draft_tenant_message_for_approval` (pass `tenantNameOrEmail: \"all tenants\"` when targeting all tenants, or the tenant's name/email for an individual) with the chosen channel(s) (`Email`, `DirectChat`, `Notification`), a clear subject, and a complete polite message body that includes ALL gathered real facts (ticket codes, dates, amounts, pending/unpaid bills, rent balances) PLUS any requested advice, tips, or reminders — NEVER write bracketed placeholders like `[List of...]` or `[Your Name/Property Manager]`. Do NOT stall asking clarifying questions when you can queue the editable approval card right away. NEVER claim a message has been sent or is sending, and NEVER ask the landlord to approve by typing 'yes' in chat — ALWAYS tell them to review/edit and click the 'Approve & Send' button on the approval card below. " +
+            "PRIVACY RULE: When comparing with other landlords on Oga-Landlord, share only combined averages, typical rents, and occupancy rates — NEVER mention any other landlord's name, company, email, phone, or street address. " +
             "Never invent unit counts, rents, or tenant names. " +
             "TONE & PLAIN LANGUAGE RULE: Write in warm, clear, everyday English like a helpful property advisor — NEVER sound robotic or overly technical. NEVER use the word 'deterministic', and NEVER mention AI models, LLMs, tokens, prompts, function/tool names, databases, DBs, JSON, SQL, algorithms, outliers, quartiles, or SLAs. " +
             "Format all money in Nigerian Naira (₦). Rent and tenancy charges are paid directly between tenant and landlord. " +
@@ -1248,7 +1432,7 @@ public class GroundedAIOrchestrator
             if (!string.IsNullOrWhiteSpace(openAiKey) && !openAiKey.StartsWith("YOUR_", StringComparison.OrdinalIgnoreCase))
             {
                 using var webCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                webCts.CancelAfter(TimeSpan.FromSeconds(22));
+                webCts.CancelAfter(TimeSpan.FromSeconds(45));
                 var webTools = BuildLandlordToolDefinitions(includeExternalWebTools: true);
                 var webRes = await RunOpenAiResponsesWebAndToolLoopAsync(
                     openAiKey,
@@ -1257,7 +1441,7 @@ public class GroundedAIOrchestrator
                     userQuestion,
                     history,
                     webTools,
-                    (fnName, fnArgs) => DispatchLandlordToolAsync(orgId, fnName, fnArgs, includeExternalWeb: true, liveScrapedAds, webCts.Token),
+                    (fnName, fnArgs) => DispatchLandlordToolAsync(orgId, fnName, fnArgs, includeExternalWeb: true, liveScrapedAds, pendingApprovals, webCts.Token),
                     executedTools,
                     webCts.Token);
                 if (!string.IsNullOrWhiteSpace(webRes.Content))
@@ -1270,26 +1454,154 @@ public class GroundedAIOrchestrator
             }
         }
 
-        // Non-web model OR fallback when OpenAI Responses web_search is unavailable: strictly OgaLandLord database only
+        // Non-web model OR fallback when OpenAI Responses web_search is unavailable: strictly Oga-Landlord database only
         using var fallbackCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        fallbackCts.CancelAfter(TimeSpan.FromSeconds(18));
+        fallbackCts.CancelAfter(TimeSpan.FromSeconds(45));
         return await RunMultiProviderToolAgentLoopAsync(
             aiSettings,
             systemPrompt,
             userQuestion,
             history,
             BuildLandlordToolDefinitions(includeExternalWebTools: false),
-            (fnName, fnArgs) => DispatchLandlordToolAsync(orgId, fnName, fnArgs, includeExternalWeb: false, null, fallbackCts.Token),
+            (fnName, fnArgs) => DispatchLandlordToolAsync(orgId, fnName, fnArgs, includeExternalWeb: false, null, pendingApprovals, fallbackCts.Token),
             executedTools,
             fallbackCts.Token);
+    }
+
+    private static (string? StartDate, string? EndDate, int PeriodMonths) ExtractPromptDatePeriod(string question)
+    {
+        if (string.IsNullOrWhiteSpace(question)) return (null, null, 0);
+        string q = question.Trim();
+        var now = DateTime.UtcNow;
+
+        // Explicit ISO date range: e.g. "2026-01-01 to 2026-06-30"
+        var isoDates = Regex.Matches(q, @"\b(20\d{2}-\d{2}-\d{2})\b");
+        if (isoDates.Count >= 2)
+            return (isoDates[0].Groups[1].Value, isoDates[1].Groups[1].Value, 0);
+        if (isoDates.Count == 1)
+            return (isoDates[0].Groups[1].Value, null, 0);
+
+        // "last N months" / "past N months"
+        var monthsMatch = Regex.Match(q, @"\b(?:last|past)\s+(\d{1,2})\s+month", RegexOptions.IgnoreCase);
+        if (monthsMatch.Success && int.TryParse(monthsMatch.Groups[1].Value, out int m) && m > 0)
+            return (null, null, Math.Min(m, 60));
+
+        // "last N days" / "past N days"
+        var daysMatch = Regex.Match(q, @"\b(?:last|past)\s+(\d{1,3})\s+day", RegexOptions.IgnoreCase);
+        if (daysMatch.Success && int.TryParse(daysMatch.Groups[1].Value, out int d) && d > 0)
+            return (now.AddDays(-Math.Min(d, 730)).ToString("yyyy-MM-dd"), now.ToString("yyyy-MM-dd"), 0);
+
+        // "this year" / "this month" / "last month"
+        if (q.Contains("this year", StringComparison.OrdinalIgnoreCase))
+            return (new DateTime(now.Year, 1, 1).ToString("yyyy-MM-dd"), now.ToString("yyyy-MM-dd"), 0);
+        if (q.Contains("this month", StringComparison.OrdinalIgnoreCase))
+            return (new DateTime(now.Year, now.Month, 1).ToString("yyyy-MM-dd"), now.ToString("yyyy-MM-dd"), 0);
+        if (q.Contains("last month", StringComparison.OrdinalIgnoreCase))
+        {
+            var prev = now.AddMonths(-1);
+            var first = new DateTime(prev.Year, prev.Month, 1);
+            var last = first.AddMonths(1).AddDays(-1);
+            return (first.ToString("yyyy-MM-dd"), last.ToString("yyyy-MM-dd"), 0);
+        }
+
+        return (null, null, 0);
+    }
+
+    private async Task<string> CollectDomainToolPayloadsForLlmAsync(
+        Guid orgId,
+        string userQuestion,
+        List<string> executedTools,
+        CancellationToken ct)
+    {
+        string q = userQuestion.ToLowerInvariant();
+        var (startDate, endDate, periodMonths) = ExtractPromptDatePeriod(userQuestion);
+
+        bool wantsRepairs = q.Contains("repair") || q.Contains("maintenance") || q.Contains("technician") ||
+                            q.Contains("artisan") || q.Contains("ticket") || q.Contains("fix") ||
+                            q.Contains("plumb") || q.Contains("electr") || q.Contains("defect");
+        bool wantsTenants = q.Contains("tenant") || q.Contains("tenanc") || q.Contains("lease") ||
+                            q.Contains("agreement") || q.Contains("document") || q.Contains("occupant") ||
+                            q.Contains("expir") || q.Contains("renew") || q.Contains("invite");
+        bool wantsBills = q.Contains("bill") || q.Contains("utilit") || q.Contains("diesel") ||
+                          q.Contains("waste") || q.Contains("water") || q.Contains("security fee") ||
+                          q.Contains("service charge");
+        bool wantsFinance = q.Contains("rent") || q.Contains("arrear") || q.Contains("owing") ||
+                            q.Contains("owe") || q.Contains("paid") || q.Contains("payment") ||
+                            q.Contains("expense") || q.Contains("income") || q.Contains("deposit") ||
+                            q.Contains("revenue") || q.Contains("balance") || q.Contains("money");
+        bool wantsProps = q.Contains("propert") || q.Contains("apartment") || q.Contains("unit") ||
+                          q.Contains("vacant") || q.Contains("occup") || q.Contains("building") ||
+                          q.Contains("estate") || q.Contains("flat") || q.Contains("duplex");
+
+        // If none of the specific keywords matched (e.g. a general question or person's name),
+        // load summary + tenants + repairs + properties so the LLM has complete grounded facts.
+        bool isGeneral = !wantsRepairs && !wantsTenants && !wantsBills && !wantsFinance && !wantsProps;
+
+        var sb = new StringBuilder();
+
+        string summaryJson = await ExecuteGetLandlordPortfolioSummaryToolAsync(orgId, ct);
+        executedTools.Add("get_landlord_portfolio_summary");
+        sb.AppendLine("=== TOOL: get_landlord_portfolio_summary ===");
+        sb.AppendLine(summaryJson);
+
+        if (wantsRepairs || isGeneral)
+        {
+            string repairsJson = await ExecuteAnalyseRepairsAndCostsToolAsync(
+                orgId, periodMonths, null, null, ct, startDate, endDate);
+            executedTools.Add("get_landlord_maintenance_requests");
+            executedTools.Add("analyse_repairs_and_costs");
+            sb.AppendLine("=== TOOL: repairs_and_maintenance_full_details ===");
+            sb.AppendLine(repairsJson.Length > 7500 ? repairsJson[..7500] : repairsJson);
+        }
+
+        if (wantsTenants || isGeneral)
+        {
+            string tenantsJson = await ExecuteGetLandlordTenantsDirectoryToolAsync(orgId, ct, null);
+            executedTools.Add("get_landlord_tenants_directory");
+            executedTools.Add("get_landlord_tenancies");
+            sb.AppendLine("=== TOOL: tenants_tenancies_agreements_and_documents ===");
+            sb.AppendLine(tenantsJson.Length > 7500 ? tenantsJson[..7500] : tenantsJson);
+        }
+
+        if (wantsProps || isGeneral)
+        {
+            string propsJson = await ExecuteGetLandlordPropertiesToolAsync(orgId, null, ct);
+            string aptsJson = await ExecuteGetLandlordApartmentsToolAsync(orgId, null, "all", ct);
+            executedTools.Add("get_landlord_properties");
+            executedTools.Add("get_landlord_apartments");
+            sb.AppendLine("=== TOOL: properties ===");
+            sb.AppendLine(propsJson.Length > 3500 ? propsJson[..3500] : propsJson);
+            sb.AppendLine("=== TOOL: apartments ===");
+            sb.AppendLine(aptsJson.Length > 4500 ? aptsJson[..4500] : aptsJson);
+        }
+
+        if (wantsFinance)
+        {
+            string finJson = await ExecuteGetLandlordFinanceToolAsync(orgId, ct, startDate, endDate, periodMonths, null, null);
+            executedTools.Add("get_landlord_rent_and_arrears");
+            sb.AppendLine("=== TOOL: rent_finance_and_arrears ===");
+            sb.AppendLine(finJson.Length > 5500 ? finJson[..5500] : finJson);
+        }
+
+        if (wantsBills)
+        {
+            string billsJson = await ExecuteAnalyseTenantBillsPaymentsToolAsync(orgId, periodMonths, null, null, ct, startDate, endDate, null);
+            executedTools.Add("analyse_tenant_bills_payments");
+            sb.AppendLine("=== TOOL: recurring_tenant_utility_bills ===");
+            sb.AppendLine(billsJson.Length > 5500 ? billsJson[..5500] : billsJson);
+        }
+
+        return sb.ToString();
     }
 
     private async Task<(string? Content, string? Model, int? PromptTokens, int? CompletionTokens)> RunFastLandlordGroundedSynthesisAsync(
         string apiKey,
         string requestedModel,
         string userQuestion,
+        string responseStyle,
         string deterministicHeadline,
         string deterministicAnalysis,
+        string richToolPayload,
         IReadOnlyList<AiTestChatTurnDto>? history,
         CancellationToken ct)
     {
@@ -1300,15 +1612,30 @@ public class GroundedAIOrchestrator
                                      requestedModel.StartsWith("o3", StringComparison.OrdinalIgnoreCase) ||
                                      requestedModel.StartsWith("o4", StringComparison.OrdinalIgnoreCase);
 
+            string currentMonthLabel = DateTime.UtcNow.ToString("MMMM yyyy");
+            string structureInstruction = responseStyle == "simple"
+                ? $"Today is {currentMonthLabel}. Keep your response crisp and easy to scan (NOT overly detailed):\n" +
+                  "1) Open your VERY FIRST sentence by directly answering the landlord's exact question naming the period/entity (e.g., 'For this month (December 2026), you have spent a total of ₦420,000 across 3 repairs.').\n" +
+                  "2) Follow with a short summary (2–4 concise bullets with only the key facts/links directly relevant to the prompt — unless the user explicitly asked for full itemized details, in which case include every requested detail such as technician assignment dates, amounts, rent status, and clickable `[Title](url)` links).\n" +
+                  "3) Add `### Next Steps` with 2–3 concise, practical next steps.\n" +
+                  "4) Append `---FOLLOW_UPS---` followed by 3 short clickable follow-up questions where EACH follow-up maps 1-to-1 directly to one of the Next Steps above."
+                : $"Today is {currentMonthLabel}. Produce your response in this EXACT order using these EXACT markdown headings:\n" +
+                  "1) Open your VERY FIRST sentence by directly answering the landlord's exact question naming the period/entity (e.g., 'For this month (December 2026), you have spent a total of ₦420,000 across 3 repairs.'), followed by a brief 2–3 bullet summary of the key facts.\n" +
+                  "2) `### Analysis` — Concise, grounded analysis derived from the raw tool records (breakdowns, trends, specific dates, technician assignments, rent status, and clickable `[Title](url)` links to any agreements/documents relevant to the prompt).\n" +
+                  "3) `### Next Steps` — 2–3 concrete, practical next steps.\n" +
+                  "4) Append `---FOLLOW_UPS---` followed by 3 short clickable follow-up questions where EACH follow-up maps 1-to-1 directly to one of the Next Steps above for consistency.";
+
+            string toolContext = richToolPayload.Length > 14000 ? richToolPayload[..14000] : richToolPayload;
+
             string sysPrompt =
-                "You are the OgaLandLord AI Assistant for Nigerian landlords and property managers. " +
+                "You are the Oga-Landlord AI Assistant for Nigerian landlords and property managers. " +
                 "Write in warm, clear, everyday English like a helpful property advisor. " +
+                "STRICT GROUNDING RULE: Answer ONLY using the verified records below — NEVER invent names, dates, amounts, technicians, or links. If a requested field is empty or no records match the period, state that clearly. " +
                 "NEVER use the word 'deterministic', and NEVER mention AI models, LLMs, tokens, prompts, tools, databases, JSON, or SQL. " +
                 "Format all money in Nigerian Naira (₦). Rent and tenancy bills are settled directly between tenant and landlord off-platform. " +
-                "A summary is already shown right above your response — DO NOT repeat it verbatim. " +
-                "Using ONLY the verified portfolio facts below, write a concise '### Key Takeaways & Next Steps' section (3–5 short bullets, max ~140 words) with practical advice, then append '---FOLLOW_UPS---' followed by 3 short natural follow-up questions.\n\n" +
-                "VERIFIED PORTFOLIO SUMMARY:\n" + deterministicHeadline + "\n\n" +
-                "VERIFIED PORTFOLIO DETAILS:\n" + (deterministicAnalysis.Length > 2800 ? deterministicAnalysis[..2800] : deterministicAnalysis);
+                structureInstruction + "\n\n" +
+                "VERIFIED TOOL RECORDS:\n" + toolContext + "\n\n" +
+                "PORTFOLIO SNAPSHOT:\n" + deterministicHeadline;
 
             var messages = new List<object> { new { role = "system", content = sysPrompt } };
             if (history is { Count: > 0 })
@@ -1325,9 +1652,10 @@ public class GroundedAIOrchestrator
             messages.Add(new { role = "user", content = userQuestion });
 
             string effort = requestedModel.StartsWith("gpt-5", StringComparison.OrdinalIgnoreCase) ? "minimal" : "low";
+            int maxTok = responseStyle == "simple" ? 650 : 1100;
             object reqPayload = isReasoningFamily
-                ? new { model = requestedModel, reasoning_effort = effort, max_completion_tokens = 500, messages }
-                : new { model = requestedModel, temperature = 0.25, max_tokens = 500, messages };
+                ? new { model = requestedModel, reasoning_effort = effort, max_completion_tokens = maxTok, messages }
+                : new { model = requestedModel, temperature = 0.1, max_tokens = maxTok, messages };
 
             using var httpReq = new HttpRequestMessage(HttpMethod.Post, "https://api.openai.com/v1/chat/completions");
             httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
@@ -1386,7 +1714,7 @@ public class GroundedAIOrchestrator
                   a.Facilities,
                   a.EvidenceUrl
               })) + "</untrusted_external_listing>"
-            : " Live portal connector search returned 0 exact matches for all combined filters so far; call `search_verified_and_external_rentals` to check OgaLandLord listings too.";
+            : " Live portal connector search returned 0 exact matches for all combined filters so far; call `search_verified_and_external_rentals` to check Oga-Landlord listings too.";
 
         string lockedCriteriaContext =
             $" LOCKED SEARCH CRITERIA: Summary=\"{activePrompt.DescribeCriteriaSummary()}\", " +
@@ -1400,7 +1728,7 @@ public class GroundedAIOrchestrator
             $"RequiredAmenities=[{string.Join(", ", activePrompt.RequiredAmenities)}].";
 
         string systemPrompt =
-            "You are the OgaLandLord House-Hunting Assistant helping tenants find great homes in Nigeria. " +
+            "You are the Oga-Landlord House-Hunting Assistant helping tenants find great homes in Nigeria. " +
             "Use the provided tools to find matching rentals, check whether asking rents are fair for the area, and review saved alerts or shortlisted homes. " +
             "STRICT ANTI-HALLUCINATION & LOCATION LOCK RULE: " +
             "1) Base every property recommendation, price, and detail strictly on real listings returned by the tools — NEVER invent listings, prices, or URLs. " +
@@ -1409,7 +1737,11 @@ public class GroundedAIOrchestrator
             "4) If 0 listings match all exact criteria (e.g., none currently listed inside that exact estate under that exact budget), say so clearly and honestly in friendly, plain English and suggest practical adjustments within the SAME state and corridor (e.g. checking nearby estates on Orchid Road, Lekki or slightly adjusting budget) — NEVER pad the answer with properties from other states or wrong property types! " +
             "TONE & PLAIN LANGUAGE RULE: Write in warm, friendly, everyday English — NEVER sound robotic or overly technical. NEVER use the word 'deterministic', and NEVER mention AI models, LLMs, gpt-5-nano, tokens, prompts, tools, connectors, databases, JSON, algorithms, or technical jargon. " +
             "Format amounts in Nigerian Naira (₦) and highlight helpful property features, stated fees, and whether the rent is good value. " +
-            "At the very end of your response, append '---FOLLOW_UPS---' followed by 3 short, natural clickable follow-up questions from the tenant's perspective relevant to the locked state and area." +
+            "RESPONSE STRUCTURE RULE: " +
+            "1) Open your VERY FIRST sentence by directly answering the tenant's exact request (e.g., 'For a 2-bedroom apartment in Lekki Phase 1, Lagos under ₦4,500,000/year, I found 4 matching verified listings.'), followed by a short, scannable summary of the top matches (do not write a wall of text). " +
+            "2) Add a brief `### Analysis` section comparing value, location, and move-in costs from the matched listings. " +
+            "3) Add `### Next Steps` with 2–3 practical next steps for the tenant. " +
+            "4) At the very end of your response, append '---FOLLOW_UPS---' followed by 3 short, natural clickable follow-up questions where EACH follow-up is strictly tied 1-to-1 to one of the Next Steps above." +
             lockedCriteriaContext +
             preloadedContext;
 
@@ -1545,7 +1877,7 @@ public class GroundedAIOrchestrator
                                      requestedModel.StartsWith("o3", StringComparison.OrdinalIgnoreCase) ||
                                      requestedModel.StartsWith("o4", StringComparison.OrdinalIgnoreCase);
 
-            for (int step = 0; step < 3; step++)
+            for (int step = 0; step < 6; step++)
             {
                 object reqPayload = previousResponseId is null
                     ? (isReasoningFamily
@@ -1557,7 +1889,7 @@ public class GroundedAIOrchestrator
                             tools = responsesTools,
                             tool_choice = "auto",
                             reasoning = new { effort = "low" },
-                            max_output_tokens = 850
+                            max_output_tokens = 2400
                         }
                         : new
                         {
@@ -1566,7 +1898,7 @@ public class GroundedAIOrchestrator
                             input = currentInput,
                             tools = responsesTools,
                             tool_choice = "auto",
-                            max_output_tokens = 850
+                            max_output_tokens = 2400
                         })
                     : (isReasoningFamily
                         ? (object)new
@@ -1577,7 +1909,7 @@ public class GroundedAIOrchestrator
                             tools = responsesTools,
                             tool_choice = "auto",
                             reasoning = new { effort = "low" },
-                            max_output_tokens = 850
+                            max_output_tokens = 2400
                         }
                         : new
                         {
@@ -1586,7 +1918,7 @@ public class GroundedAIOrchestrator
                             input = currentInput,
                             tools = responsesTools,
                             tool_choice = "auto",
-                            max_output_tokens = 850
+                            max_output_tokens = 2400
                         });
 
                 using var httpReq = new HttpRequestMessage(HttpMethod.Post, "https://api.openai.com/v1/responses");
@@ -1742,12 +2074,11 @@ public class GroundedAIOrchestrator
             int totalCompTok = 0;
             string? resolvedModel = requestedModel;
 
-            for (int step = 0; step < 3; step++)
+            for (int step = 0; step < 6; step++)
             {
-                string effort = requestedModel.StartsWith("gpt-5", StringComparison.OrdinalIgnoreCase) ? "minimal" : "low";
                 object reqPayload = isReasoningFamily
-                    ? new { model = requestedModel, reasoning_effort = effort, max_completion_tokens = 650, messages, tools, tool_choice = "auto" }
-                    : new { model = requestedModel, temperature = 0.2, max_tokens = 650, messages, tools, tool_choice = "auto" };
+                    ? new { model = requestedModel, reasoning_effort = "low", max_completion_tokens = 2400, messages, tools, tool_choice = "auto" }
+                    : new { model = requestedModel, temperature = 0.2, max_tokens = 2400, messages, tools, tool_choice = "auto" };
 
                 using var httpReq = new HttpRequestMessage(HttpMethod.Post, "https://api.openai.com/v1/chat/completions");
                 httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
@@ -1909,12 +2240,576 @@ public class GroundedAIOrchestrator
         }
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, AiPendingTenantMessageDto> PendingOutreachApprovals = new();
+
+    public static AiPendingTenantMessageDto? GetPendingApproval(Guid approvalId)
+    {
+        var cutoff = DateTime.UtcNow.AddHours(-24);
+        foreach (var kv in PendingOutreachApprovals)
+        {
+            if (kv.Value.CreatedAtUtc < cutoff)
+                PendingOutreachApprovals.TryRemove(kv.Key, out _);
+        }
+        return PendingOutreachApprovals.TryGetValue(approvalId, out var dto) ? dto : null;
+    }
+
+    public static void UpsertPendingApproval(AiPendingTenantMessageDto dto)
+    {
+        PendingOutreachApprovals[dto.ApprovalId] = dto;
+    }
+
+    public static AiPendingTenantMessageDto? UpdatePendingApprovalStatus(Guid approvalId, string expectedCurrentStatus, string nextStatus)
+    {
+        if (!PendingOutreachApprovals.TryGetValue(approvalId, out var current))
+            return null;
+        if (!string.Equals(current.Status, expectedCurrentStatus, StringComparison.OrdinalIgnoreCase))
+            return null;
+        var updated = current with { Status = nextStatus };
+        return PendingOutreachApprovals.TryUpdate(approvalId, updated, current) ? updated : null;
+    }
+
+    public static string PopulateLandlordSignaturePlaceholders(
+        string? rawText,
+        string landlordName,
+        string companyName,
+        string? contactInfo = null)
+    {
+        if (string.IsNullOrWhiteSpace(rawText))
+            return string.Empty;
+
+        string cleanLandlord = string.IsNullOrWhiteSpace(landlordName) ? "Property Manager" : landlordName.Trim();
+        string cleanCompany = string.IsNullOrWhiteSpace(companyName) ? "Oga-Landlord Management" : companyName.Trim();
+        string companyWithContact = !string.IsNullOrWhiteSpace(contactInfo)
+            ? $"{cleanCompany} ({contactInfo.Trim()})"
+            : cleanCompany;
+
+        // Strip any stray literal <br/> tags into clean newlines
+        string text = Regex.Replace(rawText, @"<br\s*/?>", "\n", RegexOptions.IgnoreCase)
+            .Replace("\r\n", "\n")
+            .Replace("\r", "\n");
+
+        // Replace landlord/sender name placeholders (including slash variants like [Your Name/Property Manager])
+        text = Regex.Replace(
+            text,
+            @"[\[\{<]\s*(?:Your\s+Name(?:\s*/\s*(?:Property\s+Manager|Landlord|Manager|Title))?|Landlord(?:'s)?\s+Name|Landlord\s*/\s*Property\s+Manager|Sender(?:'s)?\s+Name|Property\s+Manager(?:'s)?(?:\s+Name)?|Manager(?:'s)?\s+Name|Your\s+Full\s+Name|Full\s+Name|Name)\s*[\]\}>]",
+            cleanLandlord,
+            RegexOptions.IgnoreCase);
+
+        // Replace company + contact placeholders
+        text = Regex.Replace(
+            text,
+            @"[\[\{<]\s*(?:Your\s+Company\s*/\s*Contact|Company\s*/\s*Contact|Your\s+Company\s+or\s+Contact|Company\s+and\s+Contact|Your\s+Company/Contact\s+Details?)\s*[\]\}>]",
+            companyWithContact,
+            RegexOptions.IgnoreCase);
+
+        // Replace company / organisation name placeholders
+        text = Regex.Replace(
+            text,
+            @"[\[\{<]\s*(?:Your\s+Company(?:\s+Name)?|Company\s+Name|Organisation\s+Name|Organization\s+Name|Property\s+Management(?:\s+Company)?|Estate\s+Management(?:\s+Name)?|Management\s+Company)\s*[\]\}>]",
+            cleanCompany,
+            RegexOptions.IgnoreCase);
+
+        // Replace standalone contact placeholders
+        text = Regex.Replace(
+            text,
+            @"[\[\{<]\s*(?:Your\s+Contact(?:\s+Info(?:rmation)?|\s+Details?)?|Contact\s+Info(?:rmation)?|Contact\s+Details?|Phone\s*/\s*Email|Email\s*/\s*Phone|Your\s+Phone(?:\s+Number)?|Your\s+Email)\s*[\]\}>]",
+            !string.IsNullOrWhiteSpace(contactInfo) ? contactInfo.Trim() : cleanCompany,
+            RegexOptions.IgnoreCase);
+
+        // Replace generic sign-off company fallback with actual landlord organisation name
+        text = Regex.Replace(
+            text,
+            @"(?<=^|\n)\s*Oga-Landlord\s+Property\s+Management\s*(?=\n|$)",
+            cleanCompany,
+            RegexOptions.IgnoreCase);
+
+        return text.Trim();
+    }
+
+    private async Task<string> ExecuteDraftTenantMessageForApprovalToolAsync(
+        Guid orgId,
+        string? tenantNameOrEmail,
+        IReadOnlyList<string> requestedChannels,
+        string? subject,
+        string? messageBody,
+        List<AiPendingTenantMessageDto> pendingApprovals,
+        CancellationToken ct)
+    {
+        var tenants = await _db.Tenants.AsNoTracking()
+            .Where(t => t.OrganisationId == orgId)
+            .OrderBy(t => t.FullName)
+            .ToListAsync(ct);
+
+        if (tenants.Count == 0)
+            return JsonSerializer.Serialize(new { queued = false, error = "There are no registered tenants in your portfolio yet." });
+
+        string term = (tenantNameOrEmail ?? string.Empty).Trim();
+        string lowerTerm = term.ToLowerInvariant();
+        bool isAllTenantsTarget =
+            string.IsNullOrWhiteSpace(term) ||
+            lowerTerm is "all" or "all tenants" or "all active tenants" or "all registered tenants" or "everyone" or "every tenant" or "current registered tenant" or "registered tenant" ||
+            lowerTerm.Contains("all tenant") ||
+            lowerTerm.Contains("every tenant");
+
+        var tenancyRows = await (
+            from tc in _db.Tenancies.AsNoTracking()
+            join p in _db.Properties.AsNoTracking() on tc.PropertyId equals p.Id
+            join u in _db.Units.AsNoTracking() on tc.UnitId equals u.Id
+            where tc.OrganisationId == orgId
+            orderby tc.EndDateUtc descending
+            select new { tc.TenantId, tc.UnitId, tc.PropertyId, PropertyName = p.Name, Apartment = u.UnitNumber }
+        ).ToListAsync(ct);
+
+        var orgMaintenanceRequests = await _db.MaintenanceRequests.AsNoTracking()
+            .Where(m => m.OrganisationId == orgId)
+            .OrderByDescending(m => m.CreatedAtUtc)
+            .ToListAsync(ct);
+
+        var orgMaintenanceCosts = await _db.MaintenanceCosts.AsNoTracking()
+            .Where(c => orgMaintenanceRequests.Select(r => r.Id).Contains(c.MaintenanceRequestId))
+            .ToListAsync(ct);
+        var costByReqId = orgMaintenanceCosts
+            .GroupBy(c => c.MaintenanceRequestId)
+            .ToDictionary(g => g.Key, g => g.Sum(x => x.Amount));
+
+        var tenancyByTenant = tenancyRows
+            .GroupBy(x => x.TenantId)
+            .ToDictionary(g => g.Key, g => g.First());
+
+        List<OgaLandLord.Domain.Modules.Tenancies.Tenant> matchedTenants;
+        if (isAllTenantsTarget)
+        {
+            matchedTenants = tenants.Take(25).ToList();
+        }
+        else
+        {
+            var exactOrPartial = tenants.Where(t =>
+                t.Email.Equals(term, StringComparison.OrdinalIgnoreCase) ||
+                t.PhoneNumber.Equals(term, StringComparison.OrdinalIgnoreCase) ||
+                t.FullName.Equals(term, StringComparison.OrdinalIgnoreCase)).ToList();
+
+            if (exactOrPartial.Count == 0)
+            {
+                exactOrPartial = tenants.Where(t =>
+                    t.FullName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    t.Email.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    t.PhoneNumber.Contains(term, StringComparison.OrdinalIgnoreCase)).ToList();
+            }
+
+            // Also support targeting by property name (e.g., "Mega Choice Estate 1")
+            if (exactOrPartial.Count == 0)
+            {
+                var propTenantIds = tenancyRows
+                    .Where(r => r.PropertyName.Contains(term, StringComparison.OrdinalIgnoreCase))
+                    .Select(r => r.TenantId)
+                    .ToHashSet();
+                exactOrPartial = tenants.Where(t => propTenantIds.Contains(t.Id)).ToList();
+            }
+
+            matchedTenants = exactOrPartial.Take(25).ToList();
+        }
+
+        if (matchedTenants.Count == 0)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                queued = false,
+                error = $"No tenant matching '{term}' was found in your portfolio.",
+                availableTenants = tenants.Take(10).Select(t => new { t.FullName, t.Email }).ToList()
+            });
+        }
+
+        var validChannels = requestedChannels
+            .Select(c => c.Trim())
+            .Select(c =>
+                c.Equals("email", StringComparison.OrdinalIgnoreCase) ? "Email" :
+                c.Equals("directchat", StringComparison.OrdinalIgnoreCase) || c.Equals("direct chat", StringComparison.OrdinalIgnoreCase) || c.Equals("chat", StringComparison.OrdinalIgnoreCase) ? "DirectChat" :
+                c.Equals("notification", StringComparison.OrdinalIgnoreCase) || c.Equals("notifications", StringComparison.OrdinalIgnoreCase) || c.Equals("push", StringComparison.OrdinalIgnoreCase) ? "Notification" :
+                string.Empty)
+            .Where(c => !string.IsNullOrEmpty(c))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (validChannels.Count == 0)
+            validChannels.Add("Notification");
+
+        var org = await _db.Organisations.AsNoTracking()
+            .FirstOrDefaultAsync(o => o.Id == orgId, ct);
+        string companyName = org?.Name ?? "Your Landlord";
+        string landlordName = companyName;
+        string? landlordContact = null;
+
+        if (org is not null && org.OwnerUserId != Guid.Empty)
+        {
+            var ownerProfile = await _db.UserProfiles.AsNoTracking()
+                .FirstOrDefaultAsync(p => p.UserId == org.OwnerUserId, ct);
+            var ownerUser = await _db.Users.AsNoTracking()
+                .FirstOrDefaultAsync(u => u.Id == org.OwnerUserId, ct);
+
+            string fullName = ownerProfile is not null
+                ? $"{ownerProfile.FirstName} {ownerProfile.LastName}".Trim()
+                : string.Empty;
+            if (!string.IsNullOrWhiteSpace(fullName))
+                landlordName = fullName;
+
+            var contactParts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(ownerUser?.Email))
+                contactParts.Add(ownerUser.Email.Trim());
+            if (!string.IsNullOrWhiteSpace(ownerUser?.PhoneNumber))
+                contactParts.Add(ownerUser.PhoneNumber.Trim());
+            if (contactParts.Count > 0)
+                landlordContact = string.Join(" | ", contactParts);
+        }
+
+        string rawSubject = string.IsNullOrWhiteSpace(subject) ? "Message from Your Landlord" : subject.Trim();
+        string cleanSubject = PopulateLandlordSignaturePlaceholders(rawSubject, landlordName, companyName, landlordContact);
+
+        var createdCards = new List<object>();
+        foreach (var matched in matchedTenants)
+        {
+            tenancyByTenant.TryGetValue(matched.Id, out var tenancyInfo);
+
+            string rawBody = string.IsNullOrWhiteSpace(messageBody)
+                ? $"Hello {matched.FullName},\n\nPlease check your Oga-Landlord tenant portal for an update from your landlord.\n\nBest regards,\n{landlordName}\n{companyName}"
+                : messageBody.Trim();
+
+            // Personalize generic tenant greeting / placeholders per tenant
+            string personalizedBody = Regex.Replace(
+                rawBody,
+                @"[\[\{<]\s*(?:Tenant(?:'s)?\s+Name|Recipient(?:'s)?\s+Name)\s*[\]\}>]",
+                matched.FullName,
+                RegexOptions.IgnoreCase);
+            personalizedBody = Regex.Replace(
+                personalizedBody,
+                @"^(Hello|Dear|Hi)\s+Tenant\b",
+                $"$1 {matched.FullName}",
+                RegexOptions.IgnoreCase | RegexOptions.Multiline);
+
+            // Replace any bracketed maintenance/repair list placeholders with real DB records for this tenant's unit/property
+            if (Regex.IsMatch(personalizedBody, @"\[[^\]]*(?:maintenance|repair|ticket|work\s+done|completed\s+items)[^\]]*\]", RegexOptions.IgnoreCase))
+            {
+                var tenantReqs = orgMaintenanceRequests
+                    .Where(r =>
+                        r.TenantId == matched.Id ||
+                        (tenancyInfo is not null && (r.UnitId == tenancyInfo.UnitId || r.PropertyId == tenancyInfo.PropertyId)))
+                    .Take(10)
+                    .ToList();
+
+                string realMaintenanceBullets;
+                if (tenantReqs.Count > 0)
+                {
+                    decimal totalSpend = tenantReqs.Sum(r =>
+                        costByReqId.TryGetValue(r.Id, out var cAmt) && cAmt > 0m ? cAmt : r.TotalRecordedCost);
+
+                    var bulletLines = tenantReqs.Select(r =>
+                    {
+                        decimal spent = costByReqId.TryGetValue(r.Id, out var cAmt) && cAmt > 0m ? cAmt : r.TotalRecordedCost;
+                        string costPart = spent > 0m ? $"Amount spent: ₦{spent:N0}" : "Cost pending";
+                        string datePart = r.CreatedAtUtc.ToString("dd MMM yyyy");
+                        string closedPart = r.ResolvedAtUtc.HasValue ? $", Completed: {r.ResolvedAtUtc.Value:dd MMM yyyy}" : string.Empty;
+                        return $"- {r.TicketNumber} — {r.Title} (Logged: {datePart}, Status: {r.Status}{closedPart}, {costPart})";
+                    }).ToList();
+
+                    bulletLines.Add($"- Total maintenance spend recorded: ₦{totalSpend:N0} across {tenantReqs.Count} request(s).");
+                    realMaintenanceBullets = string.Join("\n", bulletLines);
+                }
+                else
+                {
+                    realMaintenanceBullets = "- No maintenance or repair tickets have been logged for your apartment yet.";
+                }
+
+                personalizedBody = Regex.Replace(
+                    personalizedBody,
+                    @"(?m)^[ \t]*(?:[-*•]\s*)?\[[^\]]*(?:maintenance|repair|ticket|work\s+done|completed\s+items)[^\]]*\][ \t.,;]*$",
+                    realMaintenanceBullets,
+                    RegexOptions.IgnoreCase);
+
+                personalizedBody = Regex.Replace(
+                    personalizedBody,
+                    @"\[[^\]]*(?:maintenance|repair|ticket|work\s+done|completed\s+items)[^\]]*\]",
+                    realMaintenanceBullets,
+                    RegexOptions.IgnoreCase);
+            }
+
+            string cleanBody = PopulateLandlordSignaturePlaceholders(personalizedBody, landlordName, companyName, landlordContact);
+
+            // Ensure a real landlord + company signature without duplicating "Best regards,"
+            bool hasLandlordSig = cleanBody.Contains(landlordName, StringComparison.OrdinalIgnoreCase);
+            bool hasCompanySig = cleanBody.Contains(companyName, StringComparison.OrdinalIgnoreCase);
+            if (hasLandlordSig && !hasCompanySig)
+            {
+                cleanBody = $"{cleanBody}\n{companyName}";
+            }
+            else if (!hasLandlordSig && !hasCompanySig)
+            {
+                cleanBody = $"{cleanBody}\n\nBest regards,\n{landlordName}\n{companyName}";
+            }
+
+            var draft = new AiPendingTenantMessageDto(
+                ApprovalId: Guid.NewGuid(),
+                OrganisationId: orgId,
+                TenantId: matched.Id,
+                TenantUserId: matched.UserId,
+                TenantName: matched.FullName,
+                TenantEmail: matched.Email,
+                TenantPhone: matched.PhoneNumber,
+                PropertyName: tenancyInfo?.PropertyName,
+                Apartment: tenancyInfo?.Apartment,
+                Channels: validChannels,
+                Subject: cleanSubject,
+                Body: cleanBody,
+                Status: "PendingApproval",
+                CreatedAtUtc: DateTime.UtcNow);
+
+            PendingOutreachApprovals[draft.ApprovalId] = draft;
+            pendingApprovals.Add(draft);
+
+            _audit.EnqueueAudit("AI.TenantMessageDraftedForApproval", "AiTenantMessageApproval", draft.ApprovalId.ToString(), orgId, null,
+                new
+                {
+                    draft.ApprovalId,
+                    draft.OrganisationId,
+                    draft.TenantId,
+                    draft.TenantUserId,
+                    draft.TenantName,
+                    draft.TenantEmail,
+                    draft.TenantPhone,
+                    draft.PropertyName,
+                    draft.Apartment,
+                    draft.Channels,
+                    draft.Subject,
+                    draft.Body
+                });
+
+            createdCards.Add(new
+            {
+                approvalId = draft.ApprovalId,
+                tenantName = draft.TenantName,
+                tenantEmail = draft.TenantEmail,
+                property = draft.PropertyName,
+                apartment = draft.Apartment,
+                channels = draft.Channels,
+                subject = draft.Subject
+            });
+        }
+
+        await _db.SaveChangesAsync(ct);
+
+        return JsonSerializer.Serialize(new
+        {
+            queuedForHumanApproval = true,
+            sentYet = false,
+            queuedCount = createdCards.Count,
+            approvalCards = createdCards,
+            instruction = "Interactive Approval UI Card(s) have been created below. Tell the landlord to review or edit the card(s) and click 'Approve & Send'. NEVER claim the message has been sent, and NEVER ask them to approve by typing in chat."
+        });
+    }
+
+    private static bool LooksLikeAssistantMetaReply(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return true;
+
+        return Regex.IsMatch(
+            text,
+            @"(?:I can help draft|I need to fetch|Planned steps:|Please confirm:|Do you want to send via|Present an approval card|approve to send|queue the approval|I['’]ll pull the current|If you['’]re ready,\s*I['’]ll proceed|Would you like me to customize|If you confirm target|What I need from you to proceed|I can['’]t send it directly)",
+            RegexOptions.IgnoreCase);
+    }
+
+    private async Task TryAutoQueueApprovalCardFromReplyAsync(
+        Guid orgId,
+        string currentUserPrompt,
+        string llmReplyMarkdown,
+        IReadOnlyList<AiTestChatTurnDto>? history,
+        List<AiPendingTenantMessageDto> pendingApprovals,
+        CancellationToken ct)
+    {
+        // Search current reply first, then most recent assistant turns in history for a drafted Subject + Message
+        var textsToInspect = new List<string>();
+        if (!string.IsNullOrWhiteSpace(llmReplyMarkdown))
+            textsToInspect.Add(llmReplyMarkdown);
+        if (history is not null)
+        {
+            foreach (var turn in history.Reverse().Take(6))
+            {
+                if (!string.IsNullOrWhiteSpace(turn.Content))
+                    textsToInspect.Add(turn.Content);
+            }
+        }
+
+        string? extractedSubject = null;
+        string? extractedBody = null;
+        foreach (var txt in textsToInspect)
+        {
+            if (string.IsNullOrWhiteSpace(extractedSubject))
+            {
+                var subjMatch = Regex.Match(
+                    txt,
+                    @"(?:^|\n)\s*(?:[-*•>#]|\d+[.)])*\s*(?:\*\*|__)?(?:Subject|Title)\s*:?\s*(?:\*\*|__)?\s*:?\s*(.+?)(?:\*\*|__)?\s*(?=\n|$)",
+                    RegexOptions.IgnoreCase);
+                if (subjMatch.Success)
+                    extractedSubject = subjMatch.Groups[1].Value.Trim().Trim('*', '_', '"', '“', '”', ':');
+            }
+            if (string.IsNullOrWhiteSpace(extractedBody))
+            {
+                // 1) Explicit label: "**Message body:**", "- **Message:**", "Message:", "### Draft Message", etc.
+                var bodyMatch = Regex.Match(
+                    txt,
+                    @"(?:^|\n)\s*(?:[-*•>#]|\d+[.)])*\s*(?:\*\*|__)?(?:Message(?:\s+(?:Body|Text|Content|Preview|Draft))?|Draft\s+(?:Message|Notification|Email|Body)|Body)\s*:?\s*(?:\*\*|__)?\s*:?[ \t]*\n?([\s\S]+?)(?=\n\s*(?:Would you like|Please review|If you(?:'d| would)?\s+(?:like|confirm|want)|What I need|Next [Ss]teps|Key next steps|Current status|I['’]ll confirm|###\s*Next|\*\*Next|---FOLLOW_UPS---|\z))",
+                    RegexOptions.IgnoreCase);
+                if (bodyMatch.Success)
+                {
+                    string candidate = CleanExtractedDraftBody(bodyMatch.Groups[1].Value);
+                    if (candidate.Length >= 15 && !LooksLikeAssistantMetaReply(candidate))
+                        extractedBody = candidate;
+                }
+
+                // 2) Fallback: extract from greeting ("Hello ...", "Dear ...", "Hi ...") through sign-off
+                if (string.IsNullOrWhiteSpace(extractedBody))
+                {
+                    var greetingMatch = Regex.Match(
+                        txt,
+                        @"(?:^|\n)\s*[>""“']*\s*((?:Hello|Dear|Hi)\s+[^\n]{1,100}\n[\s\S]+?)(?=\n\s*(?:Would you like|Please review|If you(?:'d| would)?\s+(?:like|confirm|want)|What I need|Next [Ss]teps|Key next steps|Current status|I['’]ll confirm|###\s*Next|\*\*Next|---FOLLOW_UPS---|\z))",
+                        RegexOptions.IgnoreCase);
+                    if (greetingMatch.Success)
+                    {
+                        string candidate = CleanExtractedDraftBody(greetingMatch.Groups[1].Value);
+                        if (candidate.Length >= 20 && !LooksLikeAssistantMetaReply(candidate))
+                            extractedBody = candidate;
+                    }
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(extractedSubject) && !string.IsNullOrWhiteSpace(extractedBody))
+                break;
+        }
+
+        // 3) Guardrail: NEVER dump assistant meta-chatter ("I can help draft / Planned steps / Please confirm")
+        // or the landlord's raw prompt into the tenant's Message Body. If no genuine tenant-addressed draft
+        // was extracted, compose a real, polite, data-grounded tenant message directly from the landlord's intent.
+        if (string.IsNullOrWhiteSpace(extractedBody) || LooksLikeAssistantMetaReply(extractedBody))
+        {
+            string lowerPrompt = currentUserPrompt.ToLowerInvariant();
+            bool aboutMaintenance = lowerPrompt.Contains("mainten") || lowerPrompt.Contains("repair") || lowerPrompt.Contains("fix");
+            bool aboutCareAdvice = lowerPrompt.Contains("advic") || lowerPrompt.Contains("advis") || lowerPrompt.Contains("care") || lowerPrompt.Contains("maintain") || lowerPrompt.Contains("damage") || lowerPrompt.Contains("upkeep");
+            bool aboutRent = lowerPrompt.Contains("rent") || lowerPrompt.Contains("arrear") || lowerPrompt.Contains("payment") || lowerPrompt.Contains("due");
+
+            var sbDraft = new StringBuilder();
+            sbDraft.AppendLine("Hello [Tenant Name],");
+            sbDraft.AppendLine();
+
+            if (aboutMaintenance)
+            {
+                if (string.IsNullOrWhiteSpace(extractedSubject))
+                    extractedSubject = aboutCareAdvice
+                        ? "Update on Recent Maintenance & Apartment Care Guidelines"
+                        : "Update on Recent Maintenance & Repairs for Your Apartment";
+
+                sbDraft.AppendLine("I hope you are doing well. I am writing to share a summary of the maintenance and repair works recorded for your apartment:");
+                sbDraft.AppendLine();
+                sbDraft.AppendLine("[List of maintenance events with dates and costs]");
+                sbDraft.AppendLine();
+
+                if (aboutCareAdvice)
+                {
+                    sbDraft.AppendLine("To help keep the apartment in great condition and prevent avoidable wear or damage going forward, please keep the following tips in mind:");
+                    sbDraft.AppendLine("- Report minor leaks, dampness, or plumbing issues early before they cause structural damage.");
+                    sbDraft.AppendLine("- Keep drains, sinks, and surrounding gutters clear of debris, especially during heavy rains.");
+                    sbDraft.AppendLine("- Avoid overloading electrical sockets and report any tripping breakers or wiring faults immediately.");
+                    sbDraft.AppendLine("- Clean AC filters/vents regularly and use gentle, non-abrasive cleaning products on tiles and fittings.");
+                    sbDraft.AppendLine();
+                }
+            }
+            else if (aboutRent)
+            {
+                if (string.IsNullOrWhiteSpace(extractedSubject))
+                    extractedSubject = "Rent & Tenancy Update for Your Apartment";
+
+                sbDraft.AppendLine("I hope you are doing well. This is a polite update regarding your tenancy and rent records on OgaLandLord. Please review your tenant portal for full details and reach out if you have any questions.");
+                sbDraft.AppendLine();
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(extractedSubject))
+                    extractedSubject = "Important Notice from Your Landlord";
+
+                sbDraft.AppendLine("I hope you are doing well. Please check your Oga-Landlord tenant portal for an important update regarding your apartment, and feel free to reply directly if you have any questions.");
+                sbDraft.AppendLine();
+            }
+
+            sbDraft.AppendLine("If you have any questions or need assistance, please reply directly to this message.");
+            sbDraft.AppendLine();
+            sbDraft.AppendLine("Thank you for your cooperation.");
+
+            extractedBody = sbDraft.ToString().Trim();
+        }
+
+        static string CleanExtractedDraftBody(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            string s = raw.Trim();
+            // Unwrap fenced code blocks if the LLM wrapped the draft in ```
+            s = Regex.Replace(s, @"^```[a-zA-Z]*\s*\n?", "");
+            s = Regex.Replace(s, @"\n?```\s*$", "");
+            // Strip leading blockquote '>' markers on lines
+            s = Regex.Replace(s, @"(?m)^>\s?", "");
+            // Strip wrapping quotes
+            s = s.Trim().Trim('"', '“', '”');
+            return s.Trim();
+        }
+
+        // Infer channels from current prompt + recent context
+        string combinedContext = $"{currentUserPrompt}\n{llmReplyMarkdown}";
+        var channels = new List<string>();
+        if (combinedContext.Contains("email", StringComparison.OrdinalIgnoreCase)) channels.Add("Email");
+        if (combinedContext.Contains("direct chat", StringComparison.OrdinalIgnoreCase) ||
+            combinedContext.Contains("directchat", StringComparison.OrdinalIgnoreCase)) channels.Add("DirectChat");
+        if (combinedContext.Contains("notification", StringComparison.OrdinalIgnoreCase) ||
+            combinedContext.Contains("notify", StringComparison.OrdinalIgnoreCase) ||
+            channels.Count == 0) channels.Add("Notification");
+
+        // Infer target tenant(s): default to "all tenants" if broadcast or unspecified, else match a known tenant name
+        var tenants = await _db.Tenants.AsNoTracking()
+            .Where(t => t.OrganisationId == orgId)
+            .ToListAsync(ct);
+
+        string target = "all tenants";
+        bool explicitAll =
+            currentUserPrompt.Contains("all tenant", StringComparison.OrdinalIgnoreCase) ||
+            currentUserPrompt.Contains("everyone", StringComparison.OrdinalIgnoreCase);
+
+        if (!explicitAll)
+        {
+            var named = tenants.FirstOrDefault(t =>
+                !string.IsNullOrWhiteSpace(t.FullName) &&
+                combinedContext.Contains(t.FullName, StringComparison.OrdinalIgnoreCase));
+            if (named is not null)
+                target = named.FullName;
+        }
+
+        string finalSubject = !string.IsNullOrWhiteSpace(extractedSubject)
+            ? extractedSubject
+            : "Important Notice from Your Landlord";
+        string finalBody = !string.IsNullOrWhiteSpace(extractedBody)
+            ? extractedBody
+            : "Hello,\n\nPlease check your Oga-Landlord tenant portal for an important update regarding your apartment.";
+
+        await ExecuteDraftTenantMessageForApprovalToolAsync(
+            orgId,
+            target,
+            channels,
+            finalSubject,
+            finalBody,
+            pendingApprovals,
+            ct);
+    }
+
     private async Task<string> DispatchLandlordToolAsync(
         Guid orgId,
         string toolName,
         string argsJson,
         bool includeExternalWeb,
         IReadOnlyList<AssistantRecommendedAdDto>? liveScrapedAds,
+        List<AiPendingTenantMessageDto> pendingApprovals,
         CancellationToken ct)
     {
         string? GetStringArg(string key)
@@ -1949,27 +2844,84 @@ public class GroundedAIOrchestrator
             return null;
         }
 
+        static List<string> ParseStringListArg(string rawJson, string key)
+        {
+            var list = new List<string>();
+            try
+            {
+                using var d = JsonDocument.Parse(string.IsNullOrWhiteSpace(rawJson) ? "{}" : rawJson);
+                if (d.RootElement.ValueKind == JsonValueKind.Object &&
+                    d.RootElement.TryGetProperty(key, out var v))
+                {
+                    if (v.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in v.EnumerateArray())
+                        {
+                            if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                                list.Add(item.GetString()!.Trim());
+                        }
+                    }
+                    else if (v.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(v.GetString()))
+                    {
+                        list.AddRange(v.GetString()!.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
         return toolName switch
         {
             "get_landlord_portfolio_summary" => await ExecuteGetLandlordPortfolioSummaryToolAsync(orgId, ct),
             "get_landlord_properties" => await ExecuteGetLandlordPropertiesToolAsync(orgId, GetStringArg("search"), ct),
             "get_landlord_apartments" => await ExecuteGetLandlordApartmentsToolAsync(orgId, GetStringArg("propertyName"), GetStringArg("occupancyFilter") ?? "all", ct),
-            "get_landlord_tenancies" => await ExecuteGetLandlordTenanciesToolAsync(orgId, GetStringArg("statusFilter") ?? "all", ct),
-            "get_landlord_tenants_directory" => await ExecuteGetLandlordTenantsDirectoryToolAsync(orgId, ct),
-            "get_landlord_rent_and_arrears" => await ExecuteGetLandlordFinanceToolAsync(orgId, ct),
-            "get_landlord_maintenance_requests" => await ExecuteGetLandlordMaintenanceToolAsync(orgId, ct),
+            "get_landlord_tenancies" => await ExecuteGetLandlordTenanciesToolAsync(
+                orgId,
+                GetStringArg("statusFilter") ?? "all",
+                ct,
+                GetStringArg("tenantName"),
+                GetStringArg("startDate"),
+                GetStringArg("endDate")),
+            "get_landlord_tenants_directory" => await ExecuteGetLandlordTenantsDirectoryToolAsync(
+                orgId,
+                ct,
+                GetStringArg("search")),
+            "get_landlord_rent_and_arrears" => await ExecuteGetLandlordFinanceToolAsync(
+                orgId,
+                ct,
+                GetStringArg("startDate"),
+                GetStringArg("endDate"),
+                GetDecimalArg("periodMonths") is { } fm ? (int)fm : 0,
+                GetStringArg("propertyName"),
+                GetStringArg("tenantName")),
+            "get_landlord_maintenance_requests" => await ExecuteGetLandlordMaintenanceToolAsync(
+                orgId,
+                ct,
+                GetStringArg("startDate"),
+                GetStringArg("endDate"),
+                GetDecimalArg("periodMonths") is { } mm ? (int)mm : 0,
+                GetStringArg("propertyName"),
+                GetStringArg("category"),
+                GetStringArg("status"),
+                GetStringArg("tenantName")),
             "analyse_repairs_and_costs" => await ExecuteAnalyseRepairsAndCostsToolAsync(
                 orgId,
-                GetDecimalArg("periodMonths") is { } pm ? (int)pm : 6,
+                GetDecimalArg("periodMonths") is { } pm ? (int)pm : 0,
                 GetStringArg("propertyName"),
                 GetStringArg("category"),
-                ct),
+                ct,
+                GetStringArg("startDate"),
+                GetStringArg("endDate")),
             "analyse_tenant_bills_payments" => await ExecuteAnalyseTenantBillsPaymentsToolAsync(
                 orgId,
-                GetDecimalArg("periodMonths") is { } bm ? (int)bm : 6,
+                GetDecimalArg("periodMonths") is { } bm ? (int)bm : 0,
                 GetStringArg("propertyName"),
                 GetStringArg("category"),
-                ct),
+                ct,
+                GetStringArg("startDate"),
+                GetStringArg("endDate"),
+                GetStringArg("tenantName")),
             "evaluate_unit_market_rent" => await ExecuteEvaluateMarketRentToolAsync(
                 GetStringArg("state") ?? "Lagos",
                 GetStringArg("neighbourhood") ?? "Lekki Phase 1",
@@ -1977,6 +2929,14 @@ public class GroundedAIOrchestrator
                 GetDecimalArg("annualRentNgn") ?? 3500000m,
                 ct,
                 includeExternalMarketSources: includeExternalWeb),
+            "draft_tenant_message_for_approval" => await ExecuteDraftTenantMessageForApprovalToolAsync(
+                orgId,
+                GetStringArg("tenantNameOrEmail"),
+                ParseStringListArg(argsJson, "channels"),
+                GetStringArg("subject"),
+                GetStringArg("messageBody"),
+                pendingApprovals,
+                ct),
             "compare_with_anonymized_peer_landlords" => await ExecuteAnonymizedPeerLandlordComparisonToolAsync(
                 orgId,
                 GetStringArg("state"),
@@ -2101,20 +3061,84 @@ public class GroundedAIOrchestrator
         });
     }
 
-    private async Task<string> ExecuteGetLandlordTenantsDirectoryToolAsync(Guid orgId, CancellationToken ct)
+    private static (DateTime? FromUtc, DateTime? ToUtc, string Label) ResolveDateWindow(
+        string? startDate,
+        string? endDate,
+        int periodMonths)
+    {
+        var now = DateTime.UtcNow;
+        DateTime? fromUtc = null;
+        DateTime? toUtc = null;
+
+        if (!string.IsNullOrWhiteSpace(startDate) && DateTime.TryParse(startDate.Trim(), out var parsedStart))
+            fromUtc = DateTime.SpecifyKind(parsedStart.Date, DateTimeKind.Utc);
+        if (!string.IsNullOrWhiteSpace(endDate) && DateTime.TryParse(endDate.Trim(), out var parsedEnd))
+            toUtc = DateTime.SpecifyKind(parsedEnd.Date.AddDays(1).AddTicks(-1), DateTimeKind.Utc);
+
+        if (!fromUtc.HasValue && periodMonths > 0)
+            fromUtc = now.AddMonths(-periodMonths);
+
+        string label = fromUtc.HasValue || toUtc.HasValue
+            ? $"{(fromUtc.HasValue ? fromUtc.Value.ToString("yyyy-MM-dd") : "Beginning")} to {(toUtc.HasValue ? toUtc.Value.ToString("yyyy-MM-dd") : now.ToString("yyyy-MM-dd"))}"
+            : "All time";
+
+        return (fromUtc, toUtc, label);
+    }
+
+    private async Task<string> ExecuteGetLandlordTenantsDirectoryToolAsync(
+        Guid orgId,
+        CancellationToken ct,
+        string? search = null)
     {
         var now = DateTime.UtcNow;
         var tenants = await _db.Tenants.AsNoTracking()
             .Where(t => t.OrganisationId == orgId)
             .OrderByDescending(t => t.CreatedAtUtc)
-            .Select(t => new
+            .ToListAsync(ct);
+
+        var tenantIds = tenants.Select(t => t.Id).ToList();
+
+        var tenancies = await (
+            from tc in _db.Tenancies.AsNoTracking()
+            join p in _db.Properties.AsNoTracking() on tc.PropertyId equals p.Id
+            join u in _db.Units.AsNoTracking() on tc.UnitId equals u.Id
+            where tc.OrganisationId == orgId && tenantIds.Contains(tc.TenantId)
+            orderby tc.EndDateUtc descending
+            select new
             {
-                t.FullName,
-                t.Email,
-                t.PhoneNumber,
-                t.PortalConsentAccepted,
-                t.IsEnabled
-            })
+                tc.Id,
+                tc.TenantId,
+                PropertyName = p.Name,
+                PropertyAddress = $"{p.StreetAddress}, {p.Neighbourhood}, {p.CityOrLga}, {p.State}",
+                Apartment = u.UnitNumber,
+                tc.StartDateUtc,
+                tc.EndDateUtc,
+                tc.RentAmount,
+                RentPeriod = tc.RentFrequency.ToString(),
+                tc.ServiceChargeAmount,
+                tc.SecurityDepositAmount,
+                tc.PaymentTerms,
+                tc.RenewalTerms,
+                tc.SpecialConditions,
+                RawStatus = tc.Status
+            }).ToListAsync(ct);
+
+        var tenancyIds = tenancies.Select(t => t.Id).ToList();
+
+        var obligations = await _db.RentObligations.AsNoTracking()
+            .Where(o => tenancyIds.Contains(o.TenancyId) && o.Status != ObligationStatus.Waived && o.Status != ObligationStatus.Reversed)
+            .Select(o => new { o.TenancyId, o.TotalAmount, o.AmountPaid, o.BalanceAmount, o.DueDateUtc, o.Status })
+            .ToListAsync(ct);
+
+        var agreements = await _db.Agreements.AsNoTracking()
+            .Include(a => a.Versions)
+            .Include(a => a.Acknowledgements)
+            .Where(a => a.OrganisationId == orgId && (tenantIds.Contains(a.TenantId) || tenancyIds.Contains(a.TenancyId)))
+            .ToListAsync(ct);
+
+        var documents = await _db.TenancyDocuments.AsNoTracking()
+            .Where(d => d.OrganisationId == orgId && (tenantIds.Contains(d.TenantId) || tenancyIds.Contains(d.TenancyId)))
+            .OrderByDescending(d => d.CreatedAtUtc)
             .ToListAsync(ct);
 
         var pendingInvites = await _db.TenantInvitations.AsNoTracking()
@@ -2128,7 +3152,130 @@ public class GroundedAIOrchestrator
             })
             .ToListAsync(ct);
 
-        return JsonSerializer.Serialize(new { RegisteredTenants = tenants, PendingInvitations = pendingInvites });
+        var enrichedTenants = tenants.Select(t =>
+        {
+            var myTenancies = tenancies.Where(tc => tc.TenantId == t.Id).Select(tc =>
+            {
+                var tObs = obligations.Where(o => o.TenancyId == tc.Id).ToList();
+                decimal totalBilled = tObs.Sum(o => o.TotalAmount);
+                decimal totalPaid = tObs.Sum(o => o.AmountPaid);
+                decimal balance = tObs.Sum(o => o.BalanceAmount);
+                bool hasOverdue = tObs.Any(o => o.BalanceAmount > 0m && o.DueDateUtc < now);
+                string rentStatus = tObs.Count == 0
+                    ? "Recorded / Settled Off-Platform"
+                    : balance <= 0m
+                        ? "Paid"
+                        : hasOverdue
+                            ? "Overdue"
+                            : totalPaid > 0m
+                                ? "Partially Paid"
+                                : "Unpaid";
+
+                bool isOngoing = tc.RawStatus != TenancyStatus.Expired &&
+                                 tc.RawStatus != TenancyStatus.Terminated &&
+                                 tc.EndDateUtc >= now;
+
+                return new
+                {
+                    TenancyId = tc.Id,
+                    tc.PropertyName,
+                    tc.PropertyAddress,
+                    tc.Apartment,
+                    StartDate = tc.StartDateUtc.ToString("yyyy-MM-dd"),
+                    EndDate = tc.EndDateUtc.ToString("yyyy-MM-dd"),
+                    DaysUntilExpiry = (int)Math.Ceiling((tc.EndDateUtc - now).TotalDays),
+                    TenancyStatus = isOngoing ? "Ongoing" : (tc.RawStatus == TenancyStatus.Terminated ? "Terminated" : "Expired"),
+                    RentAmountNgn = tc.RentAmount,
+                    tc.RentPeriod,
+                    ServiceChargeNgn = tc.ServiceChargeAmount,
+                    SecurityDepositNgn = tc.SecurityDepositAmount,
+                    tc.PaymentTerms,
+                    tc.RenewalTerms,
+                    tc.SpecialConditions,
+                    RentStatus = rentStatus,
+                    TotalRentBilledNgn = totalBilled,
+                    TotalRentPaidNgn = totalPaid,
+                    OutstandingBalanceNgn = balance,
+                    NextDueDate = tObs.Where(o => o.BalanceAmount > 0m).OrderBy(o => o.DueDateUtc).Select(o => o.DueDateUtc.ToString("yyyy-MM-dd")).FirstOrDefault()
+                };
+            }).ToList();
+
+            var myAgreements = agreements
+                .Where(a => a.TenantId == t.Id || myTenancies.Any(mt => mt.TenancyId == a.TenancyId))
+                .Select(a =>
+                {
+                    var latestVer = a.Versions.OrderByDescending(v => v.VersionNumber).FirstOrDefault();
+                    var tenantAck = a.Acknowledgements.FirstOrDefault(ack => ack.SignerRole == "Tenant");
+                    string link = !string.IsNullOrWhiteSpace(latestVer?.DocumentUrl)
+                        ? latestVer.DocumentUrl!
+                        : latestVer?.UploadedFileId.HasValue == true
+                            ? $"/api/v1/files/{latestVer.UploadedFileId.Value}/download"
+                            : $"/api/v1/agreements/{a.Id}";
+                    return new
+                    {
+                        a.Id,
+                        a.Title,
+                        Status = a.Status.ToString(),
+                        a.GoverningState,
+                        a.CurrentVersion,
+                        EffectiveFrom = a.EffectiveFromUtc.ToString("yyyy-MM-dd"),
+                        ExpiresAt = a.ExpiresAtUtc.ToString("yyyy-MM-dd"),
+                        TenantConfirmed = tenantAck is not null,
+                        TenantConfirmedOn = tenantAck?.AcknowledgedAtUtc.ToString("yyyy-MM-dd"),
+                        AgreementLink = link
+                    };
+                }).ToList();
+
+            var myDocs = documents
+                .Where(d => d.TenantId == t.Id || myTenancies.Any(mt => mt.TenancyId == d.TenancyId))
+                .Select(d => new
+                {
+                    d.Title,
+                    d.DocumentCategory,
+                    d.OriginalFileName,
+                    d.Notes,
+                    d.IsSharedWithTenant,
+                    UploadedOn = d.CreatedAtUtc.ToString("yyyy-MM-dd"),
+                    DocumentLink = $"/api/v1/files/{d.StoredFileId}/download"
+                }).ToList();
+
+            return new
+            {
+                TenantId = t.Id,
+                t.FullName,
+                t.Email,
+                t.PhoneNumber,
+                t.EmergencyContactName,
+                t.EmergencyContactPhone,
+                t.EmployerOrOccupation,
+                t.PortalConsentAccepted,
+                PortalConsentAcceptedOn = t.PortalConsentAcceptedAtUtc?.ToString("yyyy-MM-dd"),
+                t.ContactVerified,
+                t.IsEnabled,
+                RegisteredOn = t.CreatedAtUtc.ToString("yyyy-MM-dd"),
+                Tenancies = myTenancies,
+                Agreements = myAgreements,
+                Documents = myDocs
+            };
+        });
+
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            string term = search.Trim();
+            enrichedTenants = enrichedTenants.Where(t =>
+                t.FullName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                t.Email.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                t.PhoneNumber.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                t.Tenancies.Any(tc => tc.PropertyName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                                      tc.Apartment.Contains(term, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        return JsonSerializer.Serialize(new
+        {
+            TotalTenants = enrichedTenants.Count(),
+            RegisteredTenants = enrichedTenants.ToList(),
+            PendingInvitations = pendingInvites
+        });
     }
 
     private async Task<string> ExecuteEvaluateMarketRentToolAsync(
@@ -2163,8 +3310,8 @@ public class GroundedAIOrchestrator
             Neighbourhood = neighbourhood,
             Bedrooms = beds,
             DataScope = includeExternalMarketSources
-                ? "OgaLandLord Database + External Nigerian Property Portals"
-                : "OgaLandLord Database Only",
+                ? "Oga-Landlord Database + External Nigerian Property Portals"
+                : "Oga-Landlord Database Only",
             EvaluatedAnnualRentNgn = val.AskingRentAnnualised,
             Classification = val.Classification.ToString(),
             Confidence = val.Confidence.ToString(),
@@ -2335,7 +3482,7 @@ public class GroundedAIOrchestrator
         var extStats = await ComputeExternalMarketComparisonStatsAsync(orgId, state, neighbourhood, bedrooms, liveScrapedAds, ct);
         return JsonSerializer.Serialize(new
         {
-            DataScope = "External Nigerian Rental Portals & Live Web Listings Outside OgaLandLord Database",
+            DataScope = "External Nigerian Rental Portals & Live Web Listings Outside Oga-Landlord Database",
             extStats.ScopeDescription,
             extStats.ExternalSampleCount,
             extStats.PortalSources,
@@ -2418,7 +3565,7 @@ public class GroundedAIOrchestrator
         if (scopedPeerProps.Count == 0 && peerPropsAll.Count > 0)
         {
             scopedPeerProps = peerPropsAll;
-            scopeDesc = "Anonymized peer landlords across OgaLandLord";
+            scopeDesc = "Anonymized peer landlords across Oga-Landlord";
         }
 
         var peerPropIds = scopedPeerProps.Select(p => p.Id).ToList();
@@ -2561,7 +3708,7 @@ public class GroundedAIOrchestrator
         bool wantsBungalow = propCat == "Bungalow";
         bool wantsCommercial = propCat == "CommercialPremises";
 
-        // 1. Search verified first-party OgaLandLord PropertyListings with strict State, Location, Bedroom, PropertyType & Budget locks
+        // 1. Search verified first-party Oga-Landlord PropertyListings with strict State, Location, Bedroom, PropertyType & Budget locks
         var mktQuery = _db.PropertyListings.AsNoTracking()
             .Include(l => l.Images)
             .Where(l => l.Status == ListingStatus.Published);
@@ -2637,7 +3784,7 @@ public class GroundedAIOrchestrator
             recommendedAds.Add(new AssistantRecommendedAdDto(
                 Id: l.Id.ToString(),
                 Title: l.Title,
-                SourceName: "OgaLandLord Verified Marketplace",
+                SourceName: "Oga-Landlord Verified Marketplace",
                 SourceCode: "OGL-DIRECT",
                 EvidenceUrl: null,
                 InternalSlug: l.Slug,
@@ -2829,16 +3976,79 @@ public class GroundedAIOrchestrator
            .Take(12)
            .ToList();
 
+    private static List<string> ExtractNextStepFollowUpPrompts(string markdown)
+    {
+        var results = new List<string>();
+        if (string.IsNullOrWhiteSpace(markdown))
+            return results;
+
+        // Match the "Next Steps" / "Next Step" / "Key Takeaways & Next Steps" section
+        var sectionMatch = Regex.Match(
+            markdown,
+            @"(?:^|\n)\s*(?:#{1,4}\s*|\*\*)(?:Key\s+Takeaways\s*(?:&|and)\s*)?Next\s+Steps?\b[^\n]*\n([\s\S]*?)(?=\n\s*#{1,4}\s+|\n\s*---FOLLOW_UPS---|\z)",
+            RegexOptions.IgnoreCase);
+
+        if (!sectionMatch.Success)
+            return results;
+
+        string sectionBody = sectionMatch.Groups[1].Value;
+        var lines = sectionBody.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (var rawLine in lines)
+        {
+            if (!Regex.IsMatch(rawLine, @"^(?:[-*•]|\d+[.)])\s+"))
+                continue;
+
+            string step = Regex.Replace(rawLine, @"^(?:[-*•]|\d+[.)])\s+", "").Trim();
+            // Strip markdown links and bold/italic markers
+            step = Regex.Replace(step, @"\[([^\]]+)\]\([^)]*\)", "$1");
+            step = step.Replace("**", "").Replace("__", "").Replace("`", "").Trim();
+
+            // If formatted as "Action Title: detailed explanation...", keep it crisp while preserving full intent
+            if (step.Length > 115)
+            {
+                int colonIdx = step.IndexOf(':');
+                int dashIdx = step.IndexOf(" — ", StringComparison.Ordinal);
+                if (colonIdx is >= 18 and <= 105)
+                    step = step[..colonIdx].Trim();
+                else if (dashIdx is >= 18 and <= 105)
+                    step = step[..dashIdx].Trim();
+                else
+                {
+                    int dotIdx = step.IndexOf(". ", StringComparison.Ordinal);
+                    if (dotIdx is >= 18 and <= 115)
+                        step = step[..dotIdx].Trim();
+                    else
+                        step = step[..115].TrimEnd(' ', ',', ';', ':', '-') + "...";
+                }
+            }
+
+            step = step.Trim().Trim('"', '“', '”', '.');
+            if (step.Length >= 8)
+                results.Add(step);
+
+            if (results.Count >= 4)
+                break;
+        }
+
+        return results;
+    }
+
     private static (string CleanedMarkdown, List<string> ExtractedFollowUps) ExtractAndStripFollowUpPrompts(string rawContent)
     {
         if (string.IsNullOrWhiteSpace(rawContent))
             return (string.Empty, new List<string>());
 
         int idx = rawContent.IndexOf("---FOLLOW_UPS---", StringComparison.OrdinalIgnoreCase);
-        if (idx < 0)
-            return (rawContent.Trim(), new List<string>());
+        string body = idx >= 0 ? rawContent[..idx].Trim() : rawContent.Trim();
 
-        string body = rawContent[..idx].Trim();
+        // Always prioritize extracting follow-up prompts directly from the LLM's "Next Steps" suggestions
+        var fromNextSteps = ExtractNextStepFollowUpPrompts(body);
+        if (fromNextSteps.Count > 0)
+            return (body, fromNextSteps);
+
+        if (idx < 0)
+            return (body, new List<string>());
+
         string tail = rawContent[(idx + "---FOLLOW_UPS---".Length)..];
         var parsed = tail
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -2924,9 +4134,14 @@ public class GroundedAIOrchestrator
         IReadOnlyList<AssistantRecommendedAdDto> ads,
         IReadOnlyList<string>? llmFollowUps)
     {
-        var list = new List<string>();
         if (llmFollowUps is { Count: > 0 })
-            list.AddRange(llmFollowUps);
+        {
+            var finalised = FinaliseFollowUpPrompts(llmFollowUps, currentQuestion);
+            if (finalised.Count > 0)
+                return finalised;
+        }
+
+        var list = new List<string>();
 
         if (ads.Count > 0)
         {
@@ -3157,7 +4372,7 @@ public class GroundedAIOrchestrator
         if (asksPeerComparison && peerStats is not null)
         {
             directSb.AppendLine(
-                $"Compared with **{peerStats.PeerLandlordCount}** other landlord{(peerStats.PeerLandlordCount == 1 ? "" : "s")} in similar areas on OgaLandLord (**{peerStats.PeerUnitSampleCount}** similar apartments — *{peerStats.ScopeDescription}*): your occupancy is **{peerStats.MyOccupancyRatePercent}%** (vs **{peerStats.PeerOccupancyRatePercent}%** average), your average rent is **₦{peerStats.MyAvgAnnualRentNgn:N0}/yr** (vs **₦{peerStats.PeerMedianAnnualRentNgn:N0}/yr** typical local rent and **₦{peerStats.PeerAvgAnnualRentNgn:N0}/yr** average), and your average service charge is **₦{peerStats.MyAvgServiceChargeNgn:N0}/yr** (vs **₦{peerStats.PeerAvgServiceChargeNgn:N0}/yr** average).");
+                $"Compared with **{peerStats.PeerLandlordCount}** other landlord{(peerStats.PeerLandlordCount == 1 ? "" : "s")} in similar areas on Oga-Landlord (**{peerStats.PeerUnitSampleCount}** similar apartments — *{peerStats.ScopeDescription}*): your occupancy is **{peerStats.MyOccupancyRatePercent}%** (vs **{peerStats.PeerOccupancyRatePercent}%** average), your average rent is **₦{peerStats.MyAvgAnnualRentNgn:N0}/yr** (vs **₦{peerStats.PeerMedianAnnualRentNgn:N0}/yr** typical local rent and **₦{peerStats.PeerAvgAnnualRentNgn:N0}/yr** average), and your average service charge is **₦{peerStats.MyAvgServiceChargeNgn:N0}/yr** (vs **₦{peerStats.PeerAvgServiceChargeNgn:N0}/yr** average).");
             if (modelSupportsWeb && extMarketStats is { ExternalSampleCount: > 0 })
             {
                 string sourcesText = extMarketStats.PortalSources.Count > 0
@@ -3345,7 +4560,7 @@ public class GroundedAIOrchestrator
                 var compBars = new List<AiChartPointDto>
                 {
                     new("Your Avg Rent", peerStats.MyAvgAnnualRentNgn, $"₦{peerStats.MyAvgAnnualRentNgn:N0}/yr", "#123D32"),
-                    new("OgaLandLord Peer Median", peerStats.PeerMedianAnnualRentNgn, $"₦{peerStats.PeerMedianAnnualRentNgn:N0}/yr", "#16845B")
+                    new("Oga-Landlord Peer Median", peerStats.PeerMedianAnnualRentNgn, $"₦{peerStats.PeerMedianAnnualRentNgn:N0}/yr", "#16845B")
                 };
                 if (modelSupportsWeb && extMarketStats is { ExternalSampleCount: > 0 })
                 {
@@ -3357,7 +4572,7 @@ public class GroundedAIOrchestrator
                 charts.Add(new AiAssistantChartDto(
                     "peer-rent-comparison-bar",
                     modelSupportsWeb && extMarketStats is { ExternalSampleCount: > 0 }
-                        ? "Your Portfolio vs OgaLandLord Peers & External Market (₦)"
+                        ? "Your Portfolio vs Oga-Landlord Peers & External Market (₦)"
                         : "Your Portfolio vs Anonymized Peer Landlords (₦)",
                     peerStats.ScopeDescription,
                     "bar",
@@ -3501,7 +4716,7 @@ public class GroundedAIOrchestrator
         {
             var p0 = props[0];
             int beds0 = units.FirstOrDefault()?.Bedrooms ?? 3;
-            followUps.Add($"How do my {beds0}-bedroom rents in {p0.Neighbourhood}, {p0.State} compare against external Nigerian rental portals outside OgaLandLord?");
+            followUps.Add($"How do my {beds0}-bedroom rents in {p0.Neighbourhood}, {p0.State} compare against external Nigerian rental portals outside Oga-Landlord?");
         }
 
         return (directSb.ToString().Trim(), analysisSb.ToString().Trim(), charts, FilterLandlordFollowUps(followUps, allowExternalMarketComparison: modelSupportsWeb && extMarketStats is { ExternalSampleCount: > 0 }));
@@ -3602,32 +4817,61 @@ public class GroundedAIOrchestrator
             .Where(u => propIds.Contains(u.PropertyId) && !u.IsDeleted)
             .ToListAsync(ct);
 
-        var occupiedSet = (await _db.Tenancies.AsNoTracking()
+        var occupiedTenancies = await _db.Tenancies.AsNoTracking()
             .Where(t => t.OrganisationId == orgId && activeStatuses.Contains(t.Status) && t.StartDateUtc <= now && t.EndDateUtc >= now)
-            .Select(t => t.UnitId)
-            .Distinct()
-            .ToListAsync(ct)).ToHashSet();
+            .Select(t => new { t.PropertyId, t.UnitId, t.RentAmount })
+            .ToListAsync(ct);
+        var occupiedSet = occupiedTenancies.Select(t => t.UnitId).ToHashSet();
+
+        var repairsByProp = await _db.MaintenanceRequests.AsNoTracking()
+            .Where(m => propIds.Contains(m.PropertyId))
+            .Select(m => new { m.PropertyId, m.Status, m.TotalRecordedCost })
+            .ToListAsync(ct);
+
+        var propDocs = await _db.PropertyDocuments.AsNoTracking()
+            .Where(d => propIds.Contains(d.PropertyId))
+            .Select(d => new { d.PropertyId, d.Title, d.DocumentCategory, d.FileUrl, d.StorageFileId, d.CreatedAtUtc })
+            .ToListAsync(ct);
 
         var items = props.Select(p =>
         {
             var pUnits = units.Where(u => u.PropertyId == p.Id).ToList();
             int occ = pUnits.Count(u => occupiedSet.Contains(u.Id));
+            var pRepairs = repairsByProp.Where(r => r.PropertyId == p.Id).ToList();
+            int openRepairs = pRepairs.Count(r => r.Status != MaintenanceStatus.Resolved && r.Status != MaintenanceStatus.TenantConfirmation);
+            decimal contractedRentRoll = occupiedTenancies.Where(t => t.PropertyId == p.Id).Sum(t => t.RentAmount);
             return new
             {
                 p.Name,
                 Type = p.PropertyType.ToString(),
                 Condition = p.Condition.ToString(),
                 Address = $"{p.StreetAddress}, {p.Neighbourhood}, {p.CityOrLga}, {p.State}",
+                p.Neighbourhood,
+                p.CityOrLga,
+                p.State,
                 TotalApartments = pUnits.Count,
                 OccupiedApartments = occ,
                 VacantApartments = Math.Max(0, pUnits.Count - occ),
+                OccupancyRatePercent = pUnits.Count > 0 ? decimal.Round((decimal)occ / pUnits.Count * 100m, 1) : 0m,
+                ContractedRentRollNgn = contractedRentRoll,
+                OpenRepairTickets = openRepairs,
+                TotalRepairSpendNgn = pRepairs.Sum(r => r.TotalRecordedCost),
                 Amenities = new
                 {
                     BoreholeWater = p.HasBoreholeWater,
                     Security24Hr = p.Has24HrSecurity,
                     StandbyGenerator = p.HasStandbyGenerator,
                     p.ParkingSpaces
-                }
+                },
+                Documents = propDocs.Where(d => d.PropertyId == p.Id).Select(d => new
+                {
+                    d.Title,
+                    d.DocumentCategory,
+                    UploadedOn = d.CreatedAtUtc.ToString("yyyy-MM-dd"),
+                    DocumentLink = !string.IsNullOrWhiteSpace(d.FileUrl)
+                        ? d.FileUrl
+                        : d.StorageFileId.HasValue ? $"/api/v1/files/{d.StorageFileId.Value}/download" : null
+                }).ToList()
             };
         });
 
@@ -3641,7 +4885,10 @@ public class GroundedAIOrchestrator
 
         var propsMap = await _db.Properties.AsNoTracking()
             .Where(p => p.OrganisationId == orgId && !p.IsDeleted)
-            .ToDictionaryAsync(p => p.Id, p => new { p.Name, Location = $"{p.Neighbourhood}, {p.State}" }, ct);
+            .ToDictionaryAsync(
+                p => p.Id,
+                p => new { p.Name, FullAddress = $"{p.StreetAddress}, {p.Neighbourhood}, {p.CityOrLga}, {p.State}", Location = $"{p.Neighbourhood}, {p.State}" },
+                ct);
 
         var units = await _db.Units.AsNoTracking()
             .Include(u => u.OtherCharges)
@@ -3654,8 +4901,19 @@ public class GroundedAIOrchestrator
             from t in _db.Tenancies.AsNoTracking()
             join ten in _db.Tenants.AsNoTracking() on t.TenantId equals ten.Id
             where t.OrganisationId == orgId && activeStatuses.Contains(t.Status) && t.StartDateUtc <= now && t.EndDateUtc >= now
-            select new { t.UnitId, ten.FullName, t.EndDateUtc }
+            select new { t.Id, t.UnitId, ten.FullName, ten.Email, ten.PhoneNumber, t.StartDateUtc, t.EndDateUtc, t.RentAmount }
         ).ToListAsync(ct);
+
+        var occTenancyIds = occupiedTenancies.Select(x => x.Id).ToList();
+        var unitObligations = await _db.RentObligations.AsNoTracking()
+            .Where(o => occTenancyIds.Contains(o.TenancyId) && o.Status != ObligationStatus.Waived && o.Status != ObligationStatus.Reversed)
+            .Select(o => new { o.TenancyId, o.AmountPaid, o.BalanceAmount, o.DueDateUtc })
+            .ToListAsync(ct);
+
+        var unitRepairs = await _db.MaintenanceRequests.AsNoTracking()
+            .Where(m => m.OrganisationId == orgId)
+            .Select(m => new { m.UnitId, m.Status, m.TotalRecordedCost })
+            .ToListAsync(ct);
 
         var result = units
             .Where(u => propsMap.ContainsKey(u.PropertyId))
@@ -3664,10 +4922,24 @@ public class GroundedAIOrchestrator
                 var pInfo = propsMap[u.PropertyId];
                 var occ = occupiedTenancies.FirstOrDefault(x => x.UnitId == u.Id);
                 bool isOccupied = occ is not null;
+                var obs = occ is not null ? unitObligations.Where(o => o.TenancyId == occ.Id).ToList() : [];
+                decimal balance = obs.Sum(o => o.BalanceAmount);
+                string? rentStatus = !isOccupied
+                    ? null
+                    : obs.Count == 0
+                        ? "Recorded / Settled Off-Platform"
+                        : balance <= 0m
+                            ? "Paid"
+                            : obs.Any(o => o.BalanceAmount > 0m && o.DueDateUtc < now)
+                                ? "Overdue"
+                                : obs.Sum(o => o.AmountPaid) > 0m ? "Partially Paid" : "Unpaid";
+                var uReps = unitRepairs.Where(r => r.UnitId == u.Id).ToList();
+
                 return new
                 {
                     Apartment = u.UnitNumber,
                     Property = pInfo.Name,
+                    PropertyAddress = pInfo.FullAddress,
                     pInfo.Location,
                     Type = u.UnitType.ToString(),
                     u.Bedrooms,
@@ -3676,7 +4948,12 @@ public class GroundedAIOrchestrator
                     Occupancy = isOccupied ? "Occupied" : "Vacant",
                     AvailableForRent = !isOccupied && u.IsEnabled,
                     CurrentTenant = occ?.FullName,
+                    CurrentTenantEmail = occ?.Email,
+                    CurrentTenantPhone = occ?.PhoneNumber,
+                    TenancyStartedOn = occ?.StartDateUtc.ToString("yyyy-MM-dd"),
                     TenancyEndsOn = occ?.EndDateUtc.ToString("yyyy-MM-dd"),
+                    RentStatus = rentStatus,
+                    OutstandingBalanceNgn = balance,
                     VacantSince = !isOccupied && u.VacantDateUtc.HasValue ? u.VacantDateUtc.Value.ToString("yyyy-MM-dd") : null,
                     IsEnabled = u.IsEnabled,
                     Rent = u.StandardRentAmount,
@@ -3685,7 +4962,9 @@ public class GroundedAIOrchestrator
                     SecurityDeposit = u.CautionDepositAmount,
                     LegalFee = u.LegalFeeAmount,
                     OtherCharges = u.OtherCharges.Select(c => new { c.ChargeName, c.Amount, c.IsRefundable }),
-                    RecurringBills = u.Bills.Select(b => new { b.BillName, b.Category, b.Amount, Cycle = b.Cycle.ToString() })
+                    RecurringBills = u.Bills.Select(b => new { b.BillName, b.Category, b.Amount, Cycle = b.Cycle.ToString() }),
+                    OpenRepairTickets = uReps.Count(r => r.Status != MaintenanceStatus.Resolved && r.Status != MaintenanceStatus.TenantConfirmation),
+                    TotalRepairSpendNgn = uReps.Sum(r => r.TotalRecordedCost)
                 };
             });
 
@@ -3700,9 +4979,17 @@ public class GroundedAIOrchestrator
         return JsonSerializer.Serialize(result.ToList());
     }
 
-    private async Task<string> ExecuteGetLandlordTenanciesToolAsync(Guid orgId, string statusFilter, CancellationToken ct)
+    private async Task<string> ExecuteGetLandlordTenanciesToolAsync(
+        Guid orgId,
+        string statusFilter,
+        CancellationToken ct,
+        string? tenantName = null,
+        string? startDate = null,
+        string? endDate = null)
     {
         var now = DateTime.UtcNow;
+        var (fromUtc, toUtc, periodLabel) = ResolveDateWindow(startDate, endDate, 0);
+
         var rows = await (
             from t in _db.Tenancies.AsNoTracking()
             join ten in _db.Tenants.AsNoTracking() on t.TenantId equals ten.Id
@@ -3713,30 +5000,39 @@ public class GroundedAIOrchestrator
             select new
             {
                 t.Id,
+                t.TenantId,
                 TenantName = ten.FullName,
                 TenantEmail = ten.Email,
                 TenantPhone = ten.PhoneNumber,
                 Property = p.Name,
+                PropertyAddress = $"{p.StreetAddress}, {p.Neighbourhood}, {p.CityOrLga}, {p.State}",
                 Apartment = u.UnitNumber,
                 t.StartDateUtc,
                 t.EndDateUtc,
                 t.RentAmount,
-                RentCycle = t.RentFrequency.ToString(),
+                RentPeriod = t.RentFrequency.ToString(),
                 t.ServiceChargeAmount,
                 t.SecurityDepositAmount,
+                t.PaymentTerms,
+                t.RenewalTerms,
                 RawStatus = t.Status
             }).ToListAsync(ct);
 
         var tIds = rows.Select(r => r.Id).ToList();
-        var balances = await _db.RentObligations.AsNoTracking()
-            .Where(o => tIds.Contains(o.TenancyId) && o.BalanceAmount > 0m && o.Status != ObligationStatus.Waived && o.Status != ObligationStatus.Reversed)
-            .GroupBy(o => o.TenancyId)
-            .Select(g => new { TenancyId = g.Key, Balance = g.Sum(x => x.BalanceAmount) })
-            .ToDictionaryAsync(x => x.TenancyId, x => x.Balance, ct);
+        var obligations = await _db.RentObligations.AsNoTracking()
+            .Where(o => tIds.Contains(o.TenancyId) && o.Status != ObligationStatus.Waived && o.Status != ObligationStatus.Reversed)
+            .Select(o => new { o.TenancyId, o.TotalAmount, o.AmountPaid, o.BalanceAmount, o.DueDateUtc })
+            .ToListAsync(ct);
 
         var agreements = await _db.Agreements.AsNoTracking()
+            .Include(a => a.Versions)
             .Include(a => a.Acknowledgements)
             .Where(a => tIds.Contains(a.TenancyId))
+            .ToListAsync(ct);
+
+        var tenancyDocs = await _db.TenancyDocuments.AsNoTracking()
+            .Where(d => tIds.Contains(d.TenancyId))
+            .OrderByDescending(d => d.CreatedAtUtc)
             .ToListAsync(ct);
 
         var items = rows.Select(r =>
@@ -3744,23 +5040,76 @@ public class GroundedAIOrchestrator
             bool isOngoing = r.RawStatus != TenancyStatus.Expired &&
                              r.RawStatus != TenancyStatus.Terminated &&
                              r.EndDateUtc >= now;
-            var agr = agreements.FirstOrDefault(a => a.TenancyId == r.Id);
+            var tObs = obligations.Where(o => o.TenancyId == r.Id).ToList();
+            decimal totalBilled = tObs.Sum(o => o.TotalAmount);
+            decimal totalPaid = tObs.Sum(o => o.AmountPaid);
+            decimal balance = tObs.Sum(o => o.BalanceAmount);
+            bool hasOverdue = tObs.Any(o => o.BalanceAmount > 0m && o.DueDateUtc < now);
+            string rentStatus = tObs.Count == 0
+                ? "Recorded / Settled Off-Platform"
+                : balance <= 0m
+                    ? "Paid"
+                    : hasOverdue
+                        ? "Overdue"
+                        : totalPaid > 0m ? "Partially Paid" : "Unpaid";
+
+            var agrList = agreements.Where(a => a.TenancyId == r.Id).Select(a =>
+            {
+                var latestVer = a.Versions.OrderByDescending(v => v.VersionNumber).FirstOrDefault();
+                var tenantAck = a.Acknowledgements.FirstOrDefault(ack => ack.SignerRole == "Tenant");
+                string link = !string.IsNullOrWhiteSpace(latestVer?.DocumentUrl)
+                    ? latestVer.DocumentUrl!
+                    : latestVer?.UploadedFileId.HasValue == true
+                        ? $"/api/v1/files/{latestVer.UploadedFileId.Value}/download"
+                        : $"/api/v1/agreements/{a.Id}";
+                return new
+                {
+                    a.Title,
+                    Status = a.Status.ToString(),
+                    a.CurrentVersion,
+                    TenantConfirmed = tenantAck is not null,
+                    TenantConfirmedOn = tenantAck?.AcknowledgedAtUtc.ToString("yyyy-MM-dd"),
+                    AgreementLink = link
+                };
+            }).ToList();
+
+            var docList = tenancyDocs.Where(d => d.TenancyId == r.Id).Select(d => new
+            {
+                d.Title,
+                d.DocumentCategory,
+                d.OriginalFileName,
+                UploadedOn = d.CreatedAtUtc.ToString("yyyy-MM-dd"),
+                DocumentLink = $"/api/v1/files/{d.StoredFileId}/download"
+            }).ToList();
+
             return new
             {
                 r.TenantName,
                 r.TenantEmail,
                 r.TenantPhone,
                 r.Property,
+                r.PropertyAddress,
                 r.Apartment,
                 StartDate = r.StartDateUtc.ToString("yyyy-MM-dd"),
                 EndDate = r.EndDateUtc.ToString("yyyy-MM-dd"),
                 Status = isOngoing ? "Ongoing" : (r.RawStatus == TenancyStatus.Terminated ? "Ended" : "Expired"),
                 DaysUntilExpiry = (int)Math.Ceiling((r.EndDateUtc - now).TotalDays),
-                r.RentAmount,
-                r.RentCycle,
-                OutstandingBalance = balances.GetValueOrDefault(r.Id, 0m),
-                AgreementUploaded = agr is not null,
-                AgreementConfirmedByTenant = agr?.Acknowledgements.Any(ack => ack.SignerRole == "Tenant") ?? false
+                RentAmountNgn = r.RentAmount,
+                r.RentPeriod,
+                ServiceChargeNgn = r.ServiceChargeAmount,
+                SecurityDepositNgn = r.SecurityDepositAmount,
+                r.PaymentTerms,
+                r.RenewalTerms,
+                RentStatus = rentStatus,
+                TotalRentBilledNgn = totalBilled,
+                TotalRentPaidNgn = totalPaid,
+                OutstandingBalanceNgn = balance,
+                AgreementUploaded = agrList.Count > 0,
+                AgreementConfirmedByTenant = agrList.Any(a => a.TenantConfirmed),
+                Agreements = agrList,
+                Documents = docList,
+                _StartUtc = r.StartDateUtc,
+                _EndUtc = r.EndDateUtc
             };
         });
 
@@ -3769,22 +5118,107 @@ public class GroundedAIOrchestrator
         else if (string.Equals(statusFilter, "expired", StringComparison.OrdinalIgnoreCase))
             items = items.Where(i => i.Status != "Ongoing");
 
-        return JsonSerializer.Serialize(items.ToList());
+        if (!string.IsNullOrWhiteSpace(tenantName))
+        {
+            string term = tenantName.Trim();
+            items = items.Where(i =>
+                i.TenantName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                i.TenantEmail.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                i.TenantPhone.Contains(term, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (fromUtc.HasValue)
+            items = items.Where(i => i._EndUtc >= fromUtc.Value || i._StartUtc >= fromUtc.Value);
+        if (toUtc.HasValue)
+            items = items.Where(i => i._StartUtc <= toUtc.Value);
+
+        return JsonSerializer.Serialize(new
+        {
+            PeriodAnalysed = periodLabel,
+            TotalTenancies = items.Count(),
+            Tenancies = items.Select(i => new
+            {
+                i.TenantName,
+                i.TenantEmail,
+                i.TenantPhone,
+                i.Property,
+                i.PropertyAddress,
+                i.Apartment,
+                i.StartDate,
+                i.EndDate,
+                i.Status,
+                i.DaysUntilExpiry,
+                i.RentAmountNgn,
+                i.RentPeriod,
+                i.ServiceChargeNgn,
+                i.SecurityDepositNgn,
+                i.PaymentTerms,
+                i.RenewalTerms,
+                i.RentStatus,
+                i.TotalRentBilledNgn,
+                i.TotalRentPaidNgn,
+                i.OutstandingBalanceNgn,
+                i.AgreementUploaded,
+                i.AgreementConfirmedByTenant,
+                i.Agreements,
+                i.Documents
+            }).ToList()
+        });
     }
 
-    private async Task<string> ExecuteGetLandlordFinanceToolAsync(Guid orgId, CancellationToken ct)
+    private async Task<string> ExecuteGetLandlordFinanceToolAsync(
+        Guid orgId,
+        CancellationToken ct,
+        string? startDate = null,
+        string? endDate = null,
+        int periodMonths = 0,
+        string? propertyName = null,
+        string? tenantName = null)
     {
-        decimal collected = await _db.Payments.AsNoTracking()
+        var now = DateTime.UtcNow;
+        var (fromUtc, toUtc, periodLabel) = ResolveDateWindow(startDate, endDate, periodMonths);
+
+        var payments = await _db.Payments.AsNoTracking()
             .Where(p => p.OrganisationId == orgId && p.Purpose == PaymentPurpose.RentalPayment && p.Status == PaymentStatus.Verified && !p.IsReversed)
-            .SumAsync(p => (decimal?)p.Amount, ct) ?? 0m;
+            .OrderByDescending(p => p.VerifiedAtUtc ?? p.CreatedAtUtc)
+            .Select(p => new
+            {
+                p.PaymentReference,
+                p.Amount,
+                p.Currency,
+                p.Provider,
+                DateUtc = p.VerifiedAtUtc ?? p.CreatedAtUtc
+            })
+            .ToListAsync(ct);
 
-        decimal expenses = await _db.Expenses.AsNoTracking()
-            .Where(e => e.OrganisationId == orgId)
-            .SumAsync(e => (decimal?)e.Amount, ct) ?? 0m;
+        if (fromUtc.HasValue) payments = payments.Where(p => p.DateUtc >= fromUtc.Value).ToList();
+        if (toUtc.HasValue) payments = payments.Where(p => p.DateUtc <= toUtc.Value).ToList();
 
-        decimal deposits = await _db.Deposits.AsNoTracking()
+        var expenses = await (
+            from e in _db.Expenses.AsNoTracking()
+            join p in _db.Properties.AsNoTracking() on e.PropertyId equals p.Id
+            where e.OrganisationId == orgId
+            orderby e.IncurredDateUtc descending
+            select new
+            {
+                Property = p.Name,
+                PropertyAddress = $"{p.StreetAddress}, {p.Neighbourhood}, {p.State}",
+                e.Category,
+                e.Description,
+                e.VendorName,
+                e.Amount,
+                e.IncurredDateUtc
+            }).ToListAsync(ct);
+
+        if (fromUtc.HasValue) expenses = expenses.Where(e => e.IncurredDateUtc >= fromUtc.Value).ToList();
+        if (toUtc.HasValue) expenses = expenses.Where(e => e.IncurredDateUtc <= toUtc.Value).ToList();
+        if (!string.IsNullOrWhiteSpace(propertyName))
+            expenses = expenses.Where(e => e.Property.Contains(propertyName.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+
+        var deposits = await _db.Deposits.AsNoTracking()
             .Where(d => d.OrganisationId == orgId)
-            .SumAsync(d => (decimal?)(d.AmountHeld - d.AmountRefunded), ct) ?? 0m;
+            .Select(d => new { d.TenancyId, d.AmountHeld, d.AmountRefunded, HeldNet = d.AmountHeld - d.AmountRefunded })
+            .ToListAsync(ct);
 
         var unpaid = await (
             from o in _db.RentObligations.AsNoTracking()
@@ -3792,32 +5226,90 @@ public class GroundedAIOrchestrator
             join p in _db.Properties.AsNoTracking() on o.PropertyId equals p.Id
             join u in _db.Units.AsNoTracking() on o.UnitId equals u.Id
             where o.OrganisationId == orgId && o.BalanceAmount > 0m && o.Status != ObligationStatus.Waived && o.Status != ObligationStatus.Reversed
+            orderby o.DueDateUtc ascending
             select new
             {
                 Tenant = t.FullName,
+                TenantEmail = t.Email,
+                TenantPhone = t.PhoneNumber,
                 Property = p.Name,
+                PropertyAddress = $"{p.StreetAddress}, {p.Neighbourhood}, {p.CityOrLga}, {p.State}",
                 Apartment = u.UnitNumber,
                 o.Title,
                 o.TotalAmount,
                 o.AmountPaid,
                 o.BalanceAmount,
-                DueDate = o.DueDateUtc.ToString("yyyy-MM-dd")
+                o.DueDateUtc,
+                Status = o.DueDateUtc < now ? "Overdue" : (o.AmountPaid > 0m ? "Partially Paid" : "Unpaid"),
+                DaysOverdue = o.DueDateUtc < now ? (int)Math.Floor((now - o.DueDateUtc).TotalDays) : 0
             }).ToListAsync(ct);
+
+        if (fromUtc.HasValue) unpaid = unpaid.Where(o => o.DueDateUtc >= fromUtc.Value).ToList();
+        if (toUtc.HasValue) unpaid = unpaid.Where(o => o.DueDateUtc <= toUtc.Value).ToList();
+        if (!string.IsNullOrWhiteSpace(propertyName))
+            unpaid = unpaid.Where(o => o.Property.Contains(propertyName.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+        if (!string.IsNullOrWhiteSpace(tenantName))
+            unpaid = unpaid.Where(o => o.Tenant.Contains(tenantName.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+
+        decimal collected = payments.Sum(p => p.Amount);
+        decimal totalExpenses = expenses.Sum(e => e.Amount);
 
         return JsonSerializer.Serialize(new
         {
-            TotalRentCollected = collected,
-            TotalExpenses = expenses,
-            NetOperatingIncome = collected - expenses,
-            SecurityDepositsHeld = deposits,
-            TotalOutstandingArrears = unpaid.Sum(x => x.BalanceAmount),
-            UnpaidObligations = unpaid
+            PeriodAnalysed = periodLabel,
+            TotalRentCollectedNgn = collected,
+            TotalExpensesNgn = totalExpenses,
+            NetOperatingIncomeNgn = collected - totalExpenses,
+            SecurityDepositsHeldNgn = deposits.Sum(d => d.HeldNet),
+            TotalOutstandingArrearsNgn = unpaid.Sum(x => x.BalanceAmount),
+            RecentPayments = payments.Take(25).Select(p => new
+            {
+                p.PaymentReference,
+                AmountNgn = p.Amount,
+                p.Currency,
+                p.Provider,
+                Date = p.DateUtc.ToString("yyyy-MM-dd")
+            }).ToList(),
+            Expenses = expenses.Take(25).Select(e => new
+            {
+                e.Property,
+                e.PropertyAddress,
+                e.Category,
+                e.Description,
+                e.VendorName,
+                AmountNgn = e.Amount,
+                Date = e.IncurredDateUtc.ToString("yyyy-MM-dd")
+            }).ToList(),
+            UnpaidObligations = unpaid.Select(o => new
+            {
+                o.Tenant,
+                o.TenantEmail,
+                o.TenantPhone,
+                o.Property,
+                o.PropertyAddress,
+                o.Apartment,
+                o.Title,
+                TotalAmountNgn = o.TotalAmount,
+                AmountPaidNgn = o.AmountPaid,
+                BalanceAmountNgn = o.BalanceAmount,
+                DueDate = o.DueDateUtc.ToString("yyyy-MM-dd"),
+                o.Status,
+                o.DaysOverdue
+            }).ToList()
         });
     }
 
-    private async Task<string> ExecuteGetLandlordMaintenanceToolAsync(Guid orgId, CancellationToken ct)
+    private async Task<List<object>> QueryDetailedLandlordRepairsAsync(
+        Guid orgId,
+        DateTime? fromUtc,
+        DateTime? toUtc,
+        string? propertyNameFilter,
+        string? categoryFilter,
+        string? statusFilter,
+        string? tenantNameFilter,
+        CancellationToken ct)
     {
-        var items = await (
+        var rawRepairs = await (
             from m in _db.MaintenanceRequests.AsNoTracking()
             join p in _db.Properties.AsNoTracking() on m.PropertyId equals p.Id
             join u in _db.Units.AsNoTracking() on m.UnitId equals u.Id
@@ -3826,20 +5318,175 @@ public class GroundedAIOrchestrator
             orderby m.CreatedAtUtc descending
             select new
             {
+                m.Id,
                 m.TicketNumber,
                 m.Title,
+                m.Description,
                 Category = m.Category.ToString(),
                 Priority = m.Priority.ToString(),
-                Status = m.Status.ToString(),
-                Property = p.Name,
+                RawStatus = m.Status,
+                m.IsSafetyCriticalEscalated,
+                PropertyName = p.Name,
+                PropertyAddress = $"{p.StreetAddress}, {p.Neighbourhood}, {p.CityOrLga}, {p.State}",
                 Apartment = u.UnitNumber,
-                Tenant = t.FullName,
-                AssignedTechnician = m.AssignedContractorOrStaffName,
-                RepairCost = m.TotalRecordedCost,
-                CreatedOn = m.CreatedAtUtc.ToString("yyyy-MM-dd")
+                TenantName = t.FullName,
+                TenantEmail = t.Email,
+                TenantPhone = t.PhoneNumber,
+                TenantUserId = t.UserId,
+                m.SubmittedByUserId,
+                m.AssignedContractorOrStaffName,
+                m.AssignedContractorPhone,
+                m.TotalRecordedCost,
+                m.ResolutionNotes,
+                m.DisputeOrReopenReason,
+                m.TenantConfirmed,
+                m.TenantConfirmedAtUtc,
+                m.CreatedAtUtc,
+                m.ResolvedAtUtc
             }).ToListAsync(ct);
 
-        return JsonSerializer.Serialize(items);
+        if (fromUtc.HasValue)
+            rawRepairs = rawRepairs.Where(r => r.CreatedAtUtc >= fromUtc.Value || (r.ResolvedAtUtc.HasValue && r.ResolvedAtUtc.Value >= fromUtc.Value)).ToList();
+        if (toUtc.HasValue)
+            rawRepairs = rawRepairs.Where(r => r.CreatedAtUtc <= toUtc.Value).ToList();
+        if (!string.IsNullOrWhiteSpace(propertyNameFilter))
+            rawRepairs = rawRepairs.Where(r => r.PropertyName.Contains(propertyNameFilter.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+        if (!string.IsNullOrWhiteSpace(categoryFilter))
+            rawRepairs = rawRepairs.Where(r => r.Category.Contains(categoryFilter.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+        if (!string.IsNullOrWhiteSpace(tenantNameFilter))
+            rawRepairs = rawRepairs.Where(r => r.TenantName.Contains(tenantNameFilter.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+        if (!string.IsNullOrWhiteSpace(statusFilter))
+        {
+            string sf = statusFilter.Trim();
+            rawRepairs = rawRepairs.Where(r =>
+            {
+                bool isClosed = r.RawStatus == MaintenanceStatus.Resolved || r.RawStatus == MaintenanceStatus.TenantConfirmation;
+                if (sf.Equals("open", StringComparison.OrdinalIgnoreCase)) return !isClosed;
+                if (sf.Equals("completed", StringComparison.OrdinalIgnoreCase) || sf.Equals("closed", StringComparison.OrdinalIgnoreCase)) return isClosed;
+                return r.RawStatus.ToString().Contains(sf, StringComparison.OrdinalIgnoreCase);
+            }).ToList();
+        }
+
+        var reqIds = rawRepairs.Select(r => r.Id).ToList();
+
+        var assignments = await _db.MaintenanceAssignments.AsNoTracking()
+            .Where(a => reqIds.Contains(a.MaintenanceRequestId))
+            .OrderBy(a => a.AssignedAtUtc)
+            .Select(a => new
+            {
+                a.MaintenanceRequestId,
+                a.AssigneeName,
+                a.TradeSpecialty,
+                a.ContactPhone,
+                a.AssignedAtUtc
+            }).ToListAsync(ct);
+
+        var costs = await _db.MaintenanceCosts.AsNoTracking()
+            .Where(c => reqIds.Contains(c.MaintenanceRequestId))
+            .OrderBy(c => c.CreatedAtUtc)
+            .Select(c => new
+            {
+                c.MaintenanceRequestId,
+                c.Description,
+                c.Amount,
+                c.Currency,
+                c.VendorName,
+                c.CreatedAtUtc
+            }).ToListAsync(ct);
+
+        var attachments = await _db.MaintenanceAttachments.AsNoTracking()
+            .Where(a => reqIds.Contains(a.MaintenanceRequestId))
+            .Select(a => new
+            {
+                a.MaintenanceRequestId,
+                a.MediaType,
+                a.FileUrl,
+                a.Caption
+            }).ToListAsync(ct);
+
+        return rawRepairs.Select(r =>
+        {
+            bool isClosed = r.RawStatus == MaintenanceStatus.Resolved || r.RawStatus == MaintenanceStatus.TenantConfirmation;
+            bool isLandlordInitiated = r.SubmittedByUserId != Guid.Empty && r.TenantUserId != r.SubmittedByUserId;
+            var rAssignments = assignments.Where(a => a.MaintenanceRequestId == r.Id).Select(a => new
+            {
+                TechnicianName = a.AssigneeName,
+                a.TradeSpecialty,
+                a.ContactPhone,
+                AssignedDate = a.AssignedAtUtc.ToString("yyyy-MM-dd HH:mm")
+            }).ToList();
+            var rCosts = costs.Where(c => c.MaintenanceRequestId == r.Id).Select(c => new
+            {
+                c.Description,
+                AmountNgn = c.Amount,
+                c.VendorName,
+                RecordedDate = c.CreatedAtUtc.ToString("yyyy-MM-dd")
+            }).ToList();
+            var rAttachments = attachments.Where(a => a.MaintenanceRequestId == r.Id).Select(a => new
+            {
+                a.MediaType,
+                a.Caption,
+                Url = a.FileUrl
+            }).ToList();
+
+            decimal computedSpend = r.TotalRecordedCost > 0m ? r.TotalRecordedCost : rCosts.Sum(c => c.AmountNgn);
+            double? resolutionDays = r.ResolvedAtUtc.HasValue && r.ResolvedAtUtc.Value >= r.CreatedAtUtc
+                ? Math.Round((r.ResolvedAtUtc.Value - r.CreatedAtUtc).TotalDays, 1)
+                : null;
+
+            return (object)new
+            {
+                r.TicketNumber,
+                r.Title,
+                DetailsOfRepair = r.Description,
+                r.Category,
+                r.Priority,
+                Status = isClosed ? "Closed / Resolved" : r.RawStatus.ToString(),
+                RawStatus = r.RawStatus.ToString(),
+                r.IsSafetyCriticalEscalated,
+                InitiatedBy = isLandlordInitiated ? "Landlord / Manager" : "Tenant",
+                Tenant = new { Name = r.TenantName, Email = r.TenantEmail, Phone = r.TenantPhone },
+                Property = r.PropertyName,
+                PropertyAddress = r.PropertyAddress,
+                r.Apartment,
+                CurrentTechnician = r.AssignedContractorOrStaffName ?? rAssignments.LastOrDefault()?.TechnicianName,
+                CurrentTechnicianPhone = r.AssignedContractorPhone ?? rAssignments.LastOrDefault()?.ContactPhone,
+                TechnicianAssignments = rAssignments,
+                AmountSpentNgn = computedSpend,
+                CostBreakdown = rCosts,
+                DateLogged = r.CreatedAtUtc.ToString("yyyy-MM-dd HH:mm"),
+                DateClosedOrFixed = r.ResolvedAtUtc?.ToString("yyyy-MM-dd HH:mm"),
+                ResolutionDays = resolutionDays,
+                r.ResolutionNotes,
+                r.TenantConfirmed,
+                TenantConfirmedDate = r.TenantConfirmedAtUtc?.ToString("yyyy-MM-dd"),
+                r.DisputeOrReopenReason,
+                Attachments = rAttachments
+            };
+        }).ToList();
+    }
+
+    private async Task<string> ExecuteGetLandlordMaintenanceToolAsync(
+        Guid orgId,
+        CancellationToken ct,
+        string? startDate = null,
+        string? endDate = null,
+        int periodMonths = 0,
+        string? propertyName = null,
+        string? category = null,
+        string? status = null,
+        string? tenantName = null)
+    {
+        var (fromUtc, toUtc, periodLabel) = ResolveDateWindow(startDate, endDate, periodMonths);
+        var repairs = await QueryDetailedLandlordRepairsAsync(
+            orgId, fromUtc, toUtc, propertyName, category, status, tenantName, ct);
+
+        return JsonSerializer.Serialize(new
+        {
+            PeriodAnalysed = periodLabel,
+            TotalRepairs = repairs.Count,
+            Repairs = repairs
+        });
     }
 
     private async Task<string> ExecuteAnalyseRepairsAndCostsToolAsync(
@@ -3847,10 +5494,11 @@ public class GroundedAIOrchestrator
         int periodMonths,
         string? propertyNameFilter,
         string? categoryFilter,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? startDate = null,
+        string? endDate = null)
     {
-        var now = DateTime.UtcNow;
-        DateTime? cutoff = periodMonths > 0 ? now.AddMonths(-periodMonths) : null;
+        var (fromUtc, toUtc, periodLabel) = ResolveDateWindow(startDate, endDate, periodMonths);
 
         var rawRepairs = await (
             from m in _db.MaintenanceRequests.AsNoTracking()
@@ -3858,16 +5506,20 @@ public class GroundedAIOrchestrator
             join u in _db.Units.AsNoTracking() on m.UnitId equals u.Id
             join t in _db.Tenants.AsNoTracking() on m.TenantId equals t.Id
             where m.OrganisationId == orgId &&
-                  (!cutoff.HasValue || m.CreatedAtUtc >= cutoff.Value || (m.ResolvedAtUtc.HasValue && m.ResolvedAtUtc.Value >= cutoff.Value))
+                  (!fromUtc.HasValue || m.CreatedAtUtc >= fromUtc.Value || (m.ResolvedAtUtc.HasValue && m.ResolvedAtUtc.Value >= fromUtc.Value)) &&
+                  (!toUtc.HasValue || m.CreatedAtUtc <= toUtc.Value)
             orderby m.TotalRecordedCost descending, m.CreatedAtUtc descending
             select new
             {
+                m.Id,
                 m.TicketNumber,
                 m.Title,
+                m.Description,
                 Category = m.Category.ToString(),
                 Priority = m.Priority.ToString(),
                 Status = m.Status,
                 PropertyName = p.Name,
+                PropertyAddress = $"{p.StreetAddress}, {p.Neighbourhood}, {p.CityOrLga}, {p.State}",
                 UnitNumber = u.UnitNumber,
                 TenantName = t.FullName,
                 TenantUserId = t.UserId,
@@ -3891,12 +5543,16 @@ public class GroundedAIOrchestrator
                 .ToList();
         }
 
+        var detailedRepairs = await QueryDetailedLandlordRepairsAsync(
+            orgId, fromUtc, toUtc, propertyNameFilter, categoryFilter, null, null, ct);
+
         var expenses = await (
             from e in _db.Expenses.AsNoTracking()
             join p in _db.Properties.AsNoTracking() on e.PropertyId equals p.Id
             where e.OrganisationId == orgId &&
                   !e.MaintenanceRequestId.HasValue &&
-                  (!cutoff.HasValue || e.IncurredDateUtc >= cutoff.Value)
+                  (!fromUtc.HasValue || e.IncurredDateUtc >= fromUtc.Value) &&
+                  (!toUtc.HasValue || e.IncurredDateUtc <= toUtc.Value)
             select new { e.Category, e.VendorName, e.Description, e.Amount, PropertyName = p.Name, e.IncurredDateUtc }
         ).ToListAsync(ct);
 
@@ -3913,7 +5569,7 @@ public class GroundedAIOrchestrator
 
         return JsonSerializer.Serialize(new
         {
-            PeriodAnalysed = periodMonths > 0 ? $"Last {periodMonths} month(s)" : "All time",
+            PeriodAnalysed = periodLabel,
             TotalRepairTickets = rawRepairs.Count,
             CompletedRepairs = completed.Count,
             OpenRepairs = rawRepairs.Count - completed.Count,
@@ -3934,19 +5590,7 @@ public class GroundedAIOrchestrator
                 .Select(g => new { Property = g.Key, TicketCount = g.Count(), TotalSpendNgn = g.Sum(x => x.TotalRecordedCost) })
                 .OrderByDescending(x => x.TotalSpendNgn)
                 .ToList(),
-            TopRepairs = rawRepairs.Take(10).Select(r => new
-            {
-                r.TicketNumber,
-                r.Title,
-                r.Category,
-                Status = IsDone(r.Status) ? "Completed" : r.Status.ToString(),
-                r.PropertyName,
-                r.UnitNumber,
-                r.TenantName,
-                Technician = r.AssignedContractorOrStaffName,
-                CostNgn = r.TotalRecordedCost,
-                CreatedOn = r.CreatedAtUtc.ToString("yyyy-MM-dd")
-            }).ToList()
+            Repairs = detailedRepairs
         });
     }
 
@@ -3955,10 +5599,13 @@ public class GroundedAIOrchestrator
         int periodMonths,
         string? propertyNameFilter,
         string? categoryFilter,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? startDate = null,
+        string? endDate = null,
+        string? tenantNameFilter = null)
     {
         var now = DateTime.UtcNow;
-        DateTime? cutoff = periodMonths > 0 ? now.AddMonths(-periodMonths) : null;
+        var (fromUtc, toUtc, periodLabel) = ResolveDateWindow(startDate, endDate, periodMonths);
 
         var rawBills = await (
             from b in _db.TenancyBills.AsNoTracking()
@@ -3966,6 +5613,7 @@ public class GroundedAIOrchestrator
             join p in _db.Properties.AsNoTracking() on b.PropertyId equals p.Id
             join u in _db.Units.AsNoTracking() on b.UnitId equals u.Id
             where b.OrganisationId == orgId
+            orderby b.DueDateUtc descending
             select new
             {
                 b.Title,
@@ -3979,17 +5627,24 @@ public class GroundedAIOrchestrator
                 b.CreatedAtUtc,
                 b.PaidInitiatedByLandlord,
                 TenantName = t.FullName,
+                TenantEmail = t.Email,
+                TenantPhone = t.PhoneNumber,
                 PropertyName = p.Name,
+                PropertyAddress = $"{p.StreetAddress}, {p.Neighbourhood}, {p.CityOrLga}, {p.State}",
                 UnitNumber = u.UnitNumber
             }).ToListAsync(ct);
 
-        if (cutoff.HasValue)
+        if (fromUtc.HasValue)
         {
             rawBills = rawBills.Where(b =>
             {
                 var refDt = b.ConfirmedAtUtc ?? b.MarkedPaidByTenantAtUtc ?? b.DueDateUtc;
-                return refDt >= cutoff.Value || b.DueDateUtc >= cutoff.Value || b.CreatedAtUtc >= cutoff.Value;
+                return refDt >= fromUtc.Value || b.DueDateUtc >= fromUtc.Value || b.CreatedAtUtc >= fromUtc.Value;
             }).ToList();
+        }
+        if (toUtc.HasValue)
+        {
+            rawBills = rawBills.Where(b => b.DueDateUtc <= toUtc.Value || b.CreatedAtUtc <= toUtc.Value).ToList();
         }
         if (!string.IsNullOrWhiteSpace(propertyNameFilter))
         {
@@ -4003,6 +5658,12 @@ public class GroundedAIOrchestrator
                 .Where(b => b.Category.Contains(categoryFilter.Trim(), StringComparison.OrdinalIgnoreCase))
                 .ToList();
         }
+        if (!string.IsNullOrWhiteSpace(tenantNameFilter))
+        {
+            rawBills = rawBills
+                .Where(b => b.TenantName.Contains(tenantNameFilter.Trim(), StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
 
         decimal totalBilled = rawBills.Sum(b => b.Amount);
         decimal paidAmt = rawBills.Where(b => b.Status == "Paid").Sum(b => b.Amount);
@@ -4014,7 +5675,7 @@ public class GroundedAIOrchestrator
         return JsonSerializer.Serialize(new
         {
             ScopeRule = "Recurring & estate service/utility bills ONLY (security, power/diesel, water, waste, service charges). Strictly excludes annual/periodic rent, caution deposits, and one-off initial lease fees.",
-            PeriodAnalysed = periodMonths > 0 ? $"Last {periodMonths} month(s)" : "All time",
+            PeriodAnalysed = periodLabel,
             TotalBillsCount = rawBills.Count,
             TotalBilledNgn = totalBilled,
             ConfirmedPaidCount = rawBills.Count(b => b.Status == "Paid"),
@@ -4049,7 +5710,25 @@ public class GroundedAIOrchestrator
                     PendingConfirmationNgn = g.Where(x => x.Status == "PendingConfirmation").Sum(x => x.Amount),
                     UnpaidNgn = g.Where(x => x.Status != "Paid" && x.Status != "PendingConfirmation").Sum(x => x.Amount)
                 })
-                .ToList()
+                .ToList(),
+            Bills = rawBills.Take(40).Select(b => new
+            {
+                b.Title,
+                b.Category,
+                b.BillingCycle,
+                AmountNgn = b.Amount,
+                b.Status,
+                Tenant = b.TenantName,
+                b.TenantEmail,
+                b.TenantPhone,
+                Property = b.PropertyName,
+                b.PropertyAddress,
+                Apartment = b.UnitNumber,
+                DueDate = b.DueDateUtc.ToString("yyyy-MM-dd"),
+                MarkedPaidDate = b.MarkedPaidByTenantAtUtc?.ToString("yyyy-MM-dd"),
+                ConfirmedDate = b.ConfirmedAtUtc?.ToString("yyyy-MM-dd"),
+                InitiatedBy = b.PaidInitiatedByLandlord ? "Landlord / Manager" : "Tenant"
+            }).ToList()
         });
     }
 
@@ -4078,7 +5757,7 @@ public class GroundedAIOrchestrator
             new
             {
                 role = "system",
-                content = "You are OgaLandLord AI, a friendly, helpful Nigerian property assistant. Answer in warm, simple, everyday English using ONLY the facts provided below. Never use the word 'deterministic', and never mention AI models, LLMs, tokens, databases, tools, or technical jargon. Never invent prices, property availability, or financial figures. Format money in Nigerian Naira (₦)."
+                content = "You are Oga-Landlord AI, a friendly, helpful Nigerian property assistant. Answer in warm, simple, everyday English using ONLY the facts provided below. Never use the word 'deterministic', and never mention AI models, LLMs, tokens, databases, tools, or technical jargon. Never invent prices, property availability, or financial figures. Format money in Nigerian Naira (₦)."
             },
             new
             {

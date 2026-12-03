@@ -134,7 +134,7 @@ public class HouseHuntingMatch : BaseEntity
     public decimal MatchScore { get; set; } // Deterministic 0-100 score
     public PriceClassification PriceClassification { get; set; } = PriceClassification.InsufficientData;
     public ValuationConfidence ValuationConfidence { get; set; } = ValuationConfidence.InsufficientData;
-    public string SourceAttribution { get; set; } = "OgaLandLord Marketplace";
+    public string SourceAttribution { get; set; } = "Oga-Landlord Marketplace";
     public bool AlertSent { get; set; }
     public HouseHuntingActionType? CurrentUserAction { get; set; }
 }

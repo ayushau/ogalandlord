@@ -8,11 +8,39 @@ try {
   expoSpeechModule = null;
 }
 
+let cachedBestLanguage: string | undefined | null = null;
+
+async function resolveBestSpeechLanguage(): Promise<string | undefined> {
+  if (cachedBestLanguage !== null) return cachedBestLanguage;
+  try {
+    if (expoSpeechModule?.getAvailableVoicesAsync) {
+      const voices: any[] = await expoSpeechModule.getAvailableVoicesAsync();
+      if (Array.isArray(voices) && voices.length > 0) {
+        const langs = voices
+          .map((v) => String(v?.language || '').trim())
+          .filter(Boolean);
+        const preferred =
+          langs.find((l) => l.toLowerCase() === 'en-ng') ||
+          langs.find((l) => l.toLowerCase() === 'en-gb') ||
+          langs.find((l) => l.toLowerCase() === 'en-us') ||
+          langs.find((l) => l.toLowerCase().startsWith('en'));
+        cachedBestLanguage = preferred || undefined;
+        return cachedBestLanguage;
+      }
+    }
+  } catch {
+    // Fall back to system default TTS language
+  }
+  cachedBestLanguage = undefined;
+  return undefined;
+}
+
 export async function speakTextAloud(
   text: string,
   onDone?: () => void
 ): Promise<boolean> {
   const clean = (text || '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/[*#_`~>\[\]]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -21,17 +49,36 @@ export async function speakTextAloud(
     return false;
   }
 
+  // Android TextToSpeech max input length is ~4000 chars; cap safely at 3600 chars
+  const speakable = clean.length > 3600 ? `${clean.slice(0, 3597)}...` : clean;
+
   try {
     if (expoSpeechModule?.speak) {
       await stopSpeakingAloud();
-      expoSpeechModule.speak(clean, {
-        language: 'en-NG',
-        rate: 0.94,
-        pitch: 1.0,
-        onDone: () => onDone?.(),
-        onStopped: () => onDone?.(),
-        onError: () => onDone?.(),
-      });
+      const lang = await resolveBestSpeechLanguage();
+      let retriedDefault = false;
+
+      const speakWithOpts = (languageOpt?: string) => {
+        const opts: any = {
+          rate: 0.95,
+          pitch: 1.0,
+          onDone: () => onDone?.(),
+          onStopped: () => onDone?.(),
+          onError: () => {
+            // If explicit language failed on device TTS engine, retry once with system default
+            if (languageOpt && !retriedDefault) {
+              retriedDefault = true;
+              speakWithOpts(undefined);
+              return;
+            }
+            onDone?.();
+          },
+        };
+        if (languageOpt) opts.language = languageOpt;
+        expoSpeechModule.speak(speakable, opts);
+      };
+
+      speakWithOpts(lang);
       return true;
     }
   } catch {
@@ -43,7 +90,7 @@ export async function speakTextAloud(
     const Utterance = (globalThis as any)?.window?.SpeechSynthesisUtterance;
     if (synth && Utterance) {
       synth.cancel();
-      const u = new Utterance(clean);
+      const u = new Utterance(speakable);
       u.lang = 'en-NG';
       u.rate = 0.95;
       u.onend = () => onDone?.();

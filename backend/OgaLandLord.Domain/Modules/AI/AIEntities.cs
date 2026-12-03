@@ -248,7 +248,7 @@ public static class AiModelPricingCatalog
     /// <summary>
     /// Determines whether a configured provider + model supports live web browsing / web search tools.
     /// Local Ollama models and non-web OpenAI models (e.g., gpt-4.1-nano, o1-mini, o3-mini, gpt-3.5)
-    /// operate strictly in OgaLandLord database-only mode.
+    /// operate strictly in Oga-Landlord database-only mode.
     /// </summary>
     public static bool SupportsWebBrowsing(string? provider, string? rawModelName)
     {
@@ -334,10 +334,10 @@ public static class AiModelPricingCatalog
 
         string lower = cleaned.ToLowerInvariant();
 
-        // Local deterministic OgaLandLord engines ($0 API token cost)
+        // Local deterministic Oga-Landlord engines ($0 API token cost)
         if (lower.Contains("deterministic") || lower.StartsWith("ogl-"))
         {
-            return new ModelRateSpec(raw, "OgaLandLord Local Engine", 0m, 0m);
+            return new ModelRateSpec(raw, "Oga-Landlord Local Engine", 0m, 0m);
         }
 
         // OpenAI Model Family Rates (USD per 1,000 tokens)
